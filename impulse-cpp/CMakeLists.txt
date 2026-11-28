@@ -220,6 +220,20 @@ if(IMPULSE_BUILD_TESTS)
     add_executable(vm_fixture_batch_runner tests/vm_fixture_batch_runner.cpp)
     target_link_libraries(vm_fixture_batch_runner PRIVATE impulse_graph_static)
 
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    set(_IMPULSE_VM_ASM_SUITE "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../spec/tools/run_vm_asm_suite.py")
+        set(_IMPULSE_VM_ASM_SUITE "${CMAKE_CURRENT_SOURCE_DIR}/../spec/tools/run_vm_asm_suite.py")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../impulse-graph-spec/tools/run_vm_asm_suite.py")
+        set(_IMPULSE_VM_ASM_SUITE "${CMAKE_CURRENT_SOURCE_DIR}/../../impulse-graph-spec/tools/run_vm_asm_suite.py")
+    endif()
+    if(Python3_Interpreter_FOUND AND _IMPULSE_VM_ASM_SUITE)
+        add_test(NAME test_vm_impas_spec
+                 COMMAND ${Python3_EXECUTABLE} ${_IMPULSE_VM_ASM_SUITE}
+                         --ocaml-bin $<TARGET_FILE:vm_fixture_batch_runner>
+                         --check-coverage)
+    endif()
+
     add_executable(bench_vm_e2e tests/bench_vm_e2e.cpp)
     target_link_libraries(bench_vm_e2e PRIVATE impulse_graph_static)
 
