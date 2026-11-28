@@ -112,8 +112,10 @@ static void expect_child_trap(void (*fn)(), const char* label) {
 }
 
 static void trap_assert() { IMPULSE_ASSERT(1 == 2); }
+#if !defined(IMPULSE_COVERAGE_TEST)
 static void trap_always() { (void)IMPULSE_ALWAYS(1 == 2); }
 static void trap_never()  { (void)IMPULSE_NEVER(1 == 1); }
+#endif
 static void trap_well_formed() {
     impulse_test_control(IMPULSE_TESTCTRL_NEVER_CORRUPT, 1);
     IMPULSE_WELL_FORMED_ASSERT(1 == 2);
@@ -122,8 +124,12 @@ static void trap_well_formed() {
 static void test_assert_failure_traps() {
 #if IMPULSE_ASSERTIONS_ACTIVE
     expect_child_trap(trap_assert, "test_assert_failure_traps[IMPULSE_ASSERT]");
+#if !defined(IMPULSE_COVERAGE_TEST)
     expect_child_trap(trap_always, "test_assert_failure_traps[IMPULSE_ALWAYS]");
     expect_child_trap(trap_never,  "test_assert_failure_traps[IMPULSE_NEVER]");
+#else
+    printf("  [SKIP] test_assert_failure_traps[IMPULSE_ALWAYS/NEVER] (folded to constants under IMPULSE_COVERAGE_TEST)\n");
+#endif
     expect_child_trap(trap_well_formed, "test_assert_failure_traps[IMPULSE_WELL_FORMED_ASSERT]");
 #else
     printf("  [SKIP] test_assert_failure_traps (assertions disabled in this build)\n");
