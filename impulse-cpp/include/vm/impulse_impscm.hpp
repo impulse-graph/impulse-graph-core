@@ -18,6 +18,16 @@
 
 namespace impulse::compiler {
 
+inline constexpr uint64_t kOPT_NONE                = 0ULL;
+inline constexpr uint64_t kOPT_REGISTER_REUSE      = 1ULL << 0;
+inline constexpr uint64_t kOPT_CSE_PEEPHOLE        = 1ULL << 1;
+inline constexpr uint64_t kOPT_INDEX_PUSHDOWN      = 1ULL << 2;
+inline constexpr uint64_t kOPT_CONJUNCTIVE_SPLIT   = 1ULL << 3;
+inline constexpr uint64_t kOPT_DCE                 = 1ULL << 4;
+inline constexpr uint64_t kOPT_WALK_FILTER_FUSION  = 1ULL << 5;
+inline constexpr uint64_t kOPT_COST_BASED_PLANNING = 1ULL << 6;
+inline constexpr uint64_t kOPT_DEFAULT             = (1ULL << 7) - 1ULL;
+
 inline constexpr std::array<int64_t, 19> kDecimalPow10 = {
     1LL,
     10LL,
@@ -128,6 +138,12 @@ public:
         const std::string& source,
         const impulse_snapshot_t* snapshot,
         bool enable_optimizations = true
+    );
+
+    static ImpScmCompileResult compile_with_flags(
+        const std::string& source,
+        const impulse_snapshot_t* snapshot,
+        uint64_t opt_flags
     );
 };
 

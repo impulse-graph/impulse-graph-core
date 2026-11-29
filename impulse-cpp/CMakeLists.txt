@@ -211,6 +211,9 @@ if(IMPULSE_BUILD_TESTS)
         test_impscm_cse_peephole
         test_impscm_morsel_dce
         test_impscm_conjunctive_filter
+        test_impscm_opt_flags
+        test_impscm_walk_filter_fusion
+        test_impscm_cost_based_stats
         test_imps_malicious_hardening
         test_property_snapshot
         test_vm

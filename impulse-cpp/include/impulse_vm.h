@@ -300,16 +300,44 @@ IMPULSE_API int impulse_vm_get_opcode_stats(
 );
 
 /**
- * 9. Compile an ImpScheme SSA (.impscm) source string against a bound snapshot
- *    into a validated .impb container.
- *    opt_level: 0 = opt-OFF, 1 = opt-ON.
- *    Returns 0 on success, non-zero on static validation/parse error (message written to err_buf).
- *    Caller frees *out_impb via impulse_vm_free_bytes().
+ * 9. ImpScheme SSA (.impscm) compiler 64-bit optimization flag bitmask constants.
+ */
+#define IMPULSE_OPT_NONE                (0ULL)
+#define IMPULSE_OPT_REGISTER_REUSE      (1ULL << 0)
+#define IMPULSE_OPT_CSE_PEEPHOLE        (1ULL << 1)
+#define IMPULSE_OPT_INDEX_PUSHDOWN      (1ULL << 2)
+#define IMPULSE_OPT_CONJUNCTIVE_SPLIT   (1ULL << 3)
+#define IMPULSE_OPT_DCE                 (1ULL << 4)
+#define IMPULSE_OPT_WALK_FILTER_FUSION  (1ULL << 5)
+#define IMPULSE_OPT_COST_BASED_PLANNING (1ULL << 6)
+#define IMPULSE_OPT_DEFAULT             ((1ULL << 7) - 1ULL)
+
+/**
+ * Compile an ImpScheme SSA (.impscm) source string against a bound snapshot
+ * into a validated .impb container.
+ * opt_level: 0 = IMPULSE_OPT_NONE, non-zero = IMPULSE_OPT_DEFAULT.
+ * Returns 0 on success, non-zero on static validation/parse error (message written to err_buf).
+ * Caller frees *out_impb via impulse_vm_free_bytes().
  */
 IMPULSE_API int impulse_compile_impscm(
     const char* impscm_src,
     const impulse_snapshot_t* snapshot,
     int opt_level,
+    uint8_t** out_impb,
+    size_t* out_len,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Compile an ImpScheme SSA (.impscm) source string with explicit 64-bit IMPULSE_OPT_* flags.
+ * Returns 0 on success, non-zero on static validation/parse error (message written to err_buf).
+ * Caller frees *out_impb via impulse_vm_free_bytes().
+ */
+IMPULSE_API int impulse_compile_impscm_flags(
+    const char* impscm_src,
+    const impulse_snapshot_t* snapshot,
+    uint64_t opt_flags,
     uint8_t** out_impb,
     size_t* out_len,
     char* err_buf,
