@@ -392,6 +392,7 @@ VmVector* decode_imps_attr_to_vec(const uint8_t* raw,
         std::memset(valid_bits, 0xFF, vwords * sizeof(uint64_t));
     }
     new (vec) VmVector();
+    vec->nullable = is_nullable;
     vec->length = n;
     vec->valid_bits = valid_bits;
 
@@ -698,7 +699,15 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
         uint32_t cnt = 0u;
         for (const auto& ie : snapshot->indexes) {
             if (ie.relation_id == 0xFFFFu) {
-                idx[cnt++] = {ie.domain_id, ie.attribute_index, VmStrSlice{}};
+                const uint8_t* ptr = nullptr;
+                uint64_t dbytes = 0u;
+                if (raw != nullptr && ie.data_offset > 0u && ie.data_bytes > 0u &&
+                    ie.data_offset <= fsz && ie.data_bytes <= fsz - ie.data_offset) {
+                    ptr = raw + ie.data_offset;
+                    dbytes = ie.data_bytes;
+                }
+                idx[cnt++] = {ie.domain_id, ie.attribute_index, VmStrSlice{},
+                              ie.index_type, ptr, dbytes, ie.payload_feature_mask};
             }
         }
         view.indexes = idx;
