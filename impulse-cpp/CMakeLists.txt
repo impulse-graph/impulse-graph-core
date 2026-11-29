@@ -209,6 +209,7 @@ if(IMPULSE_BUILD_TESTS)
         test_impscm_decimal64
         test_impscm_register_reuse
         test_impscm_cse_peephole
+        test_impscm_conjunctive_filter
         test_imps_malicious_hardening
         test_property_snapshot
         test_vm
