@@ -1,6 +1,7 @@
 #include "vm/impulse_impscm.hpp"
 #include "../impulse_graph_internal.hpp"
 #include "vm_internal.hpp"
+#include "opcodes/shared/vm_decimal64.hpp"
 
 #undef OP_HALT
 #undef OP_NOP
@@ -303,30 +304,34 @@ struct TypedVal {
     uint8_t scale = 0;
     bool is_const = false;
     int64_t const_val = 0;
+    bool known_empty = false;
 
     static TypedVal scalar(ValBank bank, uint8_t reg) noexcept {
-        return {bank, reg, 0xFFFFu, 0, 0, false, 0};
+        return {bank, reg, 0xFFFFu, 0, 0, false, 0, false};
     }
     static TypedVal scalar_with_dom(ValBank bank, uint8_t reg, uint16_t dom_id) noexcept {
-        return {bank, reg, dom_id, 0, 0, false, 0};
+        return {bank, reg, dom_id, 0, 0, false, 0, false};
     }
     static TypedVal const_int(uint8_t reg, int64_t val) noexcept {
-        return {ValBank::ScalarI64, reg, 0xFFFFu, 0, 0, true, val};
+        return {ValBank::ScalarI64, reg, 0xFFFFu, 0, 0, true, val, false};
     }
     static TypedVal decimal(uint8_t reg, uint16_t precision, uint8_t scale) noexcept {
-        return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, false, 0};
+        return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, false, 0, false};
     }
     static TypedVal const_decimal(uint8_t reg, uint16_t precision, uint8_t scale, int64_t unscaled) noexcept {
-        return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, true, unscaled};
+        return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, true, unscaled, false};
     }
     static TypedVal frontier(uint8_t reg, uint16_t dom_id) noexcept {
-        return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0};
+        return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, false};
+    }
+    static TypedVal empty_frontier(uint8_t reg, uint16_t dom_id) noexcept {
+        return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, true};
     }
     static TypedVal vec(ValBank bank, uint8_t reg, uint16_t dom_id) noexcept {
-        return {bank, reg, dom_id, 0, 0, false, 0};
+        return {bank, reg, dom_id, 0, 0, false, 0, false};
     }
     static TypedVal vec_decimal(uint8_t reg, uint16_t dom_id, uint16_t precision, uint8_t scale) noexcept {
-        return {ValBank::VecDecimal, reg, dom_id, precision, scale, false, 0};
+        return {ValBank::VecDecimal, reg, dom_id, precision, scale, false, 0, false};
     }
 
     OutputColumnMeta to_output_meta(const std::string& name, const std::string& collect_kind) const {
@@ -365,9 +370,14 @@ struct AttrInfo {
     uint8_t type_code = 0;
     uint16_t precision = 0;
     uint8_t scale = 0;
+    bool nullable = false;
 
     bool is_decimal() const noexcept {
         return type_code == kTypeCodeDecimal64 || type_code == kTypeCodeDecimal64Nullable;
+    }
+
+    bool is_nullable() const noexcept {
+        return nullable || (type_code & 0x80u) != 0u;
     }
 };
 
@@ -650,7 +660,8 @@ struct CompilerCtx {
                                     static_cast<uint16_t>(ai),
                                     desc.type_code,
                                     desc.reserved2,
-                                    desc.reserved1
+                                    desc.reserved1,
+                                    (desc.type_code & 0x80u) != 0u
                                 };
                             }
                         }
@@ -675,7 +686,8 @@ struct CompilerCtx {
                         static_cast<uint16_t>(ai),
                         desc.type_code,
                         desc.reserved2,
-                        desc.reserved1
+                        desc.reserved1,
+                        (desc.type_code & 0x80u) != 0u
                     };
                 }
             }
@@ -747,6 +759,14 @@ struct CompilerCtx {
         uint8_t delta = static_cast<uint8_t>(target_scale - v.scale);
         uint16_t new_p = static_cast<uint16_t>(std::min<int>(18, static_cast<int>(v.precision) + delta));
         if (is_scalar_bank(v.bank)) {
+            if (v.is_const) {
+                int64_t res = 0;
+                if (dec_rescale(v.const_val, static_cast<uint16_t>(delta), 0u, &res) == IMPULSE_VM_OK) {
+                    uint8_t dst = alloc_r();
+                    emit_const_i64(dst, res);
+                    return TypedVal::const_decimal(dst, new_p, target_scale, res);
+                }
+            }
             uint32_t saved_pin = pinned_r_mask;
             pin_r(v);
             uint8_t dst = alloc_r();
@@ -790,6 +810,29 @@ struct CompilerCtx {
             int int_digits = std::max(static_cast<int>(lhs.precision) - lhs.scale,
                                       static_cast<int>(rhs.precision) - rhs.scale);
             uint16_t p = static_cast<uint16_t>(std::min(18, int_digits + static_cast<int>(s) + 1));
+            if (!l_vec && !r_vec && lhs.is_const && rhs.is_const) {
+                int64_t a_val = lhs.const_val;
+                int64_t b_val = rhs.const_val;
+                impulse_vm_status_t st = IMPULSE_VM_OK;
+                uint8_t delta_l = static_cast<uint8_t>(s - lhs.scale);
+                if (delta_l > 0u) {
+                    st = dec_rescale(a_val, static_cast<uint16_t>(delta_l), 0u, &a_val);
+                }
+                uint8_t delta_r = static_cast<uint8_t>(s - rhs.scale);
+                if (st == IMPULSE_VM_OK && delta_r > 0u) {
+                    st = dec_rescale(b_val, static_cast<uint16_t>(delta_r), 0u, &b_val);
+                }
+                int64_t res = 0;
+                if (st == IMPULSE_VM_OK) {
+                    st = (head == "+") ? dec_add_chk(a_val, b_val, &res)
+                                       : dec_sub_chk(a_val, b_val, &res);
+                }
+                if (st == IMPULSE_VM_OK) {
+                    uint8_t dst = alloc_r();
+                    emit_const_i64(dst, res);
+                    return TypedVal::const_decimal(dst, p, s, res);
+                }
+            }
             TypedVal a = rescale_decimal_up(lhs, s);
             if (l_vec && a.reg != lhs.reg) {
                 unpin_if_dead_v(lhs.reg, a.reg, r_vec ? rhs.reg : 0xFFu);
@@ -847,6 +890,18 @@ struct CompilerCtx {
             int div_pow = raw_s - static_cast<int>(s);
 
             if (!l_vec && !r_vec) {
+                if (lhs.is_const && rhs.is_const) {
+                    int64_t res = 0;
+                    impulse_vm_status_t st = (div_pow == 0)
+                        ? dec_mul_chk(lhs.const_val, rhs.const_val, &res)
+                        : dec_mul_div_round(lhs.const_val, rhs.const_val,
+                                            kDecPow10[static_cast<size_t>(div_pow)], &res);
+                    if (st == IMPULSE_VM_OK) {
+                        uint8_t dst = alloc_r();
+                        emit_const_i64(dst, res);
+                        return TypedVal::const_decimal(dst, p, s, res);
+                    }
+                }
                 uint8_t dst = alloc_pinned_r();
                 if (div_pow == 0) {
                     b.emit(Opcode::OP_SCALAR_DECIMAL_ALU, subop::kSCALAR_DECIMAL_ALU_MUL_CHK,
@@ -883,6 +938,26 @@ struct CompilerCtx {
         int raw_k = static_cast<int>(s) - static_cast<int>(lhs.scale) + static_cast<int>(rhs.scale);
 
         if (!l_vec && !r_vec) {
+            if (lhs.is_const && rhs.is_const && rhs.const_val != 0LL) {
+                int64_t num_val = lhs.const_val;
+                int k = raw_k;
+                impulse_vm_status_t st = IMPULSE_VM_OK;
+                if (k > 18) {
+                    st = dec_rescale(num_val, static_cast<uint16_t>(k - 18), 0u, &num_val);
+                    if (st == IMPULSE_VM_OK) {
+                        k = 18;
+                    }
+                }
+                int64_t res = 0;
+                if (st == IMPULSE_VM_OK) {
+                    st = dec_mul_div_round(num_val, kDecPow10[static_cast<size_t>(k)], rhs.const_val, &res);
+                }
+                if (st == IMPULSE_VM_OK) {
+                    uint8_t dst = alloc_r();
+                    emit_const_i64(dst, res);
+                    return TypedVal::const_decimal(dst, p, s, res);
+                }
+            }
             uint8_t dst = alloc_pinned_r();
             if (!is_safe) {
                 TypedVal num = lhs;
@@ -1374,8 +1449,10 @@ struct CompilerCtx {
             throw std::runtime_error("PARSE_ERROR: unsupported node-filter op '" + op_str + "'");
         }
         AttrInfo ai = resolve_node_attr(src_f.dom_id, attr_name);
+        if (src_f.known_empty) {
+            return src_f;
+        }
         TypedVal rhs_val = eval_expr(rhs_expr);
-        uint8_t dst_f = alloc_f();
 
         if (ai.is_decimal() || is_decimal_bank(rhs_val.bank)) {
             uint16_t col_prec = 0;
@@ -1397,20 +1474,27 @@ struct CompilerCtx {
                 FoldedDecimalComparison fc = fold_decimal_comparison(
                     cmp_op, col_prec, col_scale, dec_rhs.const_val, dec_rhs.scale);
                 if (fc.kind == DecimalFoldKind::ALWAYS_FALSE) {
+                    uint8_t dst_f = alloc_f();
                     b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, src_f.dom_id, 0);
-                    return TypedVal::frontier(dst_f, src_f.dom_id);
+                    return TypedVal::empty_frontier(dst_f, src_f.dom_id);
                 }
                 if (fc.kind == DecimalFoldKind::ALWAYS_TRUE) {
+                    if (!ai.is_nullable()) {
+                        return src_f;
+                    }
+                    uint8_t dst_f = alloc_f();
                     b.emit_u16(Opcode::OP_NODE_FILTER, subop::kNODE_FILTER_IS_NOT_NULL, 0,
                                dst_f, src_f.reg, 0, 0, src_f.dom_id, ai.attr_id);
                     return TypedVal::frontier(dst_f, src_f.dom_id);
                 }
+                uint8_t dst_f = alloc_f();
                 uint8_t r_thresh = alloc_r();
                 b.emit_load_const_i64(r_thresh, fc.threshold_unscaled);
                 b.emit_u16(Opcode::OP_NODE_FILTER, cmp_op_to_node_filter_subop(fc.op), FLAG_SCALAR_RHS,
                            dst_f, src_f.reg, r_thresh, 0, src_f.dom_id, ai.attr_id);
                 return TypedVal::frontier(dst_f, src_f.dom_id);
             }
+            uint8_t dst_f = alloc_f();
             uint8_t r_cmp = dec_rhs.reg;
             if (dec_rhs.scale < col_scale) {
                 r_cmp = rescale_decimal_up(dec_rhs, col_scale).reg;
@@ -1429,6 +1513,7 @@ struct CompilerCtx {
             (is_float_bank(col_bank) && is_int_bank(rhs_val.bank))) {
             throw std::runtime_error("TYPE_MISMATCH: implicit int/float node-filter comparison forbidden; use (cast ...)");
         }
+        uint8_t dst_f = alloc_f();
         b.emit_u16(Opcode::OP_NODE_FILTER, cmp_op_to_node_filter_subop(cmp_op), FLAG_SCALAR_RHS,
                    dst_f, src_f.reg, rhs_val.reg, 0, src_f.dom_id, ai.attr_id);
         return TypedVal::frontier(dst_f, src_f.dom_id);
@@ -1643,6 +1728,15 @@ struct CompilerCtx {
             return TypedVal::frontier(dst, dom);
         }
 
+        if (head == "empty-frontier") {
+            if (e->elems.size() != 2 || e->elems[1]->kind != SExprKind::String)
+                throw std::runtime_error("PARSE_ERROR: (empty-frontier \"Dom\")");
+            uint16_t dom = resolve_domain(e->elems[1]->text);
+            uint8_t dst = alloc_f();
+            b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, dom, 0);
+            return TypedVal::empty_frontier(dst, dom);
+        }
+
         if (head == "seed") {
             if (e->elems.size() < 2 || e->elems[1]->kind != SExprKind::String)
                 throw std::runtime_error("PARSE_ERROR: (seed \"Dom\" id...)");
@@ -1650,6 +1744,7 @@ struct CompilerCtx {
             uint8_t dst = alloc_f();
             if (e->elems.size() == 2) {
                 b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, dom, 0);
+                return TypedVal::empty_frontier(dst, dom);
             } else {
                 TypedVal id0 = eval_expr(e->elems[2]);
                 if (id0.dom_id != 0xFFFFu && id0.dom_id != dom) {
@@ -1699,6 +1794,14 @@ struct CompilerCtx {
             if (has_exclude && excl_f.dom_id != out_dom) {
                 throw std::runtime_error("DOMAIN_MISMATCH: walk :exclude frontier domain mismatch");
             }
+            if (src_f.known_empty) {
+                if (out_dom == src_f.dom_id) {
+                    return src_f;
+                }
+                uint8_t dst = alloc_f();
+                b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, out_dom, 0);
+                return TypedVal::empty_frontier(dst, out_dom);
+            }
 
             uint8_t wsub = subop::kWALK_FWD;
             if (dir == ":fwd") {
@@ -1727,6 +1830,15 @@ struct CompilerCtx {
                 throw std::runtime_error("TYPE_MISMATCH: set-op requires frontiers");
             if (a.dom_id != bv.dom_id)
                 throw std::runtime_error("DOMAIN_MISMATCH: set-op domain mismatch");
+            if (head == "set-intersect") {
+                if (a.known_empty) return a;
+                if (bv.known_empty) return bv;
+            } else if (head == "set-diff") {
+                if (a.known_empty || bv.known_empty) return a;
+            } else if (head == "set-union") {
+                if (a.known_empty) return bv;
+                if (bv.known_empty) return a;
+            }
             uint8_t ssub = subop::kSET_OP_UNION;
             if (head == "set-intersect") ssub = subop::kSET_OP_INTERSECT;
             else if (head == "set-diff") ssub = subop::kSET_OP_DIFF;
