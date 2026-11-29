@@ -95,7 +95,8 @@ VM_OP_CASE(LANE_STATE_WALK) {
             if (rel->csc_row_off_len == 0u || v >= rel->csc_row_off_len - 1u) continue;
             for (uint32_t p = rel->csc_row_off(v); p < rel->csc_row_off(v + 1u); ++p) {
                 uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
-                p5_relax_lane_edge(v, u, p, k, semi, mask,
+                uint32_t e = rel->csc_edge_id(p);
+                p5_relax_lane_edge(v, u, e, k, semi, mask,
                                    scalar_w, scalar_w_valid, scalar_w_val, weight_col,
                                    ls->ls_vals, ls->ls_valid, ov->ls_vals, ov->ls_valid,
                                    ov->ls_witness, ov->ls_witness_valid, n_out, hits);

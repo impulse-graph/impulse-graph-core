@@ -1320,6 +1320,200 @@ void test_mcdc_snapshot_pass12_deep_decisions() {
     std::remove(stream_file.c_str());
 }
 
+// -----------------------------------------------------------------------------
+// 12. Domain Widths (u16/u32/u64), Empty Domains/Relations, Decimal64 & v0.10/v0.11 Guards
+// -----------------------------------------------------------------------------
+void test_mcdc_writer_widths_empty_decimal_and_v11_guards() {
+    std::cout << "[MC/DC Snapshot] Testing u16/u32/u64 widths, empty domains/rels, Decimal64 & v10/v11 guards..." << std::endl;
+
+    const char* snap_path = "__test_mcdc_v11_widths.imps";
+    impulse_writer_t* w = impulse_writer_create(snap_path, 0);
+    ASSERT_TRUE(w != nullptr);
+
+    // 1. Writer guard branches: null writer / oob domain / bad dense_id_width / bad decimal params
+    ASSERT_EQ(impulse_writer_set_domain_node_count(nullptr, 0, 10), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_set_domain_node_count(w, 5, 10), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_set_domain_dense_id_width(nullptr, 0, 2), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_set_domain_dense_id_width(w, 5, 2), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_set_domain_key_attr(nullptr, 0, 0), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_set_domain_key_attr(w, 5, 0), IMPULSE_ERR_INVALID_ARGUMENT);
+
+    ASSERT_EQ(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Small16"), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_add_domain(w, 1, IMPULSE_KEY_TYPE_INT32, "Std32"), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_add_domain(w, 2, IMPULSE_KEY_TYPE_INT64, "Big64"), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_add_domain(w, 3, IMPULSE_KEY_TYPE_INT32, "EmptyDom"), IMPULSE_OK);
+
+    // Dense ID widths: invalid (3), 0, 2, 4, 8
+    ASSERT_EQ(impulse_writer_set_domain_dense_id_width(w, 0, 3), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_set_domain_dense_id_width(w, 0, 0), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_set_domain_dense_id_width(w, 0, 2), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_set_domain_dense_id_width(w, 1, 4), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_set_domain_dense_id_width(w, 2, 8), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_set_domain_dense_id_width(w, 3, 2), IMPULSE_OK);
+
+    ASSERT_EQ(impulse_writer_set_domain_node_count(w, 0, 3), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_set_domain_node_count(w, 1, 3), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_set_domain_node_count(w, 2, 3), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_set_domain_node_count(w, 3, 0), IMPULSE_OK);
+    ASSERT_EQ(impulse_writer_set_domain_key_attr(w, 0, 0), IMPULSE_OK);
+
+    // Domain attribute guard branches: null writer, null name, oob domain, null/zero data
+    ASSERT_EQ(impulse_writer_add_domain_attribute(nullptr, 0, "a", 0x03, 1, nullptr, 0, nullptr, 0), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute(w, 0, nullptr, 0x03, 1, nullptr, 0, nullptr, 0), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute(w, 99, "a", 0x03, 1, nullptr, 0, nullptr, 0), IMPULSE_ERR_INVALID_ARGUMENT);
+    // Empty domain attribute (0 rows, null data)
+    ASSERT_EQ(impulse_writer_add_domain_attribute(w, 3, "empty_attr", 0x03, 1, nullptr, 0, nullptr, 0), IMPULSE_OK);
+
+    // Domain Decimal64 guard branches
+    int64_t dec_vals[3] = { 100, 200, 300 };
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(nullptr, 0, "d", 0x15, 1, 10, 2, dec_vals, sizeof(dec_vals)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(w, 0, nullptr, 0x15, 1, 10, 2, dec_vals, sizeof(dec_vals)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(w, 99, "d", 0x15, 1, 10, 2, dec_vals, sizeof(dec_vals)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(w, 0, "d", 0x03, 1, 10, 2, dec_vals, sizeof(dec_vals)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(w, 0, "d", 0x15, 1, 0, 0, dec_vals, sizeof(dec_vals)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(w, 0, "d", 0x15, 1, 19, 2, dec_vals, sizeof(dec_vals)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(w, 0, "d", 0x15, 1, 4, 5, dec_vals, sizeof(dec_vals)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(w, 0, "bal", 0x15, 1, 10, 2, dec_vals, sizeof(dec_vals)), IMPULSE_OK);
+    // Nullable Decimal64 (0x95) on domain 3 (0 rows -> null data)
+    ASSERT_EQ(impulse_writer_add_domain_attribute_decimal64(w, 3, "empty_dec", 0x95, 1, 10, 2, nullptr, 0), IMPULSE_OK);
+
+    // String attribute with 32-bit offsets on domain 1
+    const char str_data[] = "ab\0cd\0ef";
+    uint32_t str_offs[4] = { 0, 3, 6, 8 };
+    ASSERT_EQ(impulse_writer_add_domain_attribute(w, 1, "label", 0x0B, 0, str_data, sizeof(str_data) - 1, str_offs, sizeof(str_offs)), IMPULSE_OK);
+
+    // Relations:
+    // rel 0: u16 target, 64-bit edge offsets, with CSC + COO
+    uint64_t r0_csr_off[4] = { 0, 1, 2, 2 };
+    uint16_t r0_csr_col[2] = { 1, 2 };
+    uint64_t r0_csc_off[4] = { 0, 0, 1, 2 };
+    uint16_t r0_csc_col[2] = { 0, 1 };
+    uint16_t r0_coo_src[2] = { 0, 1 };
+    uint16_t r0_coo_tgt[2] = { 1, 2 };
+    uint64_t r0_coo_eid[2] = { 0, 1 };
+    ASSERT_EQ(impulse_writer_add_relation_ex(
+        w, 0, 0, IMPULSE_ENC_RAW, 2, 8, 3, 2, 0,
+        r0_csr_off, sizeof(r0_csr_off), r0_csr_col, sizeof(r0_csr_col),
+        r0_csc_off, sizeof(r0_csc_off), r0_csc_col, sizeof(r0_csc_col),
+        r0_coo_src, sizeof(r0_coo_src), r0_coo_tgt, sizeof(r0_coo_tgt),
+        r0_coo_eid, sizeof(r0_coo_eid), 1), IMPULSE_OK);
+
+    // rel 1: u64 target, 64-bit edge offsets
+    uint64_t r1_off[4] = { 0, 1, 1, 2 };
+    uint64_t r1_col[2] = { 2, 0 };
+    ASSERT_EQ(impulse_writer_add_relation(w, 2, 2, IMPULSE_ENC_RAW, 3, 2, 0,
+                                          r1_off, sizeof(r1_off), r1_col, sizeof(r1_col)), IMPULSE_OK);
+
+    // rel 2: empty relation (0 nodes, 0 edges)
+    ASSERT_EQ(impulse_writer_add_relation(w, 3, 3, IMPULSE_ENC_RAW, 0, 0, 0,
+                                          nullptr, 0, nullptr, 0), IMPULSE_ERR_INVALID_ARGUMENT);
+    uint32_t empty_off[1] = { 0 };
+    uint32_t empty_col[1] = { 0 };
+    ASSERT_EQ(impulse_writer_add_relation(w, 3, 3, IMPULSE_ENC_RAW, 0, 0, 0,
+                                          empty_off, sizeof(empty_off), empty_col, 0), IMPULSE_OK);
+
+    // Relation Decimal64 guard branches
+    int64_t rel_dec[2] = { 50, 75 };
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(nullptr, 0, "rd", 0x15, 1, 10, 2, rel_dec, sizeof(rel_dec)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(w, 0, nullptr, 0x15, 1, 10, 2, rel_dec, sizeof(rel_dec)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(w, 99, "rd", 0x15, 1, 10, 2, rel_dec, sizeof(rel_dec)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(w, 0, "rd", 0x03, 1, 10, 2, rel_dec, sizeof(rel_dec)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(w, 0, "rd", 0x15, 0, 10, 2, rel_dec, sizeof(rel_dec)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(w, 0, "rd", 0x15, 1, 0, 0, rel_dec, sizeof(rel_dec)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(w, 0, "rd", 0x15, 1, 19, 2, rel_dec, sizeof(rel_dec)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(w, 0, "rd", 0x15, 1, 4, 5, rel_dec, sizeof(rel_dec)), IMPULSE_ERR_INVALID_ARGUMENT);
+    ASSERT_EQ(impulse_writer_add_attribute_decimal64(w, 0, "fee", 0x15, 1, 10, 2, rel_dec, sizeof(rel_dec)), IMPULSE_OK);
+    // Empty attribute on empty relation (null data)
+    ASSERT_EQ(impulse_writer_add_attribute(w, 2, "empty_ra", 0x03, 1, nullptr, 0, nullptr, 0), IMPULSE_OK);
+
+    // Index with null/0 data
+    ASSERT_EQ(impulse_writer_add_index(w, 0, 0xFFFF, 0, 0x01, "empty_idx", nullptr, 0, 0), IMPULSE_OK);
+
+    ASSERT_EQ(impulse_writer_finalize(w), IMPULSE_OK);
+    impulse_writer_destroy(w);
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap = impulse_snapshot_open(snap_path, &st);
+    ASSERT_EQ(st, IMPULSE_OK);
+    ASSERT_TRUE(snap != nullptr);
+    ASSERT_EQ(impulse_snapshot_domain_count(snap), 4u);
+    ASSERT_EQ(impulse_snapshot_relation_count(snap), 3u);
+    ASSERT_TRUE(impulse_snapshot_is_reachable(snap, 0, 0, 1));
+    ASSERT_TRUE(impulse_snapshot_is_reachable(snap, 1, 0, 2));
+    ASSERT_FALSE(impulse_snapshot_is_reachable(snap, 2, 0, 0));
+
+    // Compaction with u16 & u64 domains + empty delta + additions-only delta
+    {
+        impulse_delta_layer_t* d_empty = impulse_delta_layer_create(0, 0, "");
+        impulse_delta_layer_t* d_add = impulse_delta_layer_create(2, 2, "");
+        impulse_delta_layer_add_edge(d_add, 1, 2);
+        impulse_delta_layer_t* deltas[] = { d_empty, d_add };
+        const char* comp_out = "__test_mcdc_v11_compact.imps";
+        ASSERT_EQ(impulse_snapshot_compact_to_file(snap, deltas, 2, comp_out), IMPULSE_OK);
+        impulse_delta_layer_destroy(d_empty);
+        impulse_delta_layer_destroy(d_add);
+        std::remove(comp_out);
+    }
+
+    impulse_snapshot_close(snap);
+    std::remove(snap_path);
+
+    // 2. Malformed v0.10 / v0.11 domain dense_id_width & node_count overflow guards
+    const char* bad_path = "__test_mcdc_v11_bad_dom.imps";
+    auto write_v11_dom_test = [&](uint8_t dense_w, uint64_t node_cnt, uint8_t rel_nw, uint8_t rel_ew) {
+        std::vector<uint8_t> buf(16384, 0u);
+        impulse_snapshot_header_t hdr{};
+        hdr.magic = IMPULSE_MAGIC;
+        hdr.version = 0x000Bu;
+        hdr.data_offset = 4096;
+        hdr.domain_count = 1;
+        hdr.relation_count = (rel_nw != 0 || rel_ew != 0) ? 1 : 0;
+        hdr.header_checksum = compute_test_crc16(reinterpret_cast<const uint8_t*>(&hdr), 0x3E);
+        std::memcpy(buf.data(), &hdr, sizeof(hdr));
+        uint32_t sb = 3;
+        std::memcpy(buf.data() + 4096, &sb, 4);
+        buf[4100] = '\0'; buf[4101] = 'D'; buf[4102] = '\0';
+        size_t cur = 4096 + 128;
+        impulse_domain_catalog_entry_t dom{};
+        dom.domain_id = 0;
+        dom.name_offset = 1;
+        dom.dense_id_width = dense_w;
+        dom.node_count = node_cnt;
+        std::memcpy(buf.data() + cur, &dom, sizeof(dom));
+        cur += 128;
+        if (hdr.relation_count > 0) {
+            impulse_relation_directory_entry_v0_11_t rel{};
+            rel.relation_id = 0;
+            rel.src_domain_id = 0;
+            rel.tgt_domain_id = 0;
+            rel.encoding_id = IMPULSE_ENC_RAW;
+            rel.node_id_width = rel_nw;
+            rel.edge_index_width = rel_ew;
+            std::memcpy(buf.data() + cur, &rel, sizeof(rel));
+        }
+        std::ofstream ofs(bad_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(buf.data()), buf.size());
+    };
+
+    // Invalid dense_id_width = 3
+    write_v11_dom_test(3, 10, 0, 0);
+    ASSERT_EQ(impulse_snapshot_open(bad_path, &st), nullptr);
+    // dense_id_width = 2 with node_count > 65536
+    write_v11_dom_test(2, 70000ULL, 0, 0);
+    ASSERT_EQ(impulse_snapshot_open(bad_path, &st), nullptr);
+    // dense_id_width = 4 with node_count > 2^32
+    write_v11_dom_test(4, 0x100000001ULL, 0, 0);
+    ASSERT_EQ(impulse_snapshot_open(bad_path, &st), nullptr);
+    // Invalid relation node_id_width = 3
+    write_v11_dom_test(4, 10, 3, 4);
+    ASSERT_EQ(impulse_snapshot_open(bad_path, &st), nullptr);
+    // Invalid relation edge_index_width = 2
+    write_v11_dom_test(4, 10, 4, 2);
+    ASSERT_EQ(impulse_snapshot_open(bad_path, &st), nullptr);
+
+    std::remove(bad_path);
+}
+
 int main() {
     std::cout << "================================================================" << std::endl;
     std::cout << " Impulse Snapshot MC/DC Condition Independence & Boundary Suite" << std::endl;
@@ -1336,6 +1530,7 @@ int main() {
     test_mcdc_snapshot_edge_cases_and_decisions();
     test_mcdc_snapshot_pass8_deep_decisions();
     test_mcdc_snapshot_pass12_deep_decisions();
+    test_mcdc_writer_widths_empty_decimal_and_v11_guards();
 
     std::cout << "================================================================" << std::endl;
     std::cout << " ALL SNAPSHOT MC/DC CONDITION INDEPENDENCE TESTS PASSED!" << std::endl;

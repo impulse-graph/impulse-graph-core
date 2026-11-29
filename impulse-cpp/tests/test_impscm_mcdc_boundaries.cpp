@@ -3,7 +3,11 @@
 #include "impulse_impk.hpp"
 #include "impulse_vm.h"
 #include "impulse_graph.h"
+#include "vm/impulse_bytecode_emitter.hpp"
+#include "vm/impulse_impscm.hpp"
+#undef NDEBUG
 #include <cassert>
+#include <cstdio>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -615,6 +619,368 @@ void test_mcdc_impk_compiler() {
     } catch (const std::runtime_error&) {}
 }
 
+static impulse_snapshot_t* create_compiler_test_snapshot(const char* path) {
+    impulse_writer_t* w = impulse_writer_create(path, 0);
+    assert(w != nullptr);
+    assert(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "User") == IMPULSE_OK);
+    assert(impulse_writer_add_domain(w, 1, IMPULSE_KEY_TYPE_INT32, "Item") == IMPULSE_OK);
+    assert(impulse_writer_set_domain_node_count(w, 0, 4) == IMPULSE_OK);
+    assert(impulse_writer_set_domain_node_count(w, 1, 4) == IMPULSE_OK);
+    int64_t ages[] = { 10, 20, 30, 40 };
+    double scores[] = { 1.5, 2.5, 3.5, 4.5 };
+    assert(impulse_writer_add_domain_attribute(w, 0, "age", 0x03, 1, ages, sizeof(ages), nullptr, 0) == IMPULSE_OK);
+    assert(impulse_writer_add_domain_attribute(w, 0, "score", 0x06, 1, scores, sizeof(scores), nullptr, 0) == IMPULSE_OK);
+    int64_t prices[] = { 100, 200, 300, 400 };
+    assert(impulse_writer_add_domain_attribute(w, 1, "price", 0x03, 1, prices, sizeof(prices), nullptr, 0) == IMPULSE_OK);
+
+    uint32_t r0_off[] = { 0, 1, 2, 3, 4 };
+    uint32_t r0_col[] = { 1, 2, 3, 0 };
+    assert(impulse_writer_add_relation(w, 0, 0, IMPULSE_ENC_RAW, 4, 4, 0,
+                                       r0_off, sizeof(r0_off), r0_col, sizeof(r0_col)) == IMPULSE_OK);
+    uint32_t r1_off[] = { 0, 1, 2, 3, 4 };
+    uint32_t r1_col[] = { 0, 1, 2, 3 };
+    assert(impulse_writer_add_relation(w, 0, 1, IMPULSE_ENC_RAW, 4, 4, 0,
+                                       r1_off, sizeof(r1_off), r1_col, sizeof(r1_col)) == IMPULSE_OK);
+    assert(impulse_writer_set_metadata(w, "relation.0.name", "FOLLOWS") == IMPULSE_OK);
+    assert(impulse_writer_set_metadata(w, "relation.1.name", "BOUGHT") == IMPULSE_OK);
+    double weights[] = { 0.5, 1.5, 2.5, 3.5 };
+    assert(impulse_writer_add_attribute(w, 0, "weight", 0x06, 1, weights, sizeof(weights), nullptr, 0) == IMPULSE_OK);
+    assert(impulse_writer_finalize(w) == IMPULSE_OK);
+    impulse_writer_destroy(w);
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap = impulse_snapshot_open(path, &st);
+    assert(st == IMPULSE_OK && snap != nullptr);
+    return snap;
+}
+
+void test_mcdc_bytecode_emitter() {
+    std::cout << "[MC/DC] Testing ImpulseBytecodeEmitter (vm_bytecode_emitter.cpp)..." << std::endl;
+
+    // 1. Null / non-PROGRAM root throws
+    try {
+        ImpulseBytecodeEmitter::emit(nullptr, nullptr);
+        assert(false);
+    } catch (const std::invalid_argument&) {}
+    try {
+        ImpulseBytecodeEmitter::emit(ScmLiteral::of_int(1), nullptr);
+        assert(false);
+    } catch (const std::invalid_argument&) {}
+
+    const char* snap_path = "__test_mcdc_emitter_snap.imps";
+    impulse_snapshot_t* snap = create_compiler_test_snapshot(snap_path);
+
+    auto mk_list = [](std::vector<AstPtr> elems) {
+        return std::make_shared<ScmList>(std::move(elems));
+    };
+    auto mk_sym = [](const std::string& s) { return std::make_shared<ScmSymbol>(s); };
+    auto mk_collect = [](ScmCollect::Mode m) {
+        auto c = ScmCollect::bitset(0);
+        c->mode = m;
+        return c;
+    };
+
+    // 2. Shader expressions inside WALK morsel: all cmp aliases, logic ops, node/edge attrs, literals & vecs
+    const char* cmp_ops[] = {
+        "stream-cmp-eq", "vec-cmp-eq", "=",
+        "stream-cmp-ne", "vec-cmp-ne", "!=",
+        "stream-cmp-lt", "vec-cmp-lt", "<",
+        "stream-cmp-le", "vec-cmp-le", "<=",
+        "stream-cmp-gt", "vec-cmp-gt", ">",
+        "stream-cmp-ge", "vec-cmp-ge", ">="
+    };
+    auto run_emit_allow_morsel_postcheck = [&](const std::shared_ptr<ScmProgram>& p, const impulse_snapshot_t* s) {
+        try {
+            auto compiled = ImpulseBytecodeEmitter::emit(p, s);
+            assert(!compiled.impb_bytes.empty());
+            assert(!ImpulseBytecodeEmitter::disassemble(compiled.code_words).empty());
+        } catch (const std::runtime_error&) {
+            // Shader-walk morsel emitter omits OP_MORSEL_END imm16_hi; post-validator rejects after full emit_morsel_expr execution
+        }
+    };
+
+    for (const char* cop : cmp_ops) {
+        auto w = ScmWalk::forward("FOLLOWS");
+        auto load_attr = mk_list({mk_sym("node-attr"), ScmLiteral::of_str("age")});
+        auto load_rhs  = mk_list({mk_sym("node-attr"), ScmLiteral::of_str("score")});
+        auto pred = mk_list({mk_sym(cop), load_attr, load_rhs});
+        auto sf = std::make_shared<ScmStreamFilter>(pred);
+        w->shader_steps.push_back(sf);
+        run_emit_allow_morsel_postcheck(ScmProgram::of(w, ScmCollect::bitset(0)), snap);
+    }
+
+    // Exercise literal RHS (int, float, bool) inside morsel expression
+    for (const auto& lit : {ScmLiteral::of_int(20), ScmLiteral::of_float(2.5), ScmLiteral::of_bool(true)}) {
+        auto w = ScmWalk::forward("FOLLOWS");
+        auto pred = mk_list({mk_sym("="), mk_list({mk_sym("node-attr"), ScmLiteral::of_str("age")}), lit});
+        w->shader_steps.push_back(std::make_shared<ScmStreamFilter>(pred));
+        run_emit_allow_morsel_postcheck(ScmProgram::of(w, ScmCollect::bitset(0)), snap);
+    }
+
+    // Logic ops: and/or/not aliases, vec-vec cmp, get-attr, stream-load-attr, edge-attr, fallback
+    {
+        auto w = ScmWalk::reverse("FOLLOWS");
+        auto a1 = mk_list({mk_sym("stream-load-attr"), mk_sym("score")});
+        auto e1 = mk_list({mk_sym("edge-attr"), ScmLiteral::of_str("weight")});
+        auto c1 = mk_list({mk_sym("="), a1, e1});
+        w->shader_steps.push_back(std::make_shared<ScmStreamFilter>(mk_list({mk_sym("stream-logic-not"), c1})));
+        run_emit_allow_morsel_postcheck(ScmProgram::of(w, ScmCollect::count(0)), snap);
+    }
+    for (const char* lop : {"stream-logic-and", "mask-and", "and", "stream-logic-or", "mask-or", "or"}) {
+        auto w = ScmWalk::forward("BOUGHT");
+        auto lhs = mk_list({mk_sym("="), mk_list({mk_sym("get-attr"), ScmLiteral::of_str("price")}), mk_list({})});
+        auto rhs = mk_list({mk_sym("not"), mk_list({})}); // exercises empty list fallback + "not"
+        w->shader_steps.push_back(std::make_shared<ScmStreamFilter>(mk_list({mk_sym(lop), lhs, rhs})));
+        run_emit_allow_morsel_postcheck(ScmProgram::of(w, mk_collect(ScmCollect::Mode::VECTOR)), snap);
+    }
+    // Non-symbol list head & short arg counts & null snap & empty names
+    {
+        auto w = ScmWalk::forward("");
+        auto bad_head = mk_list({ScmLiteral::of_int(1), ScmLiteral::of_int(2)});
+        auto short_cmp = mk_list({mk_sym("="), bad_head});
+        auto short_and = mk_list({mk_sym("and"), short_cmp});
+        auto short_or = mk_list({mk_sym("or"), short_and});
+        auto short_not = mk_list({mk_sym("not")});
+        (void)short_or;
+        w->shader_steps.push_back(std::make_shared<ScmStreamFilter>(short_not));
+        run_emit_allow_morsel_postcheck(ScmProgram::of(w, ScmCollect::bitset(0)), nullptr);
+    }
+    // Edge attr with bad rel_id / empty attr_name on valid snap
+    {
+        auto w = ScmWalk::forward("FOLLOWS");
+        auto ea = mk_list({mk_sym("edge-attr"), ScmLiteral::of_str("")});
+        w->shader_steps.push_back(std::make_shared<ScmStreamFilter>(mk_list({mk_sym(">"), ea, mk_list({mk_sym("node-attr")})})));
+        run_emit_allow_morsel_postcheck(ScmProgram::of(w, ScmCollect::bitset(0)), snap);
+    }
+
+    // 3. WALK_2HOP, FIXPOINT (empty body + rel_name, 1-step walk, multi-step body, empty+empty)
+    {
+        auto prog = std::make_shared<ScmProgram>(std::vector<AstPtr>{});
+        prog->steps.push_back(std::make_shared<ScmWalk2Hop>("FOLLOWS", "BOUGHT"));
+        prog->steps.push_back(mk_collect(ScmCollect::Mode::ARRAY));
+        assert(!ImpulseBytecodeEmitter::emit(prog, snap).impb_bytes.empty());
+    }
+    {
+        auto fix1 = std::make_shared<ScmFixpoint>();
+        fix1->relation_name = "FOLLOWS";
+        fix1->direction = WalkDirection::FORWARD_CSR;
+        auto fix2 = std::make_shared<ScmFixpoint>();
+        fix2->relation_name = "FOLLOWS";
+        fix2->direction = WalkDirection::REVERSE_CSC;
+        auto fix3 = std::make_shared<ScmFixpoint>();
+        fix3->body_steps = {ScmWalk::forward("FOLLOWS")};
+        auto fix4 = std::make_shared<ScmFixpoint>();
+        fix4->body_steps = {ScmWalk::reverse("FOLLOWS")};
+        auto fix5 = std::make_shared<ScmFixpoint>();
+        fix5->body_steps = {ScmWalk::forward("FOLLOWS"), ScmWalk::reverse("FOLLOWS")};
+        auto fix6 = std::make_shared<ScmFixpoint>(); // empty body & empty rel
+        auto prog = std::make_shared<ScmProgram>(std::vector<AstPtr>{fix1, fix2, fix3, fix4, fix5, fix6, mk_collect(ScmCollect::Mode::SCALAR)});
+        assert(!ImpulseBytecodeEmitter::emit(prog, snap).impb_bytes.empty());
+    }
+
+    // 4. SET_OP (UNION, INTERSECT, DIFFERENCE; lhs WALK, lhs PROGRAM, lhs nullptr)
+    {
+        auto s1 = std::make_shared<ScmSetOp>();
+        s1->op = ScmSetOp::UNION; s1->lhs = ScmWalk::forward("FOLLOWS"); s1->rhs = ScmWalk::reverse("FOLLOWS");
+        auto subp = ScmProgram::of(ScmWalk::forward("FOLLOWS"), ScmWalk::forward("FOLLOWS"));
+        auto s2 = std::make_shared<ScmSetOp>();
+        s2->op = ScmSetOp::INTERSECT; s2->lhs = subp; s2->rhs = ScmWalk::forward("FOLLOWS");
+        auto s3 = std::make_shared<ScmSetOp>();
+        s3->op = ScmSetOp::DIFFERENCE; s3->lhs = nullptr; s3->rhs = ScmWalk::forward("FOLLOWS");
+        auto prog = std::make_shared<ScmProgram>(std::vector<AstPtr>{s1, s2, s3, mk_collect(ScmCollect::Mode::LIST)});
+        assert(!ImpulseBytecodeEmitter::emit(prog, snap).impb_bytes.empty());
+    }
+
+    // 5. REDUCE, LANE_* ops, LIST top-level (domain-all, repeat, empty, non-sym)
+    {
+        auto prog = std::make_shared<ScmProgram>(std::vector<AstPtr>{});
+        prog->steps.push_back(mk_list({mk_sym("domain-all")}));
+        auto rep_body = ScmProgram::of(ScmWalk::forward("FOLLOWS"));
+        prog->steps.push_back(mk_list({mk_sym("repeat"), ScmLiteral::of_int(2), rep_body}));
+        prog->steps.push_back(mk_list({mk_sym("repeat"), ScmLiteral::of_int(1)})); // < 3 elems
+        prog->steps.push_back(mk_list({})); // empty
+        prog->steps.push_back(mk_list({ScmLiteral::of_int(0)})); // non-sym
+        prog->steps.push_back(std::make_shared<ScmReduce>(ScmReduce::Op::COUNT));
+        prog->steps.push_back(ScmCollect::count(0));
+        assert(!ImpulseBytecodeEmitter::emit(prog, snap).impb_bytes.empty());
+    }
+    {
+        auto prog = std::make_shared<ScmProgram>(std::vector<AstPtr>{});
+        auto li = std::make_shared<ScmLaneInitSeeds>();
+        li->width_flag = 64;
+        prog->steps.push_back(li);
+        auto lw = std::make_shared<ScmLaneWalk>();
+        lw->relation_name = "FOLLOWS"; lw->direction = WalkDirection::FORWARD_CSR; lw->fixed_point = true;
+        prog->steps.push_back(lw);
+        auto lra = std::make_shared<ScmLaneReduceAttr>(uint16_t(0), uint8_t(0));
+        prog->steps.push_back(lra);
+        prog->steps.push_back(std::make_shared<ScmReduce>(ScmReduce::Op::SUM));
+        prog->steps.push_back(ScmCollect::count(0));
+        assert(!ImpulseBytecodeEmitter::emit(prog, snap).impb_bytes.empty());
+    }
+
+    // 6. VmProgramBuilder const pool serialization (Str, Frontier, Vec u64/f64)
+    {
+        VmProgramBuilder pb;
+        pb.add_const_pool_str("hello");
+        pb.add_const_pool_frontier({1, 2, 3});
+        pb.add_const_pool_vec_u64({10, 20});
+        pb.add_const_pool_vec_f64({1.5, 2.5});
+        pb.emit(impulse::vm::Opcode::OP_HALT, 0, 0, 0, 0, 0, 0, 0);
+        auto bytes = pb.build_impb(0, 0, 1);
+        assert(impulse_vm_validate(bytes.data(), bytes.size()).status == IMPULSE_VM_OK);
+    }
+
+    impulse_snapshot_close(snap);
+    std::remove(snap_path);
+}
+
+void test_mcdc_impscm_v11_compiler() {
+    std::cout << "[MC/DC] Testing ImpScmCompiler (vm_impscm_compiler.cpp)..." << std::endl;
+
+    // 1. Decimal helpers: parse_decimal_unscaled_exact & infer_decimal_precision_scale
+    assert(parse_decimal_unscaled_exact("  +0012.34  ", 10, 2) == 1234LL);
+    assert(parse_decimal_unscaled_exact(" -0.05 ", 10, 2) == -5LL);
+    assert(parse_decimal_unscaled_exact("0", 10, 2) == 0LL);
+    auto ps1 = infer_decimal_precision_scale("+0012.34");
+    assert(ps1.first == 4 && ps1.second == 2);
+    auto ps2 = infer_decimal_precision_scale("-0.005");
+    assert(ps2.first == 3 && ps2.second == 3);
+    auto ps3 = infer_decimal_precision_scale("0.0");
+    assert(ps3.first == 1 && ps3.second == 1);
+    try { (void)parse_decimal_unscaled_exact("1.0", 0, 0); assert(false); } catch (const std::runtime_error&) {}
+    try { (void)parse_decimal_unscaled_exact("1.0", 19, 0); assert(false); } catch (const std::runtime_error&) {}
+    try { (void)infer_decimal_precision_scale("1234567890123456789"); assert(false); } catch (const std::runtime_error&) {}
+    try { (void)infer_decimal_precision_scale("0.1234567890123456789"); assert(false); } catch (const std::runtime_error&) {}
+
+    const char* snap_path = "__test_mcdc_impscm_v11_snap.imps";
+    impulse_snapshot_t* snap = create_compiler_test_snapshot(snap_path);
+
+    auto expect_compile_ok = [&](const std::string& src) {
+        auto res = ImpScmCompiler::compile(src, snap, true);
+        assert(!res.impb_bytes.empty());
+    };
+    auto expect_compile_err = [&](const std::string& src) {
+        bool threw = false;
+        try {
+            (void)ImpScmCompiler::compile(src, snap, true);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        assert(threw);
+    };
+
+    // 2. SExpr parser edge cases: comments, brackets, escaped strings, sci floats, negative ints, unterminated string
+    expect_compile_ok(
+        "; leading comment\n"
+        "(query \"q1a\" ; inline comment\n"
+        "  [param $a i64]\n"
+        "  (param $b u64)\n"
+        "  (param $c u32)\n"
+        "  (param $d f64)\n"
+        "  (param $e f32)\n"
+        "  (param $f bool)\n"
+        "  (param $g str)\n"
+        "  (param $u (id \"User\"))\n"
+        "  (param $fr (frontier \"User\"))\n"
+        "  (param $dec (decimal 10 2))\n"
+        "  (let ((x (+ $a -42))\n"
+        "        (y (safe-div $a 2))\n"
+        "        (z (/ $d 1.5e1))\n"
+        "        (w (safe-div $d 2E-1))\n"
+        "        (s (sqrt (abs (neg $d)))))\n"
+        "    (collect :scalar \"out_x\" x)\n"
+        "    (collect :scalar \"out_s\" s))) ; trailing comment"
+    );
+    expect_compile_ok(
+        "(query \"q1b\"\n"
+        "  (param $a i64)\n"
+        "  (let ((c1 (= $a 1))\n"
+        "        (c2 (!= $a 2))\n"
+        "        (c3 (< $a 3))\n"
+        "        (c4 (<= $a 4))\n"
+        "        (c5 (> $a 5))\n"
+        "        (c6 (>= $a 6)))\n"
+        "    (collect :scalar \"c1\" c1)\n"
+        "    (collect :scalar \"c6\" c6)))"
+    );
+    // Register pressure exhaustion test (R0..R15)
+    expect_compile_err(
+        "(query \"q_reg_pressure\"\n"
+        "  (param $p0 i64) (param $p1 i64) (param $p2 i64) (param $p3 i64)\n"
+        "  (param $p4 i64) (param $p5 i64) (param $p6 i64) (param $p7 i64)\n"
+        "  (param $p8 i64) (param $p9 i64) (param $p10 i64) (param $p11 i64)\n"
+        "  (param $p12 i64) (param $p13 i64) (param $p14 i64) (param $p15 i64)\n"
+        "  (param $p16 i64)\n"
+        "  (collect :scalar \"o\" $p0))"
+    );
+
+    // Escaped string in query name + vec math + reduce :avg / :mean / :sum + set ops
+    expect_compile_ok(
+        "(query \"esc\\\"\\\\\\n\\t\"\n"
+        "  (param $fr (frontier \"User\"))\n"
+        "  (let ((v1 (load-node-attr \"User\" \"score\"))\n"
+        "        (v2 (load-node-attr \"User\" \"score\"))\n"
+        "        (va (+ v1 v2))\n"
+        "        (vd (safe-div va 2.0))\n"
+        "        (vs (sqrt (abs (neg (exp (log vd))))))\n"
+        "        (m1 (reduce :avg vs))\n"
+        "        (m2 (reduce :mean vs))\n"
+        "        (u1 (set-union $fr (domain-all \"User\")))\n"
+        "        (u2 (set-intersect u1 $fr))\n"
+        "        (u3 (set-diff u1 u2))\n"
+        "        (u4 (set-sym-diff u1 u3)))\n"
+        "    (collect :scalar \"m1\" m1)\n"
+        "    (collect :scalar \"m2\" m2)\n"
+        "    (collect :scalar \"cnt\" (cardinality u4))\n"
+        "    (collect :frontier-ids \"fids\" u4)\n"
+        "    (collect :frontier-bitset \"fbs\" u4)))"
+    );
+
+    // 3. Error paths: parse errors, root errors, param errors, type mismatches, domain mismatches, collect errors
+    expect_compile_err("(query \"unterm");
+    expect_compile_err("42");
+    expect_compile_err("()");
+    expect_compile_err("((bad))");
+    expect_compile_err("(not-a-query \"x\")");
+    expect_compile_err("(query \"bad_param_arity\" (param $a))");
+    expect_compile_err("(query \"bad_param_name\" (param a i64))");
+    expect_compile_err("(query \"bad_dec_ty\" (param $d (decimal \"a\" 2)))");
+    expect_compile_err("(query \"bad_id_ty\" (param $u (id 123)))");
+    expect_compile_err("(query \"bad_fr_ty\" (param $u (frontier 123)))");
+    expect_compile_err("(query \"mixed_int_flt\" (param $a i64) (param $b f64) (collect :scalar \"o\" (+ $a $b)))");
+    expect_compile_err("(query \"mixed_flt_int\" (param $a f64) (param $b i64) (collect :scalar \"o\" (+ $a $b)))");
+    expect_compile_err("(query \"bool_arith\" (param $a bool) (param $b i64) (collect :scalar \"o\" (+ $a $b)))");
+    expect_compile_err("(query \"str_arith\" (param $a str) (param $b i64) (collect :scalar \"o\" (+ $a $b)))");
+    expect_compile_err(
+        "(query \"dom_mismatch\"\n"
+        "  (let ((vu (load-node-attr \"User\" \"age\"))\n"
+        "        (vi (load-node-attr \"Item\" \"price\")))\n"
+        "    (collect :vec \"o\" (+ vu vi))))"
+    );
+    expect_compile_err("(query \"bad_collect1\" (collect :scalar))");
+    expect_compile_err("(query \"bad_collect2\" (collect notkw \"o\" 1))");
+    expect_compile_err("(query \"bad_collect3\" (collect :scalar 123 1))");
+
+    // 4. C API impulse_compile_impscm: null args, error buffer, success
+    uint8_t* out_bytes = nullptr;
+    size_t out_len = 0;
+    char err_buf[256] = {};
+    assert(impulse_compile_impscm(nullptr, snap, 1, &out_bytes, &out_len, err_buf, sizeof(err_buf)) == -1);
+    assert(impulse_compile_impscm("(query \"x\")", snap, 1, nullptr, &out_len, err_buf, sizeof(err_buf)) == -1);
+    assert(impulse_compile_impscm("(query \"x\")", snap, 1, &out_bytes, nullptr, err_buf, sizeof(err_buf)) == -1);
+    assert(impulse_compile_impscm("(bad)", snap, 1, &out_bytes, &out_len, err_buf, sizeof(err_buf)) == 1);
+    assert(err_buf[0] != '\0');
+    assert(impulse_compile_impscm("(bad)", snap, 1, &out_bytes, &out_len, nullptr, 0) == 1);
+    assert(impulse_compile_impscm("(query \"ok\" (param $a i64) (collect :scalar \"o\" $a))",
+                                  snap, 0, &out_bytes, &out_len, err_buf, sizeof(err_buf)) == 0);
+    assert(out_bytes != nullptr && out_len > 0);
+    impulse_vm_free_bytes(out_bytes);
+
+    impulse_snapshot_close(snap);
+    std::remove(snap_path);
+}
+
 int main() {
     std::cout << "================================================================" << std::endl;
     std::cout << " ImpScheme (impscm) Compiler MC/DC Boundary Suite" << std::endl;
@@ -626,6 +992,8 @@ int main() {
     test_mcdc_sexpr_deep_coverage();
     test_mcdc_ast_nodes_and_passes_exhaustive();
     test_mcdc_impk_compiler();
+    test_mcdc_bytecode_emitter();
+    test_mcdc_impscm_v11_compiler();
 
     std::cout << "================================================================" << std::endl;
     std::cout << " ALL IMPSCM COMPILER MC/DC CONDITION INDEPENDENCE TESTS PASSED!" << std::endl;

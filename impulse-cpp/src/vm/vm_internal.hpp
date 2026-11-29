@@ -419,6 +419,7 @@ struct VmRelView {
     const uint8_t*  csr_col_idx_raw = nullptr;
     const uint8_t*  csc_row_off_raw = nullptr;
     const uint8_t*  csc_col_idx_raw = nullptr;
+    const uint8_t*  csc_edge_id_raw = nullptr;
     const uint8_t*  coo_src_raw     = nullptr;
     const uint8_t*  coo_tgt_raw     = nullptr;
     const uint8_t*  coo_edge_id_raw = nullptr;
@@ -544,6 +545,20 @@ struct VmRelView {
         uint64_t x = 0;
         std::memcpy(&x, csc_col_idx_raw + static_cast<size_t>(e) * 8u, 8u);
         return x;
+    }
+
+    inline uint32_t csc_edge_id(uint32_t p) const noexcept {
+        if (csc_edge_id_raw) {
+            if (edge_idx_width == 8u) {
+                uint64_t x = 0;
+                std::memcpy(&x, csc_edge_id_raw + static_cast<size_t>(p) * 8u, 8u);
+                return static_cast<uint32_t>(x);
+            }
+            uint32_t x = 0;
+            std::memcpy(&x, csc_edge_id_raw + static_cast<size_t>(p) * 4u, 4u);
+            return x;
+        }
+        return p;
     }
 };
 

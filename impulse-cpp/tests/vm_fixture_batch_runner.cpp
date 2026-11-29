@@ -778,6 +778,7 @@ std::string run_fixture_json(const std::string& profile,
     std::vector<std::vector<uint64_t>> owned_col_tgts;
     std::vector<std::vector<uint32_t>> owned_csc_offs;
     std::vector<std::vector<uint32_t>> owned_csc_srcs;
+    std::vector<std::vector<uint32_t>> owned_csc_eids;
     std::vector<std::vector<uint32_t>> owned_ea_ids;
     std::vector<std::vector<VmVector*>> owned_ea_vecs;
     if (preloaded_snap != nullptr) {
@@ -796,6 +797,7 @@ std::string run_fixture_json(const std::string& profile,
         owned_col_tgts.resize(n_rel);
         owned_csc_offs.resize(n_rel);
         owned_csc_srcs.resize(n_rel);
+        owned_csc_eids.resize(n_rel);
         owned_ea_ids.resize(n_rel);
         owned_ea_vecs.resize(n_rel);
 
@@ -867,12 +869,39 @@ std::string run_fixture_json(const std::string& profile,
             }
             if (fl[0] || fl[1] || fl[2] || fl[3]) {
                 uint32_t n_tgt = (td < dom_cards.size()) ? static_cast<uint32_t>(dom_cards[td]) : 0u;
+                uint32_t csr_rows = owned_row_offs[rid].empty() ? 0u : static_cast<uint32_t>(owned_row_offs[rid].size() - 1u);
                 if (auto cit = rel_csc.find(r16); cit != rel_csc.end()) {
                     owned_csc_offs[rid] = cit->second.first;
                     owned_csc_srcs[rid] = cit->second.second;
+                    owned_csc_eids[rid].resize(owned_csc_srcs[rid].size());
+                    // Map each CSC entry (u -> v) to its canonical CSR edge index
+                    std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> uv_to_eids;
+                    for (uint32_t u = 0; u < csr_rows; ++u) {
+                        for (uint32_t e = owned_row_offs[rid][u]; e < owned_row_offs[rid][u + 1u]; ++e) {
+                            uint32_t v = static_cast<uint32_t>(owned_col_tgts[rid][e]);
+                            uv_to_eids[{u, v}].push_back(e);
+                        }
+                    }
+                    std::map<std::pair<uint32_t, uint32_t>, size_t> uv_cursor;
+                    uint32_t csc_rows = owned_csc_offs[rid].empty() ? 0u : static_cast<uint32_t>(owned_csc_offs[rid].size() - 1u);
+                    for (uint32_t v = 0; v < csc_rows; ++v) {
+                        uint32_t p0 = owned_csc_offs[rid][v];
+                        uint32_t p1 = owned_csc_offs[rid][v + 1u];
+                        for (uint32_t p = p0; p < p1 && p < owned_csc_srcs[rid].size(); ++p) {
+                            uint32_t u = owned_csc_srcs[rid][p];
+                            auto it_e = uv_to_eids.find({u, v});
+                            if (it_e != uv_to_eids.end()) {
+                                size_t& idx = uv_cursor[{u, v}];
+                                if (idx < it_e->second.size()) {
+                                    owned_csc_eids[rid][p] = it_e->second[idx++];
+                                    continue;
+                                }
+                            }
+                            owned_csc_eids[rid][p] = p;
+                        }
+                    }
                 } else {
                     owned_csc_offs[rid].assign(static_cast<size_t>(n_tgt) + 1u, 0u);
-                    uint32_t csr_rows = owned_row_offs[rid].empty() ? 0u : static_cast<uint32_t>(owned_row_offs[rid].size() - 1u);
                     uint32_t total = 0u;
                     for (uint32_t u = 0; u < csr_rows; ++u) {
                         for (uint32_t e = owned_row_offs[rid][u]; e < owned_row_offs[rid][u + 1u]; ++e) {
@@ -885,18 +914,22 @@ std::string run_fixture_json(const std::string& profile,
                     }
                     for (uint32_t v = 0; v < n_tgt; ++v) owned_csc_offs[rid][v + 1u] += owned_csc_offs[rid][v];
                     owned_csc_srcs[rid].assign(total, 0u);
+                    owned_csc_eids[rid].assign(total, 0u);
                     std::vector<uint32_t> cur(owned_csc_offs[rid].begin(), owned_csc_offs[rid].begin() + n_tgt);
                     for (uint32_t u = 0; u < csr_rows; ++u) {
                         for (uint32_t e = owned_row_offs[rid][u]; e < owned_row_offs[rid][u + 1u]; ++e) {
                             uint64_t v = owned_col_tgts[rid][e];
                             if (v < n_tgt) {
-                                owned_csc_srcs[rid][cur[static_cast<size_t>(v)]++] = u;
+                                uint32_t pos = cur[static_cast<size_t>(v)]++;
+                                owned_csc_srcs[rid][pos] = u;
+                                owned_csc_eids[rid][pos] = e;
                             }
                         }
                     }
                 }
                 rv.csc_row_off_raw = owned_csc_offs[rid].empty() ? nullptr : reinterpret_cast<const uint8_t*>(owned_csc_offs[rid].data());
                 rv.csc_col_idx_raw = owned_csc_srcs[rid].empty() ? nullptr : reinterpret_cast<const uint8_t*>(owned_csc_srcs[rid].data());
+                rv.csc_edge_id_raw = owned_csc_eids[rid].empty() ? nullptr : reinterpret_cast<const uint8_t*>(owned_csc_eids[rid].data());
                 rv.csc_row_off_len = static_cast<uint32_t>(owned_csc_offs[rid].size());
             }
             rv.has_csr = fl[0];
