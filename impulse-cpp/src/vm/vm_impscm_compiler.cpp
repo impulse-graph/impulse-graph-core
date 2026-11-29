@@ -191,8 +191,8 @@ struct Parser {
         std::string tok = src.substr(start, pos - start);
         auto node = std::make_shared<SExpr>();
         node->text = tok;
-        if (tok == "#t") { node->kind = SExprKind::Bool; node->b_val = true; return node; }
-        if (tok == "#f") { node->kind = SExprKind::Bool; node->b_val = false; return node; }
+        if (tok == "#t" || tok == "true") { node->kind = SExprKind::Bool; node->b_val = true; return node; }
+        if (tok == "#f" || tok == "false") { node->kind = SExprKind::Bool; node->b_val = false; return node; }
         if (tok == "null") { node->kind = SExprKind::Null; return node; }
         if (!tok.empty() && tok[0] == ':') { node->kind = SExprKind::Keyword; return node; }
         if (!tok.empty() && tok[0] == '$') { node->kind = SExprKind::Param; return node; }
@@ -319,6 +319,14 @@ struct TypedVal {
     }
     static TypedVal const_int(uint8_t reg, int64_t val) noexcept {
         return {ValBank::ScalarI64, reg, 0xFFFFu, 0, 0, true, val, false, false, false};
+    }
+    static TypedVal const_float(uint8_t reg, double val) noexcept {
+        int64_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(bits));
+        return {ValBank::ScalarF64, reg, 0xFFFFu, 0, 0, true, bits, false, false, false};
+    }
+    static TypedVal const_bool(uint8_t reg, bool val) noexcept {
+        return {ValBank::ScalarBool, reg, 0xFFFFu, 0, 0, true, val ? 1LL : 0LL, false, false, false};
     }
     static TypedVal decimal(uint8_t reg, uint16_t precision, uint8_t scale) noexcept {
         return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, false, 0, false, false, false};
@@ -741,12 +749,17 @@ struct CompilerCtx {
         uint8_t base = static_cast<uint8_t>(ai.type_code & 0x7Fu);
         switch (base) {
             case 0x05u:
-            case 0x06u: return ValBank::VecF64;
+            case 0x06u:
+            case 0x07u: return ValBank::VecF64;
+            case 0x08u:
             case 0x09u:
+            case 0x11u:
+            case 0x12u:
+            case 0x13u:
+            case 0x14u: return ValBank::VecU64;
+            case 0x0Au:
+            case 0x0Bu: return ValBank::VecStr;
             case 0x0Fu: return ValBank::VecBool;
-            case 0x0Au: return ValBank::VecStr;
-            case 0x07u:
-            case 0x08u: return ValBank::VecU64;
             default: return ValBank::VecI64;
         }
     }
@@ -1369,6 +1382,38 @@ struct CompilerCtx {
         return TypedVal::vec(ValBank::VecBool, dst, out_dom);
     }
 
+    static bool eval_cmp_order(DecimalCmpOp op, int cmp) noexcept {
+        switch (op) {
+            case DecimalCmpOp::EQ: return cmp == 0;
+            case DecimalCmpOp::NE: return cmp != 0;
+            case DecimalCmpOp::LT: return cmp < 0;
+            case DecimalCmpOp::LE: return cmp <= 0;
+            case DecimalCmpOp::GT: return cmp > 0;
+            case DecimalCmpOp::GE: return cmp >= 0;
+        }
+        return false;
+    }
+
+    static int compare_decimal_exact(int64_t a, uint8_t sa, int64_t b, uint8_t sb) noexcept {
+        if (a == 0LL && b == 0LL) return 0;
+        if (a < 0LL && b >= 0LL) return -1;
+        if (a >= 0LL && b < 0LL) return 1;
+        const bool neg = (a < 0LL);
+        const uint64_t ua = dec_abs_u64(a);
+        const uint64_t ub = dec_abs_u64(b);
+        uint64_t ahi = 0ULL, alo = ua;
+        uint64_t bhi = 0ULL, blo = ub;
+        if (sa < sb) {
+            dec_mul_u64_to_u128(ua, static_cast<uint64_t>(kDecPow10[sb - sa]), &ahi, &alo);
+        } else if (sb < sa) {
+            dec_mul_u64_to_u128(ub, static_cast<uint64_t>(kDecPow10[sa - sb]), &bhi, &blo);
+        }
+        int mag_cmp = 0;
+        if (ahi != bhi) mag_cmp = (ahi < bhi) ? -1 : 1;
+        else if (alo != blo) mag_cmp = (alo < blo) ? -1 : 1;
+        return neg ? -mag_cmp : mag_cmp;
+    }
+
     TypedVal eval_comparison(const std::string& head, const TypedVal& lhs, const TypedVal& rhs) {
         PinGuard pg(pinned_r_mask, pinned_v_mask);
         pin_r(lhs);
@@ -1387,6 +1432,15 @@ struct CompilerCtx {
             bool l_vec = is_vec_bank(dl.bank);
             bool r_vec = is_vec_bank(dr.bank);
             uint16_t out_dom = l_vec ? dl.dom_id : (r_vec ? dr.dom_id : 0xFFFFu);
+
+            // Compile-time constant scalar decimal comparison folding
+            if (!l_vec && !r_vec && dl.is_const && dr.is_const) {
+                int cmp = compare_decimal_exact(dl.const_val, dl.scale, dr.const_val, dr.scale);
+                bool res = eval_cmp_order(cmp_op, cmp);
+                uint8_t dst = alloc_r();
+                emit_const_i64(dst, res ? 1LL : 0LL);
+                return TypedVal::const_bool(dst, res);
+            }
 
             // Compile-time boundary folding (both vec <op> lit AND symmetric lit <op> vec)
             if (l_vec && !r_vec && dr.is_const) {
@@ -1431,6 +1485,33 @@ struct CompilerCtx {
             throw std::runtime_error("TYPE_MISMATCH: implicit int/float comparison forbidden; use (cast ...)");
         }
         if (!is_vec_bank(lhs.bank) && !is_vec_bank(rhs.bank)) {
+            if (lhs.is_const && rhs.is_const) {
+                bool res = false;
+                if (is_float_bank(lhs.bank) && is_float_bank(rhs.bank)) {
+                    double a = 0.0, bv = 0.0;
+                    std::memcpy(&a, &lhs.const_val, sizeof(a));
+                    std::memcpy(&bv, &rhs.const_val, sizeof(bv));
+                    switch (cmp_op) {
+                        case DecimalCmpOp::EQ: res = (a == bv); break;
+                        case DecimalCmpOp::NE: res = (a != bv); break;
+                        case DecimalCmpOp::LT: res = (a < bv); break;
+                        case DecimalCmpOp::LE: res = (a <= bv); break;
+                        case DecimalCmpOp::GT: res = (a > bv); break;
+                        case DecimalCmpOp::GE: res = (a >= bv); break;
+                    }
+                } else if (lhs.bank == ValBank::ScalarU64 && rhs.bank == ValBank::ScalarU64) {
+                    uint64_t ua = static_cast<uint64_t>(lhs.const_val);
+                    uint64_t ub = static_cast<uint64_t>(rhs.const_val);
+                    int cmp = (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
+                    res = eval_cmp_order(cmp_op, cmp);
+                } else {
+                    int cmp = (lhs.const_val < rhs.const_val) ? -1 : ((lhs.const_val > rhs.const_val) ? 1 : 0);
+                    res = eval_cmp_order(cmp_op, cmp);
+                }
+                uint8_t dst = alloc_r();
+                emit_const_i64(dst, res ? 1LL : 0LL);
+                return TypedVal::const_bool(dst, res);
+            }
             uint8_t dst = alloc_r();
             if (is_float_bank(lhs.bank)) {
                 emit_scalar_f64_cmp(cmp_op, dst, lhs.reg, rhs.reg);
@@ -1492,7 +1573,7 @@ struct CompilerCtx {
                 FoldedDecimalComparison fc_lo = fold_decimal_comparison(
                     DecimalCmpOp::GE, col_prec, col_scale, dec_lo.const_val, dec_lo.scale);
                 if (fc_lo.kind == DecimalFoldKind::ALWAYS_FALSE) {
-                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, dom_id, 0);
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
                     return TypedVal::empty_frontier(dst_f, dom_id);
                 }
                 int64_t lo_thresh = (fc_lo.kind == DecimalFoldKind::ALWAYS_TRUE)
@@ -1522,7 +1603,7 @@ struct CompilerCtx {
                     FoldedDecimalComparison fc_hi = fold_decimal_comparison(
                         hi_cmp, col_prec, col_scale, dec_hi.const_val, dec_hi.scale);
                     if (fc_hi.kind == DecimalFoldKind::ALWAYS_FALSE) {
-                        b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, dom_id, 0);
+                        b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
                         return TypedVal::empty_frontier(dst_f, dom_id);
                     }
                     int64_t hi_thresh = 0;
@@ -1612,7 +1693,7 @@ struct CompilerCtx {
                 FoldedDecimalComparison fc = fold_decimal_comparison(
                     cmp_op, col_prec, col_scale, dec_lo.const_val, dec_lo.scale);
                 if (fc.kind == DecimalFoldKind::ALWAYS_FALSE) {
-                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, dom_id, 0);
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
                     return TypedVal::empty_frontier(dst_f, dom_id);
                 }
                 if (fc.kind == DecimalFoldKind::ALWAYS_TRUE) {
@@ -1790,6 +1871,14 @@ struct CompilerCtx {
             }
             node_filter_var = prev_var;
             node_filter_dom = prev_dom;
+            if (pred_vec.bank == ValBank::ScalarBool && pred_vec.is_const) {
+                if (pred_vec.const_val == 0LL) {
+                    uint8_t dst_f = alloc_f();
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
+                    return TypedVal::empty_frontier(dst_f, dom_id);
+                }
+                return sf;
+            }
             if (pred_vec.bank != ValBank::VecBool) {
                 throw std::runtime_error(std::string("TYPE_MISMATCH: node-filter predicate must evaluate to BOOL vector, got ") +
                                          val_bank_name(pred_vec.bank));
@@ -1849,7 +1938,7 @@ struct CompilerCtx {
                     cmp_op, col_prec, col_scale, dec_rhs.const_val, dec_rhs.scale);
                 if (fc.kind == DecimalFoldKind::ALWAYS_FALSE) {
                     uint8_t dst_f = alloc_f();
-                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, dom_id, 0);
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
                     return TypedVal::empty_frontier(dst_f, dom_id);
                 }
                 if (fc.kind == DecimalFoldKind::ALWAYS_TRUE) {
@@ -2041,12 +2130,12 @@ struct CompilerCtx {
         if (e->kind == SExprKind::Float) {
             uint8_t r = alloc_r();
             emit_const_f64(r, e->f_val);
-            return TypedVal::scalar(ValBank::ScalarF64, r);
+            return TypedVal::const_float(r, e->f_val);
         }
         if (e->kind == SExprKind::Bool) {
             uint8_t r = alloc_r();
             emit_const_i64(r, e->b_val ? 1LL : 0LL);
-            return TypedVal::scalar(ValBank::ScalarBool, r);
+            return TypedVal::const_bool(r, e->b_val);
         }
         if (e->kind == SExprKind::String) {
             uint8_t r = alloc_r();
@@ -2127,7 +2216,7 @@ struct CompilerCtx {
                 throw std::runtime_error("PARSE_ERROR: (empty-frontier \"Dom\")");
             uint16_t dom = resolve_domain(e->elems[1]->text);
             uint8_t dst = alloc_f();
-            b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, dom, 0);
+            b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, 0, dom);
             return TypedVal::empty_frontier(dst, dom);
         }
 
@@ -2137,17 +2226,17 @@ struct CompilerCtx {
             uint16_t dom = resolve_domain(e->elems[1]->text);
             uint8_t dst = alloc_f();
             if (e->elems.size() == 2) {
-                b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, dom, 0);
+                b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, 0, dom);
                 return TypedVal::empty_frontier(dst, dom);
             } else {
                 TypedVal id0 = eval_expr(e->elems[2]);
                 if (id0.dom_id != 0xFFFFu && id0.dom_id != dom) {
                     throw std::runtime_error("DOMAIN_MISMATCH: seed id domain mismatch");
                 }
-                b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_SINGLE_REG, 0, dst, id0.reg, 0, 0, dom, 0);
+                b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_SINGLE_REG, 0, dst, id0.reg, 0, 0, 0, dom);
                 for (size_t i = 3; i < e->elems.size(); ++i) {
                     TypedVal idi = eval_expr(e->elems[i]);
-                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_INSERT_REG, 0, dst, idi.reg, 0, 0, dom, 0);
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_INSERT_REG, 0, dst, idi.reg, 0, 0, 0, dom);
                 }
             }
             return TypedVal::frontier(dst, dom);
@@ -2193,7 +2282,7 @@ struct CompilerCtx {
                     return src_f;
                 }
                 uint8_t dst = alloc_f();
-                b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, out_dom, 0);
+                b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, 0, out_dom);
                 return TypedVal::empty_frontier(dst, out_dom);
             }
 
@@ -2755,6 +2844,451 @@ struct CompilerCtx {
     }
 };
 
+bool is_dce_bailout_op(uint8_t op_raw) noexcept {
+    switch (static_cast<Opcode>(op_raw)) {
+        case Opcode::OP_JMP:
+        case Opcode::OP_JCC:
+        case Opcode::OP_LOOP_DECR:
+        case Opcode::OP_CALL:
+        case Opcode::OP_RET:
+        case Opcode::OP_WALK_MORSEL:
+        case Opcode::OP_FILTER_MORSEL:
+        case Opcode::OP_MORSEL_COMMIT:
+        case Opcode::OP_MORSEL_END:
+        case Opcode::OP_SPILL:
+        case Opcode::OP_RELOAD:
+        case Opcode::OP_SWAP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Returns destination bank for pure register-producing ops: 0=R, 1=F, 2=V, -1=unknown/bailout.
+int pure_dst_bank(uint8_t op_raw, uint8_t subop) noexcept {
+    switch (static_cast<Opcode>(op_raw)) {
+        case Opcode::OP_LOAD_CONST:
+        case Opcode::OP_SCALAR_INT_ALU:
+        case Opcode::OP_SCALAR_FP_ALU:
+        case Opcode::OP_SCALAR_3VL:
+        case Opcode::OP_SCALAR_DECIMAL_ALU:
+        case Opcode::OP_SET_CARDINALITY:
+        case Opcode::OP_SET_CONTAINS:
+        case Opcode::OP_VEC_REDUCE:
+        case Opcode::OP_HAS_TOPOLOGY:
+            return 0; // R
+        case Opcode::OP_FSEED:
+        case Opcode::OP_INIT_DOMAIN_SPAN:
+        case Opcode::OP_SET_OP:
+        case Opcode::OP_SET_COMPLEMENT:
+        case Opcode::OP_WALK:
+        case Opcode::OP_WALK_FILTERED:
+        case Opcode::OP_NODE_FILTER:
+        case Opcode::OP_INDEX_SCAN:
+            return 1; // F
+        case Opcode::OP_SPMV:
+        case Opcode::OP_LOAD_COLUMN:
+        case Opcode::OP_GATHER_NODE_ATTR:
+        case Opcode::OP_GATHER_EDGE_ATTR:
+        case Opcode::OP_GATHER_VEC:
+        case Opcode::OP_VEC_CMP:
+        case Opcode::OP_VEC_3VL_OP:
+        case Opcode::OP_VEC_STR_PRED:
+        case Opcode::OP_VEC_MATH_ARITH:
+        case Opcode::OP_VEC_MATH_EXP_LOG:
+        case Opcode::OP_VEC_MATH_TRIG_HYP:
+        case Opcode::OP_VEC_MATH_ACT:
+        case Opcode::OP_VEC_INT_BITWISE:
+        case Opcode::OP_VEC_TERNARY:
+        case Opcode::OP_VEC_BLEND:
+        case Opcode::OP_COALESCE:
+        case Opcode::OP_VEC_INIT:
+        case Opcode::OP_VEC_DECIMAL_ALU:
+            return 2; // V
+        case Opcode::OP_DEGREE:
+            return (subop == subop::kDEGREE_VEC_FWD_V || subop == subop::kDEGREE_VEC_REV_V) ? 2 : 0;
+        case Opcode::OP_LOAD_CONST_POOL:
+            if (subop == subop::kLOAD_CONST_POOL_STR) return 0;
+            if (subop == subop::kLOAD_CONST_POOL_FRONTIER) return 1;
+            return 2;
+        case Opcode::OP_LOAD_PARAM:
+            return (subop == subop::kLOAD_PARAM_SCALAR) ? 0
+                 : (subop == subop::kLOAD_PARAM_FRONTIER ? 1 : 2);
+        case Opcode::OP_MOV:
+            if (subop == subop::kMOV_R || subop == subop::kMOV_CLEAR_R) return 0;
+            if (subop == subop::kMOV_F || subop == subop::kMOV_CLEAR_F) return 1;
+            return 2;
+        case Opcode::OP_SET_CONVERT:
+            return (subop == subop::kSET_CONVERT_V2F_IDS || subop == subop::kSET_CONVERT_B2F) ? 1 : 2;
+        case Opcode::OP_VEC_POINT:
+            return (subop == subop::kVEC_POINT_VEC_GET || subop == subop::kVEC_POINT_VEC_LEN) ? 0 : 2;
+        default:
+            return -1;
+    }
+}
+
+// Post-lowering backward register-liveness Dead Code Elimination (DCE) pass over straight-line
+// impOps v0.11 bytecode. Preserves (word, ext_word) pairs when FLAG_EXTENDED is set, and safely
+// bails out on any program containing control-flow jumps, calls, morsel blocks, or stack spills.
+void eliminate_dead_code(std::vector<uint64_t>& words) {
+    if (words.empty()) return;
+
+    struct InsnSpan {
+        size_t start;
+        uint8_t len;
+    };
+    std::vector<InsnSpan> spans;
+    spans.reserve(words.size());
+    for (size_t i = 0; i < words.size();) {
+        const uint64_t w = words[i];
+        const uint8_t op = IMP_OPCODE(w);
+        const uint8_t flags = IMP_FLAGS(w);
+        const uint8_t len = ((flags & FLAG_EXTENDED) != 0u && i + 1u < words.size()) ? 2u : 1u;
+        if (is_dce_bailout_op(op)) {
+            return;
+        }
+        spans.push_back({i, len});
+        i += len;
+    }
+
+    const size_t n_insns = spans.size();
+    std::vector<uint8_t> keep(n_insns, 0u);
+    uint16_t live_r = 0u;
+    uint16_t live_f = 0u;
+    uint16_t live_v = 0u;
+    size_t kept_word_count = 0u;
+
+    for (size_t rev = n_insns; rev > 0u; --rev) {
+        const size_t idx = rev - 1u;
+        const uint64_t w = words[spans[idx].start];
+        const uint8_t op_raw = IMP_OPCODE(w);
+        const Opcode op = static_cast<Opcode>(op_raw);
+        const uint8_t subop = IMP_SUBOP(w);
+        const uint8_t flags = IMP_FLAGS(w);
+        const uint8_t s1 = IMP_S1(w);
+        const uint8_t dst = IMP_DST(w);
+        const uint8_t s3 = IMP_S3(w);
+        const uint8_t s2 = IMP_S2(w);
+        const bool masked = (flags & FLAG_MASKED_S3) != 0u;
+        const bool scalar_rhs = (flags & FLAG_SCALAR_RHS) != 0u;
+        const bool accum = (flags & FLAG_ACCUM) != 0u;
+
+        // Side-effecting / root ops: always keep
+        switch (op) {
+            case Opcode::OP_HALT:
+            case Opcode::OP_NOP:
+            case Opcode::OP_TRAP:
+            case Opcode::OP_THROW:
+            case Opcode::OP_SET_MAX_DOP:
+                keep[idx] = 1u;
+                kept_word_count += spans[idx].len;
+                continue;
+            case Opcode::OP_ASSERT:
+                keep[idx] = 1u;
+                kept_word_count += spans[idx].len;
+                if (subop == subop::kASSERT_NONEMPTY_F || subop == subop::kASSERT_EMPTY_F) {
+                    live_f |= static_cast<uint16_t>(1u << s1);
+                } else {
+                    live_r |= static_cast<uint16_t>(1u << s1);
+                }
+                continue;
+            case Opcode::OP_STABLE_CHECK:
+                keep[idx] = 1u;
+                kept_word_count += spans[idx].len;
+                live_f |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                continue;
+            case Opcode::OP_COLLECT:
+                keep[idx] = 1u;
+                kept_word_count += spans[idx].len;
+                if (subop == subop::kCOLLECT_FRONTIER_BITSET || subop == subop::kCOLLECT_FRONTIER_IDS) {
+                    live_f |= static_cast<uint16_t>(1u << s1);
+                } else if (subop == subop::kCOLLECT_VEC || subop == subop::kCOLLECT_TABLE_COL) {
+                    live_v |= static_cast<uint16_t>(1u << s1);
+                } else if (subop == subop::kCOLLECT_SCALAR) {
+                    live_r |= static_cast<uint16_t>(1u << s1);
+                }
+                if (masked) {
+                    live_f |= static_cast<uint16_t>(1u << s3);
+                }
+                continue;
+            default:
+                break;
+        }
+
+        const int dst_bank = pure_dst_bank(op_raw, subop);
+        if (dst_bank < 0) {
+            // Unknown / unhandled op: bail out conservatively
+            return;
+        }
+
+        const uint16_t dst_bit = static_cast<uint16_t>(1u << dst);
+        const bool dst_live = (dst_bank == 0) ? ((live_r & dst_bit) != 0u)
+                            : ((dst_bank == 1) ? ((live_f & dst_bit) != 0u)
+                                               : ((live_v & dst_bit) != 0u));
+        if (!dst_live) {
+            continue;
+        }
+
+        keep[idx] = 1u;
+        kept_word_count += spans[idx].len;
+
+        const bool in_place = accum
+            || (op == Opcode::OP_FSEED &&
+                (subop == subop::kFSEED_INSERT_REG || subop == subop::kFSEED_REMOVE_REG))
+            || (op == Opcode::OP_VEC_POINT && subop == subop::kVEC_POINT_VEC_SET);
+        if (!in_place) {
+            if (dst_bank == 0) live_r = static_cast<uint16_t>(live_r & ~dst_bit);
+            else if (dst_bank == 1) live_f = static_cast<uint16_t>(live_f & ~dst_bit);
+            else live_v = static_cast<uint16_t>(live_v & ~dst_bit);
+        }
+
+        // Mark all source registers live
+        switch (op) {
+            case Opcode::OP_LOAD_CONST:
+            case Opcode::OP_LOAD_CONST_POOL:
+            case Opcode::OP_LOAD_PARAM:
+            case Opcode::OP_LOAD_COLUMN:
+            case Opcode::OP_HAS_TOPOLOGY:
+                break;
+            case Opcode::OP_INIT_DOMAIN_SPAN:
+                if (subop != subop::kINIT_DOMAIN_SPAN_ALL_SPAN) {
+                    live_r |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                }
+                break;
+            case Opcode::OP_FSEED:
+                if (subop == subop::kFSEED_SINGLE_REG ||
+                    subop == subop::kFSEED_INSERT_REG ||
+                    subop == subop::kFSEED_REMOVE_REG) {
+                    live_r |= static_cast<uint16_t>(1u << s1);
+                }
+                break;
+            case Opcode::OP_MOV:
+                if (subop == subop::kMOV_R) live_r |= static_cast<uint16_t>(1u << s1);
+                else if (subop == subop::kMOV_F) live_f |= static_cast<uint16_t>(1u << s1);
+                else if (subop == subop::kMOV_V) live_v |= static_cast<uint16_t>(1u << s1);
+                break;
+            case Opcode::OP_SCALAR_INT_ALU:
+                live_r |= static_cast<uint16_t>(1u << s1);
+                if (subop != subop::kSCALAR_INT_ALU_NOT) {
+                    live_r |= static_cast<uint16_t>(1u << s2);
+                }
+                break;
+            case Opcode::OP_SCALAR_FP_ALU:
+                live_r |= static_cast<uint16_t>(1u << s1);
+                if (subop <= subop::kSCALAR_FP_ALU_DIV ||
+                    subop == subop::kSCALAR_FP_ALU_MIN ||
+                    subop == subop::kSCALAR_FP_ALU_MAX ||
+                    subop == subop::kSCALAR_FP_ALU_FMA ||
+                    subop == subop::kSCALAR_FP_ALU_SAFE_DIV) {
+                    live_r |= static_cast<uint16_t>(1u << s2);
+                }
+                if (subop == subop::kSCALAR_FP_ALU_FMA) {
+                    live_r |= static_cast<uint16_t>(1u << s3);
+                }
+                break;
+            case Opcode::OP_SCALAR_3VL:
+                live_r |= static_cast<uint16_t>(1u << s1);
+                if (subop != subop::kSCALAR_3VL_NOT &&
+                    subop != subop::kSCALAR_3VL_IS_NULL &&
+                    subop != subop::kSCALAR_3VL_IS_NOT_NULL) {
+                    live_r |= static_cast<uint16_t>(1u << s2);
+                }
+                break;
+            case Opcode::OP_SCALAR_DECIMAL_ALU:
+                live_r |= static_cast<uint16_t>(1u << s1);
+                if (subop <= subop::kSCALAR_DECIMAL_ALU_DIV_ROUND ||
+                    subop == subop::kSCALAR_DECIMAL_ALU_DIV_SAFE) {
+                    live_r |= static_cast<uint16_t>(1u << s2);
+                }
+                if (subop == subop::kSCALAR_DECIMAL_ALU_MUL_DIV_ROUND) {
+                    live_r |= static_cast<uint16_t>(1u << s3);
+                }
+                break;
+            case Opcode::OP_SET_OP:
+                live_f |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                break;
+            case Opcode::OP_SET_COMPLEMENT:
+            case Opcode::OP_SET_CARDINALITY:
+                live_f |= static_cast<uint16_t>(1u << s1);
+                break;
+            case Opcode::OP_SET_CONTAINS:
+                live_f |= static_cast<uint16_t>(1u << s1);
+                live_r |= static_cast<uint16_t>(1u << s2);
+                break;
+            case Opcode::OP_SET_CONVERT:
+                if (subop == subop::kSET_CONVERT_F2V_IDS || subop == subop::kSET_CONVERT_F2B) {
+                    live_f |= static_cast<uint16_t>(1u << s1);
+                } else {
+                    live_v |= static_cast<uint16_t>(1u << s1);
+                }
+                break;
+            case Opcode::OP_WALK:
+                live_f |= static_cast<uint16_t>(1u << s1);
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_WALK_FILTERED:
+                live_f |= static_cast<uint16_t>(1u << s1);
+                if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                else live_v |= static_cast<uint16_t>(1u << s2);
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_DEGREE:
+                if (subop == subop::kDEGREE_NODE_FWD_R || subop == subop::kDEGREE_NODE_REV_R) {
+                    live_r |= static_cast<uint16_t>(1u << s1);
+                } else if (subop == subop::kDEGREE_SUM_FWD_R || subop == subop::kDEGREE_SUM_REV_R) {
+                    live_f |= static_cast<uint16_t>(1u << s1);
+                }
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_SPMV:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (subop >= 1u) live_v |= static_cast<uint16_t>(1u << s2);
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_GATHER_NODE_ATTR:
+            case Opcode::OP_GATHER_EDGE_ATTR:
+                if (subop == 0u) live_v |= static_cast<uint16_t>(1u << s1);
+                else live_f |= static_cast<uint16_t>(1u << s1);
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_GATHER_VEC:
+                live_v |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_NODE_FILTER:
+                live_f |= static_cast<uint16_t>(1u << s1);
+                if (subop != subop::kNODE_FILTER_IS_NULL && subop != subop::kNODE_FILTER_IS_NOT_NULL) {
+                    if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                    else live_v |= static_cast<uint16_t>(1u << s2);
+                    if (subop == subop::kNODE_FILTER_BETWEEN) {
+                        if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s3);
+                        else live_v |= static_cast<uint16_t>(1u << s3);
+                    }
+                }
+                break;
+            case Opcode::OP_INDEX_SCAN:
+                live_r |= static_cast<uint16_t>(1u << s2);
+                if (subop == subop::kINDEX_SCAN_BETWEEN_CC || subop == subop::kINDEX_SCAN_BETWEEN_CO) {
+                    live_r |= static_cast<uint16_t>(1u << s3);
+                }
+                break;
+            case Opcode::OP_VEC_CMP:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (subop == subop::kVEC_CMP_IN_SET) {
+                    live_f |= static_cast<uint16_t>(1u << s2);
+                } else {
+                    if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                    else live_v |= static_cast<uint16_t>(1u << s2);
+                }
+                if (subop == subop::kVEC_CMP_BETWEEN) {
+                    if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s3);
+                    else live_v |= static_cast<uint16_t>(1u << s3);
+                } else if (masked) {
+                    live_f |= static_cast<uint16_t>(1u << s3);
+                }
+                break;
+            case Opcode::OP_VEC_3VL_OP:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (subop == subop::kVEC_3VL_OP_AND ||
+                    subop == subop::kVEC_3VL_OP_OR ||
+                    subop == subop::kVEC_3VL_OP_XOR) {
+                    if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                    else live_v |= static_cast<uint16_t>(1u << s2);
+                }
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_VEC_STR_PRED:
+            case Opcode::OP_COALESCE:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                else live_v |= static_cast<uint16_t>(1u << s2);
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_VEC_MATH_ARITH:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (subop <= subop::kVEC_MATH_ARITH_COPYSIGN) {
+                    if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                    else live_v |= static_cast<uint16_t>(1u << s2);
+                }
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_VEC_MATH_EXP_LOG:
+            case Opcode::OP_VEC_MATH_TRIG_HYP:
+            case Opcode::OP_VEC_MATH_ACT:
+            case Opcode::OP_VEC_INT_BITWISE:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                else live_v |= static_cast<uint16_t>(1u << s2);
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_VEC_TERNARY:
+                live_v |= static_cast<uint16_t>((1u << s1) | (1u << s3));
+                if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                else live_v |= static_cast<uint16_t>(1u << s2);
+                break;
+            case Opcode::OP_VEC_BLEND:
+                live_v |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                if (subop == subop::kVEC_BLEND_KLEENE_VR ||
+                    subop == subop::kVEC_BLEND_CASE_VR || scalar_rhs) {
+                    live_r |= static_cast<uint16_t>(1u << s3);
+                } else {
+                    live_v |= static_cast<uint16_t>(1u << s3);
+                }
+                break;
+            case Opcode::OP_VEC_INIT:
+                if (subop < 8u) live_r |= static_cast<uint16_t>(1u << s1);
+                if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                break;
+            case Opcode::OP_VEC_POINT:
+                if (subop == subop::kVEC_POINT_VEC_GET) {
+                    live_v |= static_cast<uint16_t>(1u << s1);
+                    live_r |= static_cast<uint16_t>(1u << s2);
+                } else if (subop == subop::kVEC_POINT_VEC_SET) {
+                    live_r |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                } else {
+                    live_v |= static_cast<uint16_t>(1u << s1);
+                }
+                break;
+            case Opcode::OP_VEC_REDUCE:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
+            case Opcode::OP_VEC_DECIMAL_ALU:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (subop <= subop::kVEC_DECIMAL_ALU_DIV_SAFE ||
+                    subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_SAFE_R) {
+                    if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                    else live_v |= static_cast<uint16_t>(1u << s2);
+                }
+                if (subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_R ||
+                    subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_SAFE_R) {
+                    live_r |= static_cast<uint16_t>(1u << s3);
+                } else if (subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_V) {
+                    live_v |= static_cast<uint16_t>(1u << s3);
+                } else if (masked) {
+                    live_f |= static_cast<uint16_t>(1u << s3);
+                }
+                break;
+            default:
+                return;
+        }
+    }
+
+    if (kept_word_count == words.size()) {
+        return;
+    }
+    std::vector<uint64_t> out;
+    out.reserve(kept_word_count);
+    for (size_t idx = 0; idx < n_insns; ++idx) {
+        if (!keep[idx]) continue;
+        out.push_back(words[spans[idx].start]);
+        if (spans[idx].len == 2u) {
+            out.push_back(words[spans[idx].start + 1u]);
+        }
+    }
+    words = std::move(out);
+}
+
 } // namespace
 
 FoldedDecimalComparison fold_decimal_comparison(
@@ -3021,6 +3555,12 @@ ImpScmCompileResult ImpScmCompiler::compile(
         ctx.b.emit(Opcode::OP_NOP, 0, 0, 0, 0, 0, 0, 0);
     }
     ctx.b.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+
+    if (enable_optimizations) {
+        std::vector<uint64_t> pruned = ctx.b.words();
+        eliminate_dead_code(pruned);
+        ctx.b.replace_words(std::move(pruned));
+    }
 
     uint16_t req_doms = snapshot ? static_cast<uint16_t>(snapshot->domains.size()) : 0u;
     ImpScmCompileResult res;

@@ -206,6 +206,10 @@ public:
         words_.insert(words_.end(), extra.begin(), extra.end());
     }
 
+    void replace_words(std::vector<uint64_t> new_words) noexcept {
+        words_ = std::move(new_words);
+    }
+
     /** Serializes words + const_pool into a checksummed .impb v0.11 container. */
     std::vector<uint8_t> build_impb(
         uint8_t max_call_depth = 0,
