@@ -1366,7 +1366,7 @@ static void test_v11_imps_decimal64_morsel_and_load_column() {
 }
 
 static void test_imps_string_node_and_edge_attrs() {
-    const char* out_path = "/tmp/test_vm_string_attrs.imps";
+    const char* out_path = "test_vm_string_attrs.imps";
     std::remove(out_path);
     impulse_writer_t* w = impulse_writer_create(out_path, 0);
     CHECK(w != nullptr);
