@@ -410,13 +410,14 @@ struct MorselScope {
     std::string edge_var;
     int pred_reg = -1;
     uint8_t next_morsel_v = 12; // V8=src, V9=tgt, V10=edge, V11=pred, V12..V15=temps
+    uint32_t hoisted_r_mask = 0; // Scalar R-regs hoisted before OP_WALK_MORSEL (pinned for entire morsel)
     VmProgramBuilder* hoisted_b = nullptr; // Points to outer builder before OP_WALK_MORSEL
 
-    uint8_t alloc_temp_v(uint32_t pinned_v_mask) {
+    uint8_t alloc_temp_v(uint32_t live_v_mask) {
         for (int attempt = 0; attempt < 4; ++attempt) {
             uint8_t r = next_morsel_v++;
             if (next_morsel_v > 15u) next_morsel_v = 12u;
-            if ((pinned_v_mask & (1u << r)) != 0u) {
+            if ((live_v_mask & (1u << r)) != 0u) {
                 continue;
             }
             return r;
@@ -427,15 +428,61 @@ struct MorselScope {
 
 struct PinGuard {
     uint32_t& r_ref;
+    uint32_t& f_ref;
     uint32_t& v_ref;
     uint32_t saved_r;
+    uint32_t saved_f;
     uint32_t saved_v;
-    PinGuard(uint32_t& r, uint32_t& v) noexcept : r_ref(r), v_ref(v), saved_r(r), saved_v(v) {}
+    PinGuard(uint32_t& r, uint32_t& f, uint32_t& v) noexcept
+        : r_ref(r), f_ref(f), v_ref(v), saved_r(r), saved_f(f), saved_v(v) {}
     ~PinGuard() {
         r_ref = saved_r;
+        f_ref = saved_f;
         v_ref = saved_v;
     }
 };
+
+bool expr_uses_symbol(const SExprPtr& node, const std::string& sym) noexcept {
+    if (!node) return false;
+    if (node->kind == SExprKind::Symbol || node->kind == SExprKind::Param) {
+        return node->text == sym;
+    }
+    if (node->kind == SExprKind::List) {
+        if (!node->elems.empty() && node->elems[0]->kind == SExprKind::Symbol &&
+            node->elems[0]->text == "let" && node->elems.size() >= 3 &&
+            node->elems[1]->kind == SExprKind::List) {
+            for (const auto& bind : node->elems[1]->elems) {
+                if (bind->kind == SExprKind::List && bind->elems.size() == 2) {
+                    if (expr_uses_symbol(bind->elems[1], sym)) return true;
+                    if (bind->elems[0]->kind == SExprKind::Symbol && bind->elems[0]->text == sym) {
+                        return false;
+                    }
+                }
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                if (expr_uses_symbol(node->elems[i], sym)) return true;
+            }
+            return false;
+        }
+        if (!node->elems.empty() && node->elems[0]->kind == SExprKind::Symbol &&
+            node->elems[0]->text == "lambda" && node->elems.size() >= 3 &&
+            node->elems[1]->kind == SExprKind::List) {
+            for (const auto& param : node->elems[1]->elems) {
+                if (param->kind == SExprKind::Symbol && param->text == sym) {
+                    return false;
+                }
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                if (expr_uses_symbol(node->elems[i], sym)) return true;
+            }
+            return false;
+        }
+        for (const auto& ch : node->elems) {
+            if (expr_uses_symbol(ch, sym)) return true;
+        }
+    }
+    return false;
+}
 
 bool parse_cmp_op(const std::string& op, DecimalCmpOp& out) noexcept {
     if (op == "=") { out = DecimalCmpOp::EQ; return true; }
@@ -500,12 +547,10 @@ struct CompilerCtx {
     const impulse_snapshot_t* snap = nullptr;
     bool opt = true;
     VmProgramBuilder b;
-    uint8_t next_r = 0;
-    uint8_t next_f = 0;
-    uint8_t next_v = 0;
     uint32_t next_param_id = 0;
     uint16_t output_slot = 0;
     uint32_t pinned_r_mask = 0;
+    uint32_t pinned_f_mask = 0;
     uint32_t pinned_v_mask = 0;
 
     std::unordered_map<std::string, TypedVal> env;
@@ -540,7 +585,7 @@ struct CompilerCtx {
 
     void emit_const_i64(uint8_t dst, int64_t val) {
         if (morsel && morsel->hoisted_b) {
-            pinned_r_mask |= (1u << dst);
+            morsel->hoisted_r_mask |= (1u << dst);
             morsel->hoisted_b->emit_load_const_i64(dst, val);
         } else {
             b.emit_load_const_i64(dst, val);
@@ -549,7 +594,7 @@ struct CompilerCtx {
 
     void emit_const_f64(uint8_t dst, double val) {
         if (morsel && morsel->hoisted_b) {
-            pinned_r_mask |= (1u << dst);
+            morsel->hoisted_r_mask |= (1u << dst);
             morsel->hoisted_b->emit_load_const_f64(dst, val);
         } else {
             b.emit_load_const_f64(dst, val);
@@ -558,7 +603,7 @@ struct CompilerCtx {
 
     void emit_const_null(uint8_t dst) {
         if (morsel && morsel->hoisted_b) {
-            pinned_r_mask |= (1u << dst);
+            morsel->hoisted_r_mask |= (1u << dst);
             morsel->hoisted_b->emit(Opcode::OP_LOAD_CONST, subop::kLOAD_CONST_NULL, 0, dst, 0, 0, 0, 0);
         } else {
             b.emit(Opcode::OP_LOAD_CONST, subop::kLOAD_CONST_NULL, 0, dst, 0, 0, 0, 0);
@@ -567,8 +612,19 @@ struct CompilerCtx {
 
     uint32_t live_r_mask() const noexcept {
         uint32_t mask = pinned_r_mask;
+        if (morsel) mask |= morsel->hoisted_r_mask;
         for (const auto& kv : env) {
             if (is_scalar_bank(kv.second.bank) && kv.second.reg < 16u) {
+                mask |= (1u << kv.second.reg);
+            }
+        }
+        return mask;
+    }
+
+    uint32_t live_f_mask() const noexcept {
+        uint32_t mask = pinned_f_mask;
+        for (const auto& kv : env) {
+            if (kv.second.bank == ValBank::Frontier && kv.second.reg < 16u) {
                 mask |= (1u << kv.second.reg);
             }
         }
@@ -578,7 +634,7 @@ struct CompilerCtx {
     uint32_t live_v_mask() const noexcept {
         uint32_t mask = pinned_v_mask;
         for (const auto& kv : env) {
-            if (is_vec_bank(kv.second.bank) && kv.second.reg < 8u) {
+            if (is_vec_bank(kv.second.bank) && kv.second.reg < 16u) {
                 mask |= (1u << kv.second.reg);
             }
         }
@@ -586,7 +642,6 @@ struct CompilerCtx {
     }
 
     uint8_t alloc_r() {
-        if (next_r < 16u) return next_r++;
         uint32_t live = live_r_mask();
         for (uint8_t r = 0; r < 16u; ++r) {
             if ((live & (1u << r)) == 0u) return r;
@@ -595,13 +650,27 @@ struct CompilerCtx {
     }
 
     uint8_t alloc_f() {
-        if (next_f >= 16u) throw std::runtime_error("REGISTER_EXHAUSTION: F0..F15");
-        return next_f++;
+        uint32_t live = live_f_mask();
+        if (morsel) {
+            // Inside a morsel, F8 is reserved for MF0 (active-lane mask) and
+            // validator requires morsel F-writes and FLAG_MASKED_S3 masks to be in F8..F15.
+            // Prefer F9..F15 not in outer env, then any unpinned F9..F15 (outer F8..F15 are spilled/reloaded).
+            for (uint8_t f = 9u; f < 16u; ++f) {
+                if ((live & (1u << f)) == 0u) return f;
+            }
+            for (uint8_t f = 9u; f < 16u; ++f) {
+                if ((pinned_f_mask & (1u << f)) == 0u) return f;
+            }
+            throw std::runtime_error("REGISTER_EXHAUSTION: morsel F9..F15");
+        }
+        for (uint8_t f = 0; f < 16u; ++f) {
+            if ((live & (1u << f)) == 0u) return f;
+        }
+        throw std::runtime_error("REGISTER_EXHAUSTION: F0..F15");
     }
 
     uint8_t alloc_v() {
-        if (morsel) return morsel->alloc_temp_v(pinned_v_mask);
-        if (next_v < 8u) return next_v++;
+        if (morsel) return morsel->alloc_temp_v(live_v_mask());
         uint32_t live = live_v_mask();
         for (uint8_t v = 0; v < 8u; ++v) {
             if ((live & (1u << v)) == 0u) return v;
@@ -615,9 +684,27 @@ struct CompilerCtx {
         }
     }
 
+    void pin_f(const TypedVal& v) noexcept {
+        if (v.bank == ValBank::Frontier && v.reg < 16u) {
+            pinned_f_mask |= (1u << v.reg);
+        }
+    }
+
     void pin_v(const TypedVal& v) noexcept {
         if (is_vec_bank(v.bank) && v.reg < 16u) {
             pinned_v_mask |= (1u << v.reg);
+        }
+    }
+
+    void pin_val(const TypedVal& v) noexcept {
+        pin_r(v);
+        pin_f(v);
+        pin_v(v);
+    }
+
+    void pin_env(const std::unordered_map<std::string, TypedVal>& e) noexcept {
+        for (const auto& kv : e) {
+            pin_val(kv.second);
         }
     }
 
@@ -627,10 +714,23 @@ struct CompilerCtx {
         return r;
     }
 
+    uint8_t alloc_pinned_f() {
+        uint8_t f = alloc_f();
+        pinned_f_mask |= (1u << f);
+        return f;
+    }
+
     uint8_t alloc_pinned_v() {
         uint8_t v = alloc_v();
         pinned_v_mask |= (1u << v);
         return v;
+    }
+
+    bool is_r_in_env(uint8_t reg) const noexcept {
+        for (const auto& kv : env) {
+            if (is_scalar_bank(kv.second.bank) && kv.second.reg == reg) return true;
+        }
+        return false;
     }
 
     bool is_vec_in_env(uint8_t reg) const noexcept {
@@ -640,31 +740,55 @@ struct CompilerCtx {
         return false;
     }
 
-    uint8_t alloc_dst_v(const TypedVal* t1, const TypedVal* t2) {
+    uint8_t alloc_dst_r(const TypedVal* t1, const TypedVal* t2, uint32_t outer_saved_r) {
+        uint32_t live = live_r_mask();
+        for (uint8_t r = 0; r < 16u; ++r) {
+            if ((live & (1u << r)) == 0u) return r;
+        }
+        uint32_t hoisted = morsel ? morsel->hoisted_r_mask : 0u;
+        if (t1 && is_scalar_bank(t1->bank) && t1->reg < 16u &&
+            ((outer_saved_r | hoisted) & (1u << t1->reg)) == 0u && !is_r_in_env(t1->reg)) {
+            return t1->reg;
+        }
+        if (t2 && is_scalar_bank(t2->bank) && t2->reg < 16u &&
+            ((outer_saved_r | hoisted) & (1u << t2->reg)) == 0u && !is_r_in_env(t2->reg)) {
+            return t2->reg;
+        }
+        throw std::runtime_error("REGISTER_EXHAUSTION: R0..R15");
+    }
+
+    uint8_t alloc_dst_v(const TypedVal* t1, const TypedVal* t2, uint32_t outer_saved_v = 0u) {
+        uint32_t live = live_v_mask();
         if (morsel) {
             for (int attempt = 0; attempt < 4; ++attempt) {
                 uint8_t r = morsel->next_morsel_v++;
                 if (morsel->next_morsel_v > 15u) morsel->next_morsel_v = 12u;
-                if ((pinned_v_mask & (1u << r)) != 0u) {
+                if ((live & (1u << r)) != 0u) {
                     continue;
                 }
                 return r;
             }
-            if (t1 && is_vec_bank(t1->bank) && t1->reg >= 12u && t1->reg <= 15u && !is_vec_in_env(t1->reg)) {
+            if (t1 && is_vec_bank(t1->bank) && t1->reg >= 12u && t1->reg <= 15u &&
+                (outer_saved_v & (1u << t1->reg)) == 0u && !is_vec_in_env(t1->reg)) {
                 return t1->reg;
             }
-            if (t2 && is_vec_bank(t2->bank) && t2->reg >= 12u && t2->reg <= 15u && !is_vec_in_env(t2->reg)) {
+            if (t2 && is_vec_bank(t2->bank) && t2->reg >= 12u && t2->reg <= 15u &&
+                (outer_saved_v & (1u << t2->reg)) == 0u && !is_vec_in_env(t2->reg)) {
                 return t2->reg;
             }
             throw std::runtime_error("REGISTER_EXHAUSTION: morsel V12..V15");
         }
-        if (next_v < 8u) return next_v++;
-        uint32_t live = live_v_mask();
         for (uint8_t v = 0; v < 8u; ++v) {
             if ((live & (1u << v)) == 0u) return v;
         }
-        if (t1 && is_vec_bank(t1->bank) && t1->reg < 8u && !is_vec_in_env(t1->reg)) return t1->reg;
-        if (t2 && is_vec_bank(t2->bank) && t2->reg < 8u && !is_vec_in_env(t2->reg)) return t2->reg;
+        if (t1 && is_vec_bank(t1->bank) && t1->reg < 8u &&
+            (outer_saved_v & (1u << t1->reg)) == 0u && !is_vec_in_env(t1->reg)) {
+            return t1->reg;
+        }
+        if (t2 && is_vec_bank(t2->bank) && t2->reg < 8u &&
+            (outer_saved_v & (1u << t2->reg)) == 0u && !is_vec_in_env(t2->reg)) {
+            return t2->reg;
+        }
         throw std::runtime_error("REGISTER_EXHAUSTION: V0..V7");
     }
 
@@ -828,14 +952,22 @@ struct CompilerCtx {
                        dst, v.reg, 0, 0, delta, 0u);
             return TypedVal::decimal(dst, new_p, target_scale);
         }
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+        pin_v(v);
         uint8_t dst = alloc_v();
         b.emit_u16(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_RESCALE, 0,
                    dst, v.reg, 0, 0, delta, 0u);
         return TypedVal::vec_decimal(dst, v.dom_id, new_p, target_scale);
     }
 
-    TypedVal eval_decimal_binary(const std::string& head, const TypedVal& raw_lhs, const TypedVal& raw_rhs) {
-        PinGuard pg(pinned_r_mask, pinned_v_mask);
+    TypedVal eval_decimal_binary(
+        const std::string& head,
+        const TypedVal& raw_lhs,
+        const TypedVal& raw_rhs,
+        uint32_t outer_saved_r,
+        uint32_t outer_saved_v
+    ) {
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
         pin_r(raw_lhs);
         pin_v(raw_lhs);
         pin_r(raw_rhs);
@@ -853,7 +985,7 @@ struct CompilerCtx {
 
         auto unpin_if_dead_v = [&](uint8_t reg, uint8_t keep1, uint8_t keep2) noexcept {
             if (reg < 16u && reg != keep1 && reg != keep2 &&
-                (pg.saved_v & (1u << reg)) == 0u && !is_vec_in_env(reg)) {
+                (outer_saved_v & (1u << reg)) == 0u && !is_vec_in_env(reg)) {
                 pinned_v_mask &= ~(1u << reg);
             }
         };
@@ -900,21 +1032,21 @@ struct CompilerCtx {
             pin_v(bv);
 
             if (!l_vec && !r_vec) {
-                uint8_t dst = alloc_r();
+                uint8_t dst = alloc_dst_r(&a, &bv, outer_saved_r);
                 uint8_t sub = (head == "+") ? subop::kSCALAR_DECIMAL_ALU_ADD_CHK
                                             : subop::kSCALAR_DECIMAL_ALU_SUB_CHK;
                 b.emit(Opcode::OP_SCALAR_DECIMAL_ALU, sub, 0, dst, a.reg, bv.reg, 0, 0);
                 return TypedVal::decimal(dst, p, s);
             }
             if (l_vec && r_vec) {
-                uint8_t dst = alloc_dst_v(&a, &bv);
+                uint8_t dst = alloc_dst_v(&a, &bv, outer_saved_v);
                 uint8_t sub = (head == "+") ? subop::kVEC_DECIMAL_ALU_ADD_CHK
                                             : subop::kVEC_DECIMAL_ALU_SUB_CHK;
                 b.emit(Opcode::OP_VEC_DECIMAL_ALU, sub, 0, dst, a.reg, bv.reg, 0, 0);
                 return TypedVal::vec_decimal(dst, out_dom, p, s);
             }
             if (l_vec) {
-                uint8_t dst = alloc_dst_v(&a, nullptr);
+                uint8_t dst = alloc_dst_v(&a, nullptr, outer_saved_v);
                 uint8_t sub = (head == "+") ? subop::kVEC_DECIMAL_ALU_ADD_CHK
                                             : subop::kVEC_DECIMAL_ALU_SUB_CHK;
                 b.emit(Opcode::OP_VEC_DECIMAL_ALU, sub, FLAG_SCALAR_RHS, dst, a.reg, bv.reg, 0, 0);
@@ -922,7 +1054,7 @@ struct CompilerCtx {
             }
             // scalar +/- vec
             if (head == "+") {
-                uint8_t dst = alloc_dst_v(&bv, nullptr);
+                uint8_t dst = alloc_dst_v(&bv, nullptr, outer_saved_v);
                 b.emit(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_ADD_CHK,
                        FLAG_SCALAR_RHS, dst, bv.reg, a.reg, 0, 0);
                 return TypedVal::vec_decimal(dst, out_dom, p, s);
@@ -930,7 +1062,7 @@ struct CompilerCtx {
             // scalar - vec => (-vec) + scalar
             uint8_t neg_v = alloc_pinned_v();
             b.emit(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_NEG_CHK, 0, neg_v, bv.reg, 0, 0, 0);
-            uint8_t dst = alloc_dst_v(&bv, nullptr);
+            uint8_t dst = alloc_dst_v(&bv, nullptr, outer_saved_v);
             b.emit(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_ADD_CHK,
                    FLAG_SCALAR_RHS, dst, neg_v, a.reg, 0, 0);
             return TypedVal::vec_decimal(dst, out_dom, p, s);
@@ -971,7 +1103,7 @@ struct CompilerCtx {
             const TypedVal& other = l_vec ? rhs : lhs;
             bool scalar_rhs = !is_vec_bank(other.bank);
             uint8_t flags = scalar_rhs ? FLAG_SCALAR_RHS : 0u;
-            uint8_t dst = alloc_dst_v(&v_op, scalar_rhs ? nullptr : &other);
+            uint8_t dst = alloc_dst_v(&v_op, scalar_rhs ? nullptr : &other, outer_saved_v);
             if (div_pow == 0) {
                 b.emit(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_MUL_CHK,
                        flags, dst, v_op.reg, other.reg, 0, 0);
@@ -1106,7 +1238,7 @@ struct CompilerCtx {
                 pin_v(num);
                 k = 18;
             }
-            uint8_t dst = alloc_dst_v(&num, nullptr);
+            uint8_t dst = alloc_dst_v(&num, nullptr, outer_saved_v);
             uint8_t r_mul = alloc_r();
             emit_const_i64(r_mul, kDecimalPow10[static_cast<size_t>(k)]);
             uint8_t sub = is_safe ? subop::kVEC_DECIMAL_ALU_MUL_DIV_SAFE_R
@@ -1147,7 +1279,7 @@ struct CompilerCtx {
             uint8_t r_mul = alloc_r();
             emit_const_i64(r_mul, kDecimalPow10[static_cast<size_t>(k)]);
             TypedVal safe_rhs_tv = TypedVal::vec_decimal(v_safe_rhs, out_dom, rhs.precision, rhs.scale);
-            uint8_t dst = alloc_dst_v(&num, &safe_rhs_tv);
+            uint8_t dst = alloc_dst_v(&num, &safe_rhs_tv, outer_saved_v);
             b.emit(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_MUL_DIV_V,
                    FLAG_SCALAR_RHS, dst, num.reg, r_mul, v_safe_rhs, 0);
             return TypedVal::vec_decimal(dst, out_dom, p, s);
@@ -1161,7 +1293,7 @@ struct CompilerCtx {
             pin_v(num);
             k = 18;
         }
-        uint8_t dst = alloc_dst_v(&num, &rhs);
+        uint8_t dst = alloc_dst_v(&num, &rhs, outer_saved_v);
         uint8_t r_mul = alloc_r();
         emit_const_i64(r_mul, kDecimalPow10[static_cast<size_t>(k)]);
         b.emit(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_MUL_DIV_V,
@@ -1170,7 +1302,7 @@ struct CompilerCtx {
     }
 
     TypedVal eval_cast(const TypedVal& v, const TypeSpec& target) {
-        PinGuard pg(pinned_r_mask, pinned_v_mask);
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
         pin_r(v);
         pin_v(v);
         bool is_vec = is_vec_bank(v.bank);
@@ -1182,7 +1314,7 @@ struct CompilerCtx {
                 if (ts > v.scale) {
                     uint8_t delta = static_cast<uint8_t>(ts - v.scale);
                     if (!is_vec) {
-                        uint8_t r1 = alloc_r();
+                        uint8_t r1 = alloc_pinned_r();
                         b.emit_u16(Opcode::OP_SCALAR_DECIMAL_ALU, subop::kSCALAR_DECIMAL_ALU_RESCALE, 0,
                                    r1, v.reg, 0, 0, delta, 0u);
                         uint8_t r2 = alloc_r();
@@ -1190,7 +1322,7 @@ struct CompilerCtx {
                                    r2, r1, 0, 0, tp, 0u);
                         return TypedVal::decimal(r2, tp, ts);
                     }
-                    uint8_t v1 = alloc_v();
+                    uint8_t v1 = alloc_pinned_v();
                     b.emit_u16(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_RESCALE, 0,
                                v1, v.reg, 0, 0, delta, 0u);
                     uint8_t v2 = alloc_v();
@@ -1200,7 +1332,7 @@ struct CompilerCtx {
                 } else if (ts < v.scale) {
                     uint8_t delta = static_cast<uint8_t>(v.scale - ts);
                     if (!is_vec) {
-                        uint8_t r1 = alloc_r();
+                        uint8_t r1 = alloc_pinned_r();
                         b.emit_u16(Opcode::OP_SCALAR_DECIMAL_ALU, subop::kSCALAR_DECIMAL_ALU_ROUND_SCALE, 0,
                                    r1, v.reg, 0, 0, delta, 0u);
                         uint8_t r2 = alloc_r();
@@ -1208,7 +1340,7 @@ struct CompilerCtx {
                                    r2, r1, 0, 0, tp, 0u);
                         return TypedVal::decimal(r2, tp, ts);
                     }
-                    uint8_t v1 = alloc_v();
+                    uint8_t v1 = alloc_pinned_v();
                     b.emit_u16(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_ROUND_SCALE, 0,
                                v1, v.reg, 0, 0, delta, 0u);
                     uint8_t v2 = alloc_v();
@@ -1236,7 +1368,7 @@ struct CompilerCtx {
                 if (!is_vec) {
                     uint8_t cur_r = v.reg;
                     if (ts > 0u) {
-                        uint8_t r1 = alloc_r();
+                        uint8_t r1 = alloc_pinned_r();
                         b.emit_u16(Opcode::OP_SCALAR_DECIMAL_ALU, subop::kSCALAR_DECIMAL_ALU_RESCALE, 0,
                                    r1, cur_r, 0, 0, ts, 0u);
                         cur_r = r1;
@@ -1248,7 +1380,7 @@ struct CompilerCtx {
                 }
                 uint8_t cur_v = v.reg;
                 if (ts > 0u) {
-                    uint8_t v1 = alloc_v();
+                    uint8_t v1 = alloc_pinned_v();
                     b.emit_u16(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_RESCALE, 0,
                                v1, cur_v, 0, 0, ts, 0u);
                     cur_v = v1;
@@ -1415,7 +1547,7 @@ struct CompilerCtx {
     }
 
     TypedVal eval_comparison(const std::string& head, const TypedVal& lhs, const TypedVal& rhs) {
-        PinGuard pg(pinned_r_mask, pinned_v_mask);
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
         pin_r(lhs);
         pin_v(lhs);
         pin_r(rhs);
@@ -1543,14 +1675,11 @@ struct CompilerCtx {
         const SExprPtr& lo_expr,
         const SExprPtr& hi_expr
     ) {
-        uint8_t dst_f = alloc_f();
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
         TypedVal lo_val = eval_expr(lo_expr);
-        TypedVal hi_val{};
-        {
-            PinGuard pg(pinned_r_mask, pinned_v_mask);
-            pin_r(lo_val);
-            hi_val = eval_expr(hi_expr);
-        }
+        pin_val(lo_val);
+        TypedVal hi_val = eval_expr(hi_expr);
+        pin_val(hi_val);
         if (ai.is_decimal() || is_decimal_bank(lo_val.bank) || is_decimal_bank(hi_val.bank)) {
             uint16_t col_prec = 0;
             uint8_t col_scale = 0;
@@ -1573,6 +1702,7 @@ struct CompilerCtx {
                 FoldedDecimalComparison fc_lo = fold_decimal_comparison(
                     DecimalCmpOp::GE, col_prec, col_scale, dec_lo.const_val, dec_lo.scale);
                 if (fc_lo.kind == DecimalFoldKind::ALWAYS_FALSE) {
+                    uint8_t dst_f = alloc_f();
                     b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
                     return TypedVal::empty_frontier(dst_f, dom_id);
                 }
@@ -1593,44 +1723,43 @@ struct CompilerCtx {
                 }
                 r_lo = (dec_lo.scale < col_scale) ? rescale_decimal_up(dec_lo, col_scale).reg : dec_lo.reg;
             }
+            pinned_r_mask |= (1u << r_lo);
             uint8_t r_hi = 0;
             uint8_t sub = is_between_cc ? subop::kINDEX_SCAN_BETWEEN_CC : subop::kINDEX_SCAN_BETWEEN_CO;
-            {
-                PinGuard pg_lo(pinned_r_mask, pinned_v_mask);
-                pinned_r_mask |= (1u << r_lo);
-                if (dec_hi.is_const) {
-                    DecimalCmpOp hi_cmp = is_between_cc ? DecimalCmpOp::LE : DecimalCmpOp::LT;
-                    FoldedDecimalComparison fc_hi = fold_decimal_comparison(
-                        hi_cmp, col_prec, col_scale, dec_hi.const_val, dec_hi.scale);
-                    if (fc_hi.kind == DecimalFoldKind::ALWAYS_FALSE) {
-                        b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
-                        return TypedVal::empty_frontier(dst_f, dom_id);
-                    }
-                    int64_t hi_thresh = 0;
-                    if (fc_hi.kind == DecimalFoldKind::ALWAYS_TRUE) {
-                        hi_thresh = ai.is_decimal() ? (kDecPow10[col_prec] - 1LL) : std::numeric_limits<int64_t>::max();
-                        sub = subop::kINDEX_SCAN_BETWEEN_CC;
-                    } else {
-                        hi_thresh = fc_hi.threshold_unscaled;
-                        sub = (fc_hi.op == DecimalCmpOp::LT)
-                            ? subop::kINDEX_SCAN_BETWEEN_CO
-                            : subop::kINDEX_SCAN_BETWEEN_CC;
-                    }
-                    if (hi_thresh == dec_hi.const_val) {
-                        r_hi = dec_hi.reg;
-                    } else {
-                        r_hi = alloc_r();
-                        emit_const_i64(r_hi, hi_thresh);
-                    }
-                } else {
-                    if (dec_hi.scale > col_scale) {
-                        throw std::runtime_error("TYPE_MISMATCH: dynamic index-scan hi scale (" +
-                                                 std::to_string(dec_hi.scale) + ") exceeds column scale (" +
-                                                 std::to_string(col_scale) + ")");
-                    }
-                    r_hi = (dec_hi.scale < col_scale) ? rescale_decimal_up(dec_hi, col_scale).reg : dec_hi.reg;
+            if (dec_hi.is_const) {
+                DecimalCmpOp hi_cmp = is_between_cc ? DecimalCmpOp::LE : DecimalCmpOp::LT;
+                FoldedDecimalComparison fc_hi = fold_decimal_comparison(
+                    hi_cmp, col_prec, col_scale, dec_hi.const_val, dec_hi.scale);
+                if (fc_hi.kind == DecimalFoldKind::ALWAYS_FALSE) {
+                    uint8_t dst_f = alloc_f();
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
+                    return TypedVal::empty_frontier(dst_f, dom_id);
                 }
+                int64_t hi_thresh = 0;
+                if (fc_hi.kind == DecimalFoldKind::ALWAYS_TRUE) {
+                    hi_thresh = ai.is_decimal() ? (kDecPow10[col_prec] - 1LL) : std::numeric_limits<int64_t>::max();
+                    sub = subop::kINDEX_SCAN_BETWEEN_CC;
+                } else {
+                    hi_thresh = fc_hi.threshold_unscaled;
+                    sub = (fc_hi.op == DecimalCmpOp::LT)
+                        ? subop::kINDEX_SCAN_BETWEEN_CO
+                        : subop::kINDEX_SCAN_BETWEEN_CC;
+                }
+                if (hi_thresh == dec_hi.const_val) {
+                    r_hi = dec_hi.reg;
+                } else {
+                    r_hi = alloc_r();
+                    emit_const_i64(r_hi, hi_thresh);
+                }
+            } else {
+                if (dec_hi.scale > col_scale) {
+                    throw std::runtime_error("TYPE_MISMATCH: dynamic index-scan hi scale (" +
+                                             std::to_string(dec_hi.scale) + ") exceeds column scale (" +
+                                             std::to_string(col_scale) + ")");
+                }
+                r_hi = (dec_hi.scale < col_scale) ? rescale_decimal_up(dec_hi, col_scale).reg : dec_hi.reg;
             }
+            uint8_t dst_f = alloc_f();
             b.emit_u16(Opcode::OP_INDEX_SCAN, sub, 0, dst_f, 0, r_lo, r_hi, dom_id, ai.attr_id);
             return TypedVal::frontier(dst_f, dom_id);
         }
@@ -1639,6 +1768,7 @@ struct CompilerCtx {
             (is_float_bank(col_bank) && (is_int_bank(lo_val.bank) || is_int_bank(hi_val.bank)))) {
             throw std::runtime_error("TYPE_MISMATCH: implicit int/float index-scan comparison forbidden; use (cast ...)");
         }
+        uint8_t dst_f = alloc_f();
         uint8_t sub = is_between_cc ? subop::kINDEX_SCAN_BETWEEN_CC : subop::kINDEX_SCAN_BETWEEN_CO;
         b.emit_u16(Opcode::OP_INDEX_SCAN, sub, 0, dst_f, 0, lo_val.reg, hi_val.reg, dom_id, ai.attr_id);
         return TypedVal::frontier(dst_f, dom_id);
@@ -1671,8 +1801,9 @@ struct CompilerCtx {
         if (!parse_cmp_op(op_str, cmp_op) || cmp_op == DecimalCmpOp::NE) {
             throw std::runtime_error("PARSE_ERROR: unsupported index-scan op '" + op_str + "'");
         }
-        uint8_t dst_f = alloc_f();
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
         TypedVal lo_val = eval_expr(e->elems[4]);
+        pin_val(lo_val);
         if (ai.is_decimal() || is_decimal_bank(lo_val.bank)) {
             uint16_t col_prec = 0;
             uint8_t col_scale = 0;
@@ -1693,18 +1824,21 @@ struct CompilerCtx {
                 FoldedDecimalComparison fc = fold_decimal_comparison(
                     cmp_op, col_prec, col_scale, dec_lo.const_val, dec_lo.scale);
                 if (fc.kind == DecimalFoldKind::ALWAYS_FALSE) {
+                    uint8_t dst_f = alloc_f();
                     b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, dom_id);
                     return TypedVal::empty_frontier(dst_f, dom_id);
                 }
                 if (fc.kind == DecimalFoldKind::ALWAYS_TRUE) {
                     if (!ai.is_nullable()) {
+                        uint8_t dst_f = alloc_f();
                         b.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, subop::kINIT_DOMAIN_SPAN_ALL_SPAN, 0,
                                    dst_f, 0, 0, 0, dom_id, 0);
                         return TypedVal::domain_all_frontier(dst_f, dom_id);
                     }
-                    uint8_t f_all = alloc_f();
+                    uint8_t f_all = alloc_pinned_f();
                     b.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, subop::kINIT_DOMAIN_SPAN_ALL_SPAN, 0,
                                f_all, 0, 0, 0, dom_id, 0);
+                    uint8_t dst_f = alloc_f();
                     b.emit_u16(Opcode::OP_NODE_FILTER, subop::kNODE_FILTER_IS_NOT_NULL, 0,
                                dst_f, f_all, 0, 0, dom_id, ai.attr_id);
                     return TypedVal::frontier(dst_f, dom_id);
@@ -1716,6 +1850,7 @@ struct CompilerCtx {
                     r_thresh = alloc_r();
                     emit_const_i64(r_thresh, fc.threshold_unscaled);
                 }
+                uint8_t dst_f = alloc_f();
                 b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(fc.op), 0,
                            dst_f, 0, r_thresh, 0, dom_id, ai.attr_id);
                 return TypedVal::frontier(dst_f, dom_id);
@@ -1728,6 +1863,7 @@ struct CompilerCtx {
                                          std::to_string(dec_lo.scale) + ") exceeds column scale (" +
                                          std::to_string(col_scale) + "); cast parameter first");
             }
+            uint8_t dst_f = alloc_f();
             b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(cmp_op), 0,
                        dst_f, 0, r_cmp, 0, dom_id, ai.attr_id);
             return TypedVal::frontier(dst_f, dom_id);
@@ -1738,6 +1874,7 @@ struct CompilerCtx {
             (is_float_bank(col_bank) && is_int_bank(lo_val.bank))) {
             throw std::runtime_error("TYPE_MISMATCH: implicit int/float index-scan comparison forbidden; use (cast ...)");
         }
+        uint8_t dst_f = alloc_f();
         b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(cmp_op), 0,
                    dst_f, 0, lo_val.reg, 0, dom_id, ai.attr_id);
         return TypedVal::frontier(dst_f, dom_id);
@@ -1745,6 +1882,7 @@ struct CompilerCtx {
 
     TypedVal eval_node_filter(const SExprPtr& e) {
         if (e->elems.size() < 3) throw std::runtime_error("PARSE_ERROR: malformed node-filter");
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
 
         // Detect inline (domain-all "Dom") so index-scan pushdown avoids emitting a dead OP_INIT_DOMAIN_SPAN.
         bool inline_domain_all =
@@ -1767,6 +1905,7 @@ struct CompilerCtx {
             if (src_f.bank != ValBank::Frontier) {
                 throw std::runtime_error("TYPE_MISMATCH: node-filter expects frontier");
             }
+            pin_f(src_f);
             dom_id = src_f.dom_id;
             is_domain_all = src_f.is_domain_all;
             src_materialized = true;
@@ -1774,7 +1913,7 @@ struct CompilerCtx {
 
         auto ensure_src_f = [&]() -> TypedVal& {
             if (!src_materialized) {
-                uint8_t f_all = alloc_f();
+                uint8_t f_all = alloc_pinned_f();
                 b.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, subop::kINIT_DOMAIN_SPAN_ALL_SPAN, 0,
                            f_all, 0, 0, 0, dom_id, 0);
                 src_f = TypedVal::domain_all_frontier(f_all, dom_id);
@@ -1883,7 +2022,7 @@ struct CompilerCtx {
                 throw std::runtime_error(std::string("TYPE_MISMATCH: node-filter predicate must evaluate to BOOL vector, got ") +
                                          val_bank_name(pred_vec.bank));
             }
-            uint8_t f_pred = alloc_f();
+            uint8_t f_pred = alloc_pinned_f();
             b.emit_u16(Opcode::OP_SET_CONVERT, subop::kSET_CONVERT_B2F, 0, f_pred, pred_vec.reg, 0, 0, dom_id, 0);
             uint8_t dst_f = alloc_f();
             b.emit(Opcode::OP_SET_OP, subop::kSET_OP_INTERSECT, 0, dst_f, sf.reg, f_pred, 0, 0);
@@ -1899,16 +2038,17 @@ struct CompilerCtx {
             return src_f;
         }
         TypedVal rhs_val = eval_expr(rhs_expr);
+        pin_val(rhs_val);
 
         if (is_vec_bank(rhs_val.bank)) {
             TypedVal& sf = ensure_src_f();
-            uint8_t v_col = alloc_v();
+            uint8_t v_col = alloc_pinned_v();
             b.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, v_col, 0, 0, 0, dom_id, ai.attr_id);
             TypedVal col_vec = ai.is_decimal()
                 ? TypedVal::vec_decimal(v_col, dom_id, ai.precision, ai.scale)
                 : TypedVal::vec(attr_type_to_vec_bank(ai), v_col, dom_id);
             TypedVal pred_vec = eval_comparison(op_str, col_vec, rhs_val);
-            uint8_t f_pred = alloc_f();
+            uint8_t f_pred = alloc_pinned_f();
             b.emit_u16(Opcode::OP_SET_CONVERT, subop::kSET_CONVERT_B2F, 0, f_pred, pred_vec.reg, 0, 0, dom_id, 0);
             uint8_t dst_f = alloc_f();
             b.emit(Opcode::OP_SET_OP, subop::kSET_OP_INTERSECT, 0, dst_f, sf.reg, f_pred, 0, 0);
@@ -1951,20 +2091,20 @@ struct CompilerCtx {
                                dst_f, sf.reg, 0, 0, dom_id, ai.attr_id);
                     return TypedVal::frontier(dst_f, dom_id);
                 }
-                uint8_t dst_f = alloc_f();
-                uint8_t r_thresh = alloc_r();
+                uint8_t r_thresh = alloc_pinned_r();
                 b.emit_load_const_i64(r_thresh, fc.threshold_unscaled);
                 if (can_pushdown && fc.op != DecimalCmpOp::NE) {
+                    uint8_t dst_f = alloc_f();
                     b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(fc.op), 0,
                                dst_f, 0, r_thresh, 0, dom_id, ai.attr_id);
                     return TypedVal::frontier(dst_f, dom_id);
                 }
                 TypedVal& sf = ensure_src_f();
+                uint8_t dst_f = alloc_f();
                 b.emit_u16(Opcode::OP_NODE_FILTER, cmp_op_to_node_filter_subop(fc.op), FLAG_SCALAR_RHS,
                            dst_f, sf.reg, r_thresh, 0, dom_id, ai.attr_id);
                 return TypedVal::frontier(dst_f, dom_id);
             }
-            uint8_t dst_f = alloc_f();
             uint8_t r_cmp = dec_rhs.reg;
             if (dec_rhs.scale < col_scale) {
                 r_cmp = rescale_decimal_up(dec_rhs, col_scale).reg;
@@ -1974,11 +2114,13 @@ struct CompilerCtx {
                                          std::to_string(col_scale) + "); cast parameter first");
             }
             if (can_pushdown && cmp_op != DecimalCmpOp::NE) {
+                uint8_t dst_f = alloc_f();
                 b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(cmp_op), 0,
                            dst_f, 0, r_cmp, 0, dom_id, ai.attr_id);
                 return TypedVal::frontier(dst_f, dom_id);
             }
             TypedVal& sf = ensure_src_f();
+            uint8_t dst_f = alloc_f();
             b.emit_u16(Opcode::OP_NODE_FILTER, cmp_op_to_node_filter_subop(cmp_op), FLAG_SCALAR_RHS,
                        dst_f, sf.reg, r_cmp, 0, dom_id, ai.attr_id);
             return TypedVal::frontier(dst_f, dom_id);
@@ -1989,14 +2131,15 @@ struct CompilerCtx {
             (is_float_bank(col_bank) && is_int_bank(rhs_val.bank))) {
             throw std::runtime_error("TYPE_MISMATCH: implicit int/float node-filter comparison forbidden; use (cast ...)");
         }
-        uint8_t dst_f = alloc_f();
         if (can_pushdown && cmp_op != DecimalCmpOp::NE &&
             (is_int_bank(col_bank) || is_float_bank(col_bank))) {
+            uint8_t dst_f = alloc_f();
             b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(cmp_op), 0,
                        dst_f, 0, rhs_val.reg, 0, dom_id, ai.attr_id);
             return TypedVal::frontier(dst_f, dom_id);
         }
         TypedVal& sf = ensure_src_f();
+        uint8_t dst_f = alloc_f();
         b.emit_u16(Opcode::OP_NODE_FILTER, cmp_op_to_node_filter_subop(cmp_op), FLAG_SCALAR_RHS,
                    dst_f, sf.reg, rhs_val.reg, 0, dom_id, ai.attr_id);
         return TypedVal::frontier(dst_f, dom_id);
@@ -2004,6 +2147,7 @@ struct CompilerCtx {
 
     TypedVal eval_edge_stream(const SExprPtr& e) {
         if (e->elems.size() < 5) throw std::runtime_error("PARSE_ERROR: malformed edge-stream");
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
         const std::string& dir = e->elems[1]->text;
         const std::string& rel_name = e->elems[2]->text;
         RelInfo rel = resolve_rel(rel_name);
@@ -2011,6 +2155,12 @@ struct CompilerCtx {
         if (src_f.bank != ValBank::Frontier) {
             throw std::runtime_error("TYPE_MISMATCH: edge-stream expects frontier");
         }
+        if (src_f.reg >= 8u) {
+            throw std::runtime_error("REGISTER_EXHAUSTION: edge-stream source frontier must be in F0..F7");
+        }
+        pin_f(src_f);
+        // OP_WALK_MORSEL clears morsel-private F8..F15 at morsel exit, so spill/reload any live outer F8..F15.
+        const uint32_t outer_live_high_f = live_f_mask() & 0xFF00u;
         uint16_t expected_src = (dir == ":rev") ? rel.tgt_dom : rel.src_dom;
         if (src_f.dom_id != expected_src) {
             throw std::runtime_error("DOMAIN_MISMATCH: edge-stream source frontier domain mismatch on '" + rel_name + "'");
@@ -2035,7 +2185,6 @@ struct CompilerCtx {
         b = VmProgramBuilder();
 
         auto prev_morsel = std::move(morsel);
-        uint32_t saved_pin_r = pinned_r_mask;
         morsel = std::make_unique<MorselScope>();
         morsel->rel = rel;
         morsel->src_var = src_var;
@@ -2056,17 +2205,32 @@ struct CompilerCtx {
                     if (pred.bank != ValBank::VecBool) {
                         throw std::runtime_error("TYPE_MISMATCH: where requires bool vector predicate");
                     }
-                    // Convert V-bank bool vector into F11 morsel mask frontier (FLAG_MASKED_S3 reads F-bank)
-                    b.emit(Opcode::OP_SET_CONVERT, 2u, 0, 11u, pred.reg, 0, 0, 0);
-                    morsel->pred_reg = 11;
+                    // Convert V-bank bool vector into dynamically allocated morsel mask frontier (F9..F15)
+                    if (morsel->pred_reg < 0) {
+                        uint8_t pred_f = alloc_pinned_f();
+                        b.emit(Opcode::OP_SET_CONVERT, 2u, 0, pred_f, pred.reg, 0, 0, 0);
+                        morsel->pred_reg = static_cast<int>(pred_f);
+                    } else {
+                        uint8_t tmp_f = alloc_f();
+                        b.emit(Opcode::OP_SET_CONVERT, 2u, 0, tmp_f, pred.reg, 0, 0, 0);
+                        b.emit(Opcode::OP_SET_OP, subop::kSET_OP_INTERSECT, 0,
+                               static_cast<uint8_t>(morsel->pred_reg),
+                               static_cast<uint8_t>(morsel->pred_reg), tmp_f, 0, 0);
+                    }
                 } else if (sh == "scatter-add") {
+                    PinGuard stmt_pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
                     TypedVal out_vec = eval_expr(stmt->elems[1]);
+                    if (out_vec.reg >= 8u) {
+                        throw std::runtime_error("REGISTER_EXHAUSTION: scatter-add accumulator must be in V0..V7");
+                    }
+                    pin_val(out_vec);
                     const std::string& idx_sym = stmt->elems[2]->text;
                     int idx_reg = (idx_sym == tgt_var) ? 9 : ((idx_sym == src_var) ? 8 : -1);
                     if (idx_reg < 0) {
                         throw std::runtime_error("PARSE_ERROR: scatter-add target must be src or tgt cursor");
                     }
                     TypedVal val_expr = eval_expr(stmt->elems[3]);
+                    pin_val(val_expr);
                     uint8_t flags = (morsel->pred_reg >= 0) ? FLAG_MASKED_S3 : 0u;
                     uint8_t pred_r = (morsel->pred_reg >= 0) ? static_cast<uint8_t>(morsel->pred_reg) : 0u;
                     if (is_decimal_bank(out_vec.bank) || is_decimal_bank(val_expr.bank)) {
@@ -2092,6 +2256,13 @@ struct CompilerCtx {
                     result = out_vec;
                 } else if (sh == "yield-frontier") {
                     TypedVal out_f = eval_expr(stmt->elems[1]);
+                    if (out_f.bank != ValBank::Frontier) {
+                        throw std::runtime_error("TYPE_MISMATCH: yield-frontier expects frontier");
+                    }
+                    if (out_f.reg >= 8u) {
+                        throw std::runtime_error("REGISTER_EXHAUSTION: yield-frontier output register must be in F0..F7");
+                    }
+                    pin_val(out_f);
                     const std::string& idx_sym = stmt->elems[2]->text;
                     uint8_t idx_reg = (idx_sym == tgt_var) ? 9u : 8u;
                     uint8_t flags = (morsel->pred_reg >= 0) ? FLAG_MASKED_S3 : 0u;
@@ -2105,19 +2276,27 @@ struct CompilerCtx {
             }
         } catch (...) {
             b = std::move(outer_b);
-            pinned_r_mask = saved_pin_r;
             morsel = std::move(prev_morsel);
             throw;
         }
         std::vector<uint64_t> body_words = b.words();
         b = std::move(outer_b);
-        pinned_r_mask = saved_pin_r;
         morsel = std::move(prev_morsel);
 
         uint16_t body_len = static_cast<uint16_t>(1u + body_words.size());
+        for (uint8_t f = 8u; f < 16u; ++f) {
+            if ((outer_live_high_f & (1u << f)) != 0u) {
+                b.emit_u16(Opcode::OP_SPILL, 1u, 0, 0, f, 0, 0, static_cast<uint16_t>(f - 8u), 0);
+            }
+        }
         b.emit_u16(Opcode::OP_WALK_MORSEL, w_sub, 0, 0, src_f.reg, 0, 0, rel.rel_id, body_len);
         b.append_words(body_words);
         b.emit_u16(Opcode::OP_MORSEL_END, 0, 0, 0, 0, 0, 0, rel.rel_id, body_len);
+        for (uint8_t f = 8u; f < 16u; ++f) {
+            if ((outer_live_high_f & (1u << f)) != 0u) {
+                b.emit_u16(Opcode::OP_RELOAD, 1u, 0, f, 0, 0, 0, static_cast<uint16_t>(f - 8u), 0);
+            }
+        }
         return result;
     }
 
@@ -2141,7 +2320,7 @@ struct CompilerCtx {
             uint8_t r = alloc_r();
             auto& cb = const_builder();
             uint32_t cp_id = cb.add_const_pool_str(e->text);
-            if (morsel && morsel->hoisted_b) pinned_r_mask |= (1u << r);
+            if (morsel && morsel->hoisted_b) morsel->hoisted_r_mask |= (1u << r);
             cb.emit(Opcode::OP_LOAD_CONST_POOL, subop::kLOAD_CONST_POOL_STR, 0, r, 0, 0, 0, cp_id);
             return TypedVal::scalar(ValBank::ScalarStr, r);
         }
@@ -2186,17 +2365,82 @@ struct CompilerCtx {
             if (e->elems.size() < 3 || e->elems[1]->kind != SExprKind::List) {
                 throw std::runtime_error("PARSE_ERROR: malformed let");
             }
+            const auto& bindings = e->elems[1]->elems;
+            const size_t n_binds = bindings.size();
+
+            // Pin all active outer env registers (including any that get shadowed) until let exits.
+            PinGuard outer_pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            pin_env(env);
             auto saved_env = env;
-            for (const auto& bind : e->elems[1]->elems) {
-                if (bind->kind != SExprKind::List || bind->elems.size() != 2 || bind->elems[0]->kind != SExprKind::Symbol) {
-                    throw std::runtime_error("PARSE_ERROR: malformed let binding");
+
+            std::vector<std::string> local_names;
+            local_names.reserve(n_binds);
+
+            auto is_used_after_bind = [&](const std::string& sym, size_t bind_idx) -> bool {
+                for (size_t j = bind_idx + 1; j < n_binds; ++j) {
+                    const auto& bj = bindings[j];
+                    if (bj->kind == SExprKind::List && bj->elems.size() == 2) {
+                        if (expr_uses_symbol(bj->elems[1], sym)) return true;
+                        if (bj->elems[0]->kind == SExprKind::Symbol && bj->elems[0]->text == sym) {
+                            return false;
+                        }
+                    }
                 }
-                TypedVal v = eval_expr(bind->elems[1]);
-                env[bind->elems[0]->text] = v;
-            }
+                for (size_t j = 2; j < e->elems.size(); ++j) {
+                    if (expr_uses_symbol(e->elems[j], sym)) return true;
+                }
+                return false;
+            };
+
+            auto is_used_after_body = [&](const std::string& sym, size_t elem_idx) -> bool {
+                for (size_t j = elem_idx + 1; j < e->elems.size(); ++j) {
+                    if (expr_uses_symbol(e->elems[j], sym)) return true;
+                }
+                return false;
+            };
+
+            auto prune_dead_locals = [&](auto&& is_still_used) {
+                for (size_t li = 0; li < local_names.size();) {
+                    if (!is_still_used(local_names[li])) {
+                        env.erase(local_names[li]);
+                        local_names[li] = local_names.back();
+                        local_names.pop_back();
+                    } else {
+                        ++li;
+                    }
+                }
+            };
+
             TypedVal last{};
-            for (size_t i = 2; i < e->elems.size(); ++i) {
-                last = eval_expr(e->elems[i]);
+            try {
+                for (size_t i = 0; i < n_binds; ++i) {
+                    const auto& bind = bindings[i];
+                    if (bind->kind != SExprKind::List || bind->elems.size() != 2 || bind->elems[0]->kind != SExprKind::Symbol) {
+                        throw std::runtime_error("PARSE_ERROR: malformed let binding");
+                    }
+                    TypedVal v = eval_expr(bind->elems[1]);
+                    const std::string& bname = bind->elems[0]->text;
+                    if (is_used_after_bind(bname, i)) {
+                        env[bname] = v;
+                        if (std::find(local_names.begin(), local_names.end(), bname) == local_names.end()) {
+                            local_names.push_back(bname);
+                        }
+                    } else {
+                        env.erase(bname);
+                        auto it = std::find(local_names.begin(), local_names.end(), bname);
+                        if (it != local_names.end()) local_names.erase(it);
+                    }
+                    prune_dead_locals([&](const std::string& s) { return is_used_after_bind(s, i); });
+                }
+                for (size_t i = 2; i < e->elems.size(); ++i) {
+                    last = eval_expr(e->elems[i]);
+                    if (i + 1 < e->elems.size()) {
+                        prune_dead_locals([&](const std::string& s) { return is_used_after_body(s, i); });
+                    }
+                }
+            } catch (...) {
+                env = std::move(saved_env);
+                throw;
             }
             env = std::move(saved_env);
             return last;
@@ -2223,8 +2467,9 @@ struct CompilerCtx {
         if (head == "seed") {
             if (e->elems.size() < 2 || e->elems[1]->kind != SExprKind::String)
                 throw std::runtime_error("PARSE_ERROR: (seed \"Dom\" id...)");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             uint16_t dom = resolve_domain(e->elems[1]->text);
-            uint8_t dst = alloc_f();
+            uint8_t dst = alloc_pinned_f();
             if (e->elems.size() == 2) {
                 b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst, 0, 0, 0, 0, dom);
                 return TypedVal::empty_frontier(dst, dom);
@@ -2246,10 +2491,12 @@ struct CompilerCtx {
             if (e->elems.size() < 4 || e->elems[1]->kind != SExprKind::Keyword || e->elems[2]->kind != SExprKind::String) {
                 throw std::runtime_error("PARSE_ERROR: (walk :fwd|:rev|:both \"REL\" f ...)");
             }
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             const std::string& dir = e->elems[1]->text;
             RelInfo rel = resolve_rel(e->elems[2]->text);
             TypedVal src_f = eval_expr(e->elems[3]);
             if (src_f.bank != ValBank::Frontier) throw std::runtime_error("TYPE_MISMATCH: walk expects frontier");
+            pin_f(src_f);
 
             bool trans_plus = false, trans_star = false;
             bool has_exclude = false;
@@ -2261,6 +2508,7 @@ struct CompilerCtx {
                     else if (kw == ":transitive*") trans_star = true;
                     else if (kw == ":exclude" && i + 1 < e->elems.size()) {
                         excl_f = eval_expr(e->elems[++i]);
+                        pin_f(excl_f);
                         has_exclude = true;
                     }
                 }
@@ -2307,8 +2555,11 @@ struct CompilerCtx {
 
         if (head == "set-union" || head == "set-intersect" || head == "set-diff" || head == "set-sym-diff") {
             if (e->elems.size() != 3) throw std::runtime_error("PARSE_ERROR: set-op requires 2 frontiers");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             TypedVal a = eval_expr(e->elems[1]);
+            pin_val(a);
             TypedVal bv = eval_expr(e->elems[2]);
+            pin_val(bv);
             if (a.bank != ValBank::Frontier || bv.bank != ValBank::Frontier)
                 throw std::runtime_error("TYPE_MISMATCH: set-op requires frontiers");
             if (a.dom_id != bv.dom_id)
@@ -2342,8 +2593,11 @@ struct CompilerCtx {
 
         if (head == "contains?") {
             if (e->elems.size() != 3) throw std::runtime_error("PARSE_ERROR: (contains? f id)");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             TypedVal f = eval_expr(e->elems[1]);
+            pin_val(f);
             TypedVal id = eval_expr(e->elems[2]);
+            pin_val(id);
             if (f.bank != ValBank::Frontier) throw std::runtime_error("TYPE_MISMATCH: contains? requires frontier");
             if (id.dom_id != 0xFFFFu && id.dom_id != f.dom_id)
                 throw std::runtime_error("DOMAIN_MISMATCH: contains? id domain mismatch");
@@ -2368,10 +2622,12 @@ struct CompilerCtx {
         if (head == "vec-fill") {
             if (e->elems.size() != 4 || e->elems[1]->kind != SExprKind::String)
                 throw std::runtime_error("PARSE_ERROR: (vec-fill \"Dom\" type val)");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             uint16_t dom = resolve_domain(e->elems[1]->text);
             TypeSpec ts = parse_scalar_type_spec(e->elems[2]);
             TypedVal init_val = eval_expr(e->elems[3]);
-            uint8_t dst_v = alloc_v();
+            pin_val(init_val);
+            uint8_t dst_v = alloc_pinned_v();
             uint8_t sub = subop::kVEC_INIT_DOM_I64;
             switch (ts.scalar_bank) {
                 case ValBank::ScalarI64:
@@ -2467,34 +2723,31 @@ struct CompilerCtx {
             }
             TypedVal acc = eval_expr(e->elems[1]);
             for (size_t i = 2; i < e->elems.size(); ++i) {
-                TypedVal rhs{};
-                {
-                    PinGuard pg(pinned_r_mask, pinned_v_mask);
-                    pin_r(acc);
-                    pin_v(acc);
-                    rhs = eval_expr(e->elems[i]);
-                }
+                PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                pin_val(acc);
+                TypedVal rhs = eval_expr(e->elems[i]);
+                pin_val(rhs);
                 const bool l_vec = (acc.bank == ValBank::VecBool);
                 const bool r_vec = (rhs.bank == ValBank::VecBool);
                 const bool l_sc = (acc.bank == ValBank::ScalarBool || acc.is_null_lit);
                 const bool r_sc = (rhs.bank == ValBank::ScalarBool || rhs.is_null_lit);
                 if (l_vec && r_vec) {
-                    uint8_t dst = alloc_dst_v(&acc, &rhs);
+                    uint8_t dst = alloc_dst_v(&acc, &rhs, pg.saved_v);
                     uint8_t sub = (head == "and") ? subop::kVEC_3VL_OP_AND : subop::kVEC_3VL_OP_OR;
                     b.emit(Opcode::OP_VEC_3VL_OP, sub, 0, dst, acc.reg, rhs.reg, 0, 0);
                     acc = TypedVal::vec(ValBank::VecBool, dst, acc.dom_id);
                 } else if (l_vec && r_sc) {
-                    uint8_t dst = alloc_dst_v(&acc, nullptr);
+                    uint8_t dst = alloc_dst_v(&acc, nullptr, pg.saved_v);
                     uint8_t sub = (head == "and") ? subop::kVEC_3VL_OP_AND : subop::kVEC_3VL_OP_OR;
                     b.emit(Opcode::OP_VEC_3VL_OP, sub, FLAG_SCALAR_RHS, dst, acc.reg, rhs.reg, 0, 0);
                     acc = TypedVal::vec(ValBank::VecBool, dst, acc.dom_id);
                 } else if (l_sc && r_vec) {
-                    uint8_t dst = alloc_dst_v(&rhs, nullptr);
+                    uint8_t dst = alloc_dst_v(&rhs, nullptr, pg.saved_v);
                     uint8_t sub = (head == "and") ? subop::kVEC_3VL_OP_AND : subop::kVEC_3VL_OP_OR;
                     b.emit(Opcode::OP_VEC_3VL_OP, sub, FLAG_SCALAR_RHS, dst, rhs.reg, acc.reg, 0, 0);
                     acc = TypedVal::vec(ValBank::VecBool, dst, rhs.dom_id);
                 } else if (l_sc && r_sc) {
-                    uint8_t dst = alloc_r();
+                    uint8_t dst = alloc_dst_r(&acc, &rhs, pg.saved_r);
                     uint8_t sub = (head == "and") ? subop::kSCALAR_3VL_AND : subop::kSCALAR_3VL_OR;
                     b.emit(Opcode::OP_SCALAR_3VL, sub, 0, dst, acc.reg, rhs.reg, 0, 0);
                     acc = TypedVal::scalar(ValBank::ScalarBool, dst);
@@ -2510,14 +2763,16 @@ struct CompilerCtx {
             if (e->elems.size() != 2) {
                 throw std::runtime_error("PARSE_ERROR: (not expr) requires 1 operand");
             }
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             TypedVal v = eval_expr(e->elems[1]);
+            pin_val(v);
             if (v.bank == ValBank::VecBool) {
-                uint8_t dst = alloc_dst_v(&v, nullptr);
+                uint8_t dst = alloc_dst_v(&v, nullptr, pg.saved_v);
                 b.emit(Opcode::OP_VEC_3VL_OP, subop::kVEC_3VL_OP_NOT, 0, dst, v.reg, 0, 0, 0);
                 return TypedVal::vec(ValBank::VecBool, dst, v.dom_id);
             }
             if (v.bank == ValBank::ScalarBool || v.is_null_lit) {
-                uint8_t dst = alloc_r();
+                uint8_t dst = alloc_dst_r(&v, nullptr, pg.saved_r);
                 b.emit(Opcode::OP_SCALAR_3VL, subop::kSCALAR_3VL_NOT, 0, dst, v.reg, 0, 0, 0);
                 return TypedVal::scalar(ValBank::ScalarBool, dst);
             }
@@ -2527,7 +2782,9 @@ struct CompilerCtx {
 
         if (head == "vec-at") {
             if (!morsel) throw std::runtime_error("PARSE_ERROR: vec-at only valid inside edge-stream");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             TypedVal vec = eval_expr(e->elems[1]);
+            pin_val(vec);
             const std::string& cursor = e->elems[2]->text;
             int idx_v = (cursor == morsel->src_var) ? 8 : ((cursor == morsel->tgt_var) ? 9 : -1);
             if (idx_v < 0) throw std::runtime_error("UNBOUND_SYMBOL: unknown morsel cursor '" + cursor + "'");
@@ -2541,9 +2798,11 @@ struct CompilerCtx {
 
         if (head == "reduce") {
             if (e->elems.size() < 3) throw std::runtime_error("PARSE_ERROR: (reduce :kind v [:mask f])");
+            PinGuard pg_red(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             const std::string& kind = e->elems[1]->text;
             TypedVal v = eval_expr(e->elems[2]);
             if (!is_vec_bank(v.bank)) throw std::runtime_error("TYPE_MISMATCH: reduce expects vector");
+            pin_val(v);
             uint8_t flags = 0;
             uint8_t mask_f = 0;
             if (e->elems.size() >= 5 && e->elems[3]->text == ":mask") {
@@ -2551,6 +2810,7 @@ struct CompilerCtx {
                 if (mf.bank != ValBank::Frontier || mf.dom_id != v.dom_id) {
                     throw std::runtime_error("DOMAIN_MISMATCH: reduce :mask frontier mismatch");
                 }
+                pin_val(mf);
                 flags = FLAG_MASKED_S3;
                 mask_f = mf.reg;
             }
@@ -2563,7 +2823,7 @@ struct CompilerCtx {
                 if (kind == ":min" || kind == ":max") {
                     // Exact signed 64-bit integer min/max loop over active valid lanes (no f64 precision loss > 2^53)
                     bool is_min = (kind == ":min");
-                    PinGuard pg(pinned_r_mask, pinned_v_mask);
+                    PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
                     pin_v(v);
                     uint8_t r_acc = alloc_pinned_r();
                     uint8_t r_idx = alloc_pinned_r();
@@ -2654,29 +2914,31 @@ struct CompilerCtx {
 
         if (head == "abs" || head == "neg") {
             if (e->elems.size() != 2) throw std::runtime_error("PARSE_ERROR: unary op requires 1 operand");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             TypedVal v = eval_expr(e->elems[1]);
+            pin_val(v);
             if (is_decimal_bank(v.bank)) {
                 if (is_scalar_bank(v.bank)) {
-                    uint8_t dst = alloc_r();
+                    uint8_t dst = alloc_dst_r(&v, nullptr, pg.saved_r);
                     uint8_t sub = (head == "abs") ? subop::kSCALAR_DECIMAL_ALU_ABS_CHK
                                                   : subop::kSCALAR_DECIMAL_ALU_NEG_CHK;
                     b.emit(Opcode::OP_SCALAR_DECIMAL_ALU, sub, 0, dst, v.reg, 0, 0, 0);
                     return TypedVal::decimal(dst, v.precision, v.scale);
                 }
-                uint8_t dst = alloc_v();
+                uint8_t dst = alloc_dst_v(&v, nullptr, pg.saved_v);
                 uint8_t sub = (head == "abs") ? subop::kVEC_DECIMAL_ALU_ABS_CHK
                                               : subop::kVEC_DECIMAL_ALU_NEG_CHK;
                 b.emit(Opcode::OP_VEC_DECIMAL_ALU, sub, 0, dst, v.reg, 0, 0, 0);
                 return TypedVal::vec_decimal(dst, v.dom_id, v.precision, v.scale);
             }
             if (v.bank == ValBank::ScalarF64) {
-                uint8_t dst = alloc_r();
+                uint8_t dst = alloc_dst_r(&v, nullptr, pg.saved_r);
                 uint8_t sub = (head == "abs") ? subop::kSCALAR_FP_ALU_ABS : subop::kSCALAR_FP_ALU_NEG;
                 b.emit(Opcode::OP_SCALAR_FP_ALU, sub, 0, dst, v.reg, 0, 0, 0);
                 return TypedVal::scalar(ValBank::ScalarF64, dst);
             }
             if (v.bank == ValBank::VecF64) {
-                uint8_t dst = alloc_v();
+                uint8_t dst = alloc_dst_v(&v, nullptr, pg.saved_v);
                 uint8_t sub = (head == "abs") ? subop::kVEC_MATH_ARITH_ABS : subop::kVEC_MATH_ARITH_NEG;
                 b.emit(Opcode::OP_VEC_MATH_ARITH, sub, 0, dst, v.reg, 0, 0, 0);
                 return TypedVal::vec(ValBank::VecF64, dst, v.dom_id);
@@ -2686,13 +2948,15 @@ struct CompilerCtx {
 
         if (head == "log" || head == "exp" || head == "sqrt") {
             if (e->elems.size() != 2) throw std::runtime_error("PARSE_ERROR: unary math requires 1 operand");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             TypedVal v = eval_expr(e->elems[1]);
+            pin_val(v);
             if (is_decimal_bank(v.bank)) {
                 throw std::runtime_error("TYPE_MISMATCH: transcendental math '" + head +
                                          "' forbids DECIMAL; use (cast expr f64)");
             }
             if (v.bank == ValBank::VecF64) {
-                uint8_t dst = alloc_v();
+                uint8_t dst = alloc_dst_v(&v, nullptr, pg.saved_v);
                 if (head == "sqrt") {
                     b.emit(Opcode::OP_VEC_MATH_ARITH, subop::kVEC_MATH_ARITH_SQRT, 0, dst, v.reg, 0, 0, 0);
                 } else {
@@ -2702,7 +2966,7 @@ struct CompilerCtx {
                 return TypedVal::vec(ValBank::VecF64, dst, v.dom_id);
             }
             if (v.bank == ValBank::ScalarF64 && head == "sqrt") {
-                uint8_t dst = alloc_r();
+                uint8_t dst = alloc_dst_r(&v, nullptr, pg.saved_r);
                 b.emit(Opcode::OP_SCALAR_FP_ALU, subop::kSCALAR_FP_ALU_SQRT, 0, dst, v.reg, 0, 0, 0);
                 return TypedVal::scalar(ValBank::ScalarF64, dst);
             }
@@ -2711,16 +2975,13 @@ struct CompilerCtx {
 
         if (head == "+" || head == "-" || head == "*" || head == "/" || head == "safe-div") {
             if (e->elems.size() != 3) throw std::runtime_error("PARSE_ERROR: arithmetic requires 2 operands");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             TypedVal lhs = eval_expr(e->elems[1]);
-            TypedVal rhs{};
-            {
-                PinGuard pg(pinned_r_mask, pinned_v_mask);
-                pin_r(lhs);
-                pin_v(lhs);
-                rhs = eval_expr(e->elems[2]);
-            }
+            pin_val(lhs);
+            TypedVal rhs = eval_expr(e->elems[2]);
+            pin_val(rhs);
             if (is_decimal_bank(lhs.bank) || is_decimal_bank(rhs.bank)) {
-                return eval_decimal_binary(head, lhs, rhs);
+                return eval_decimal_binary(head, lhs, rhs, pg.saved_r, pg.saved_v);
             }
             if (is_str_bank(lhs.bank) || is_str_bank(rhs.bank) ||
                 is_bool_bank(lhs.bank) || is_bool_bank(rhs.bank)) {
@@ -2735,7 +2996,7 @@ struct CompilerCtx {
                 throw std::runtime_error("TYPE_MISMATCH: implicit int/float mixing forbidden; use (cast ...)");
             }
             if (!is_vec_bank(lhs.bank) && !is_vec_bank(rhs.bank)) {
-                uint8_t dst = alloc_r();
+                uint8_t dst = alloc_dst_r(&lhs, &rhs, pg.saved_r);
                 if (li && ri) {
                     uint8_t asub = subop::kSCALAR_INT_ALU_ADD;
                     if (head == "-") asub = subop::kSCALAR_INT_ALU_SUB;
@@ -2763,42 +3024,39 @@ struct CompilerCtx {
             else if (head == "/" || head == "safe-div") msub = subop::kVEC_MATH_ARITH_DIV;
             ValBank out_bank = (lf || rf) ? ValBank::VecF64 : ValBank::VecI64;
             if (l_vec && r_vec) {
-                uint8_t dst = alloc_dst_v(&lhs, &rhs);
+                uint8_t dst = alloc_dst_v(&lhs, &rhs, pg.saved_v);
                 b.emit(Opcode::OP_VEC_MATH_ARITH, msub, 0, dst, lhs.reg, rhs.reg, 0, 0);
                 return TypedVal::vec(out_bank, dst, out_dom);
             }
             if (l_vec) {
-                uint8_t dst = alloc_dst_v(&lhs, nullptr);
+                uint8_t dst = alloc_dst_v(&lhs, nullptr, pg.saved_v);
                 b.emit(Opcode::OP_VEC_MATH_ARITH, msub, FLAG_SCALAR_RHS, dst, lhs.reg, rhs.reg, 0, 0);
                 return TypedVal::vec(out_bank, dst, out_dom);
             }
             // scalar <op> vec
             if (head == "+" || head == "*") {
-                uint8_t dst = alloc_dst_v(&rhs, nullptr);
+                uint8_t dst = alloc_dst_v(&rhs, nullptr, pg.saved_v);
                 b.emit(Opcode::OP_VEC_MATH_ARITH, msub, FLAG_SCALAR_RHS, dst, rhs.reg, lhs.reg, 0, 0);
                 return TypedVal::vec(out_bank, dst, out_dom);
             }
             // Non-commutative scalar - vec or scalar / vec: broadcast scalar into domain vector
-            PinGuard pg_bcast(pinned_r_mask, pinned_v_mask);
+            PinGuard pg_bcast(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             pin_v(rhs);
             uint8_t v_lhs = alloc_pinned_v();
             uint8_t init_sub = (out_bank == ValBank::VecF64) ? subop::kVEC_INIT_DOM_F64 : subop::kVEC_INIT_DOM_I64;
             b.emit_u16(Opcode::OP_VEC_INIT, init_sub, FLAG_SCALAR_RHS, v_lhs, 0, lhs.reg, 0, out_dom, 0);
-            uint8_t dst = alloc_dst_v(&rhs, nullptr);
+            uint8_t dst = alloc_dst_v(&rhs, nullptr, pg.saved_v);
             b.emit(Opcode::OP_VEC_MATH_ARITH, msub, 0, dst, v_lhs, rhs.reg, 0, 0);
             return TypedVal::vec(out_bank, dst, out_dom);
         }
 
         if (head == "=" || head == "!=" || head == "<" || head == "<=" || head == ">" || head == ">=") {
             if (e->elems.size() != 3) throw std::runtime_error("PARSE_ERROR: comparison requires 2 operands");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             TypedVal lhs = eval_expr(e->elems[1]);
-            TypedVal rhs{};
-            {
-                PinGuard pg(pinned_r_mask, pinned_v_mask);
-                pin_r(lhs);
-                pin_v(lhs);
-                rhs = eval_expr(e->elems[2]);
-            }
+            pin_val(lhs);
+            TypedVal rhs = eval_expr(e->elems[2]);
+            pin_val(rhs);
             return eval_comparison(head, lhs, rhs);
         }
 
@@ -2812,9 +3070,11 @@ struct CompilerCtx {
         if (head == "collect") {
             if (e->elems.size() < 4 || e->elems[1]->kind != SExprKind::Keyword || e->elems[2]->kind != SExprKind::String)
                 throw std::runtime_error("PARSE_ERROR: (collect :kind \"name\" expr [:mask f])");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
             const std::string& kind = e->elems[1]->text;
             const std::string& cname = e->elems[2]->text;
             TypedVal v = eval_expr(e->elems[3]);
+            pin_val(v);
             uint16_t slot = output_slot++;
             output_names.push_back(cname);
             std::string ckind = (!kind.empty() && kind[0] == ':') ? kind.substr(1) : kind;
@@ -2823,6 +3083,7 @@ struct CompilerCtx {
             uint8_t mask_f = 0;
             if (e->elems.size() >= 6 && e->elems[4]->text == ":mask") {
                 TypedVal mf = eval_expr(e->elems[5]);
+                pin_val(mf);
                 flags = FLAG_MASKED_S3;
                 mask_f = mf.reg;
             }
