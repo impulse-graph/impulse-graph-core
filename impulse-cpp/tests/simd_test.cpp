@@ -1,8 +1,12 @@
 #include "impulse_simd.h"
+#include "vm/opcodes/shared/vm_simd_kernels.hpp"
+#include "hwy/targets.h"
+#include <algorithm>
 #include <iostream>
 #include <vector>
 #include <cassert>
 #include <cmath>
+#include <limits>
 
 void test_target_name() {
     const char* target_name = impulse_simd_get_target_name();
@@ -149,6 +153,177 @@ void test_simd_mcdc_boundaries() {
     }
 }
 
+void test_vm_simd_hwy_mcdc_all_targets() {
+    std::cout << "[SIMD Test] Testing vm_simd_hwy.cpp kernels across all supported Highway targets..." << std::endl;
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<int64_t> targets = hwy::SupportedAndGeneratedTargets();
+    if (std::find(targets.begin(), targets.end(), int64_t(HWY_SCALAR)) == targets.end()) {
+        targets.push_back(int64_t(HWY_SCALAR));
+    }
+    assert(!targets.empty());
+
+    for (int64_t tgt : targets) {
+        hwy::DisableTargets(~tgt);
+
+        // Exercise n = 0, small tail (7), exact 64 (full SIMD word), 65 (full + tail), 131 (multi-word + 4*N + tail)
+        const uint32_t lengths[] = { 0u, 1u, 7u, 64u, 65u, 131u };
+        for (uint32_t n : lengths) {
+            const size_t sz = (n == 0u) ? 1u : static_cast<size_t>(n);
+            const size_t nwords = (n == 0u) ? 1u : static_cast<size_t>((n + 63u) >> 6);
+            std::vector<double> a(sz, 4.0), b(sz, 2.0), out(sz, 0.0);
+            std::vector<uint64_t> av(nwords, ~0ULL), bv(nwords, ~0ULL), ov(nwords, 0ULL), od(nwords, 0ULL);
+
+            for (uint32_t i = 0; i < n; ++i) {
+                a[i] = static_cast<double>(i + 1);
+                b[i] = (i % 5 == 0) ? 2.0 : static_cast<double>((i % 7) + 1);
+            }
+
+            // 1. f64_arith_vec: subops 0..3 + invalid default (99), plus division by zero
+            for (uint8_t sub : { uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(99) }) {
+                impulse::vm::simd::f64_arith_vec(sub, a.data(), b.data(), out.data(), n);
+            }
+            if (n > 0) {
+                b[0] = 0.0;
+                if (n > 64) b[64] = 0.0;
+                impulse::vm::simd::f64_arith_vec(3u, a.data(), b.data(), out.data(), n);
+                assert(std::isnan(out[0]));
+                b[0] = 2.0;
+                if (n > 64) b[64] = 2.0;
+            }
+
+            // 2. f64_arith_scalar: subops 0..3 (nonzero and zero divisor) + default
+            for (uint8_t sub : { uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(99) }) {
+                impulse::vm::simd::f64_arith_scalar(sub, a.data(), 2.0, out.data(), n);
+            }
+            impulse::vm::simd::f64_arith_scalar(3u, a.data(), 0.0, out.data(), n);
+            if (n > 0) assert(std::isnan(out[0]));
+
+            // 3. f64_arith_unary: subops 8, 9, 10 (pos + neg), 12, 13 + default
+            if (n > 0) a[0] = -4.5;
+            for (uint8_t sub : { uint8_t(8), uint8_t(9), uint8_t(10), uint8_t(12), uint8_t(13), uint8_t(99) }) {
+                impulse::vm::simd::f64_arith_unary(sub, a.data(), out.data(), n);
+            }
+            if (n > 0) a[0] = 1.0;
+
+            // 4. f64_pack_valid_words: null/non-null masks, zero in_m, has_b T/F, b_scalar_ok T/F, NaN & non-NaN
+            impulse::vm::simd::f64_pack_valid_words(a.data(), nullptr, nullptr, false, true, ov.data(), n);
+            impulse::vm::simd::f64_pack_valid_words(a.data(), av.data(), bv.data(), true, true, ov.data(), n);
+            impulse::vm::simd::f64_pack_valid_words(a.data(), av.data(), nullptr, true, true, ov.data(), n);
+            impulse::vm::simd::f64_pack_valid_words(a.data(), av.data(), nullptr, true, false, ov.data(), n);
+            if (n > 0) {
+                std::vector<double> a_nan = a;
+                a_nan[0] = qnan;
+                if (n > 64) a_nan[64] = qnan;
+                impulse::vm::simd::f64_pack_valid_words(a_nan.data(), av.data(), bv.data(), true, true, ov.data(), n);
+                assert((ov[0] & 1ULL) == 0ULL);
+            }
+
+            // 5. f64_arith_vec_valid: subops 0..3 + default, null/non-null/zero masks, NaN & clean
+            for (uint8_t sub : { uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(99) }) {
+                impulse::vm::simd::f64_arith_vec_valid(sub, a.data(), b.data(), nullptr, nullptr, out.data(), ov.data(), n);
+                impulse::vm::simd::f64_arith_vec_valid(sub, a.data(), b.data(), av.data(), bv.data(), out.data(), ov.data(), n);
+            }
+            {
+                std::vector<uint64_t> zero_m(nwords, 0ULL);
+                impulse::vm::simd::f64_arith_vec_valid(0u, a.data(), b.data(), zero_m.data(), bv.data(), out.data(), ov.data(), n);
+                if (n > 0) assert(ov[0] == 0ULL);
+            }
+            if (n > 0) {
+                std::vector<double> b_zero = b;
+                b_zero[0] = 0.0;
+                if (n > 64) b_zero[64] = 0.0;
+                impulse::vm::simd::f64_arith_vec_valid(3u, a.data(), b_zero.data(), av.data(), bv.data(), out.data(), ov.data(), n);
+                assert((ov[0] & 1ULL) == 0ULL);
+            }
+
+            // 6. f64_arith_scalar_valid: subop==3 && b_sc==0 (T,T), (T,F), (F,T), (F,F), NaN & zero mask
+            impulse::vm::simd::f64_arith_scalar_valid(3u, a.data(), 0.0, av.data(), out.data(), ov.data(), n);
+            impulse::vm::simd::f64_arith_scalar_valid(0u, a.data(), 0.0, av.data(), out.data(), ov.data(), n);
+            for (uint8_t sub : { uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(99) }) {
+                impulse::vm::simd::f64_arith_scalar_valid(sub, a.data(), 2.0, nullptr, out.data(), ov.data(), n);
+                impulse::vm::simd::f64_arith_scalar_valid(sub, a.data(), 2.0, av.data(), out.data(), ov.data(), n);
+            }
+            {
+                std::vector<uint64_t> zero_m(nwords, 0ULL);
+                impulse::vm::simd::f64_arith_scalar_valid(0u, a.data(), 2.0, zero_m.data(), out.data(), ov.data(), n);
+            }
+            if (n > 0) {
+                std::vector<double> a_nan = a;
+                a_nan[0] = qnan;
+                impulse::vm::simd::f64_arith_scalar_valid(0u, a_nan.data(), 2.0, av.data(), out.data(), ov.data(), n);
+                assert((ov[0] & 1ULL) == 0ULL);
+            }
+
+            // 7. f64_arith_unary_valid: subops 8, 9, 10, 12, 13 + default, negative sqrt (NaN), zero mask
+            for (uint8_t sub : { uint8_t(8), uint8_t(9), uint8_t(10), uint8_t(12), uint8_t(13), uint8_t(99) }) {
+                impulse::vm::simd::f64_arith_unary_valid(sub, a.data(), nullptr, out.data(), ov.data(), n);
+                impulse::vm::simd::f64_arith_unary_valid(sub, a.data(), av.data(), out.data(), ov.data(), n);
+            }
+            {
+                std::vector<uint64_t> zero_m(nwords, 0ULL);
+                impulse::vm::simd::f64_arith_unary_valid(8u, a.data(), zero_m.data(), out.data(), ov.data(), n);
+            }
+            if (n > 0) {
+                std::vector<double> a_neg = a;
+                a_neg[0] = -9.0;
+                impulse::vm::simd::f64_arith_unary_valid(10u, a_neg.data(), av.data(), out.data(), ov.data(), n);
+                assert((ov[0] & 1ULL) == 0ULL);
+            }
+
+            // 8. f64_cmp_words: MC/DC for (scalar && (!b_sc_ok || isnan(b_sc))), all subops 0..5 + default,
+            //    tail NaN on x only, y only, neither; zero in_m; partial mask
+            // (scalar=true, b_sc_ok=false, b_sc=1.0) -> T
+            impulse::vm::simd::f64_cmp_words(0u, a.data(), b.data(), true, 1.0, false, av.data(), bv.data(), ov.data(), od.data(), n);
+            // (scalar=true, b_sc_ok=true, b_sc=qnan) -> T
+            impulse::vm::simd::f64_cmp_words(0u, a.data(), b.data(), true, qnan, true, av.data(), bv.data(), ov.data(), od.data(), n);
+            // (scalar=false, b_sc_ok=false, b_sc=qnan) -> F
+            impulse::vm::simd::f64_cmp_words(0u, a.data(), b.data(), false, qnan, false, nullptr, nullptr, ov.data(), od.data(), n);
+            // (scalar=true, b_sc_ok=true, b_sc=3.0) -> F, all subops
+            for (uint8_t sub : { uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(4), uint8_t(5), uint8_t(99) }) {
+                impulse::vm::simd::f64_cmp_words(sub, a.data(), b.data(), true, 3.0, true, av.data(), nullptr, ov.data(), od.data(), n);
+                impulse::vm::simd::f64_cmp_words(sub, a.data(), b.data(), false, 0.0, true, av.data(), bv.data(), ov.data(), od.data(), n);
+            }
+            {
+                std::vector<uint64_t> zero_m(nwords, 0ULL);
+                impulse::vm::simd::f64_cmp_words(0u, a.data(), b.data(), false, 0.0, true, zero_m.data(), bv.data(), ov.data(), od.data(), n);
+                std::vector<uint64_t> partial_m(nwords, 0xAAAAAAAAAAAAAAAAULL);
+                impulse::vm::simd::f64_cmp_words(2u, a.data(), b.data(), false, 0.0, true, partial_m.data(), bv.data(), ov.data(), od.data(), n);
+            }
+            if (n >= 3) {
+                std::vector<double> ax = a, by = b;
+                ax[0] = qnan; // x is NaN, y is finite
+                by[1] = qnan; // x is finite, y is NaN
+                impulse::vm::simd::f64_cmp_words(2u, ax.data(), by.data(), false, 0.0, true, av.data(), bv.data(), ov.data(), od.data(), n);
+                assert((ov[0] & 1ULL) == 0ULL);
+                assert((ov[0] & 2ULL) == 0ULL);
+                assert((ov[0] & 4ULL) != 0ULL);
+            }
+
+            // 9. bitset_op_words: subops 0..3 + default
+            for (uint8_t sub : { uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(99) }) {
+                impulse::vm::simd::bitset_op_words(sub, av.data(), bv.data(), ov.data(), nwords);
+            }
+
+            // 10. f64_sim_metric: metrics 0, 1 (normal + zero denom), 2, 3, invalid (4)
+            (void)impulse::vm::simd::f64_sim_metric(0u, a.data(), b.data(), n);
+            (void)impulse::vm::simd::f64_sim_metric(1u, a.data(), b.data(), n);
+            std::vector<double> zeros(sz, 0.0);
+            double cos_zero = impulse::vm::simd::f64_sim_metric(1u, zeros.data(), b.data(), n);
+            assert(std::isnan(cos_zero));
+            double neg_l2 = impulse::vm::simd::f64_sim_metric(2u, a.data(), b.data(), n);
+            double pos_l2 = impulse::vm::simd::f64_sim_metric(3u, a.data(), b.data(), n);
+            assert(std::fabs(neg_l2 + pos_l2) < 1e-9);
+            double bad_m = impulse::vm::simd::f64_sim_metric(4u, a.data(), b.data(), n);
+            assert(std::isnan(bad_m));
+        }
+    }
+
+    // Restore all Highway targets
+    hwy::DisableTargets(0);
+    std::cout << "[SIMD Test] vm_simd_hwy.cpp MC/DC across " << targets.size() << " targets: PASSED" << std::endl;
+}
+
 int main() {
     std::cout << "--- Impulse Highway SIMD Unit Test Suite ---" << std::endl;
     test_target_name();
@@ -156,6 +331,7 @@ int main() {
     test_vector_sum();
     test_sorted_intersection();
     test_simd_mcdc_boundaries();
+    test_vm_simd_hwy_mcdc_all_targets();
     std::cout << "All SIMD tests completed successfully!" << std::endl;
     return 0;
 }

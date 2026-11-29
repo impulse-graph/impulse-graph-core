@@ -131,7 +131,7 @@ VM_OP_CASE(WALK_MORSEL) {
                         for (uint32_t p = e0; p < e1; ++p) {
                             uint64_t u = rel->csc_col_src(p);
                             if (!p3_sorted_contains(s_excl, s_excl_len, static_cast<uint32_t>(u))) {
-                                items[item_cnt++] = {u, v, p, lm};
+                                items[item_cnt++] = {u, v, rel->csc_edge_id(p), lm};
                             }
                         }
                     }
@@ -155,7 +155,7 @@ VM_OP_CASE(WALK_MORSEL) {
                         for (uint32_t p = e0; p < e1; ++p) {
                             uint64_t u = rel->csc_col_src(p);
                             if (!p3_sorted_contains(s_excl, s_excl_len, static_cast<uint32_t>(u))) {
-                                items[item_cnt++] = {u, v, p, 1ULL};
+                                items[item_cnt++] = {u, v, rel->csc_edge_id(p), 1ULL};
                             }
                         }
                     }

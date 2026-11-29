@@ -73,8 +73,9 @@ VM_OP_CASE(WALK_FILTERED) {
                 if (rel->csc_row_off_len > 0u && v < rel->csc_row_off_len - 1u) {
                     for (uint32_t p = rel->csc_row_off(v); p < rel->csc_row_off(v + 1u); ++p) {
                         uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
+                        uint32_t e = rel->csc_edge_id(p);
                         if (!p3_sorted_contains(s_excl, s_excl_len, u) &&
-                            p3_eval_edge_pred(*col, p, cmp_op, rhs_valid, rhs_bits, rhs_ty)) {
+                            p3_eval_edge_pred(*col, e, cmp_op, rhs_valid, rhs_bits, rhs_ty)) {
                             if (!out_acc.push(ws.arena, u)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
                         }
                     }

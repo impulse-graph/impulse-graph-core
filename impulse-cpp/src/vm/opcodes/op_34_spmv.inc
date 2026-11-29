@@ -314,8 +314,9 @@ VM_OP_CASE(SPMV) {
         for (uint32_t p = rel->csc_row_off(v); p < rel->csc_row_off(v + 1u); ++p) {
             uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
             if (u >= n_out || (tgt_mask && !tgt_mask->contains_1bit(u))) continue;
-            if (weight_col && (p >= weight_col->length || !weight_col->is_valid_at(p))) continue;
-            double ew = weight_col ? p2_read_numeric_as_f64(*weight_col, p) : 1.0;
+            uint32_t e = rel->csc_edge_id(p);
+            if (weight_col && (e >= weight_col->length || !weight_col->is_valid_at(e))) continue;
+            double ew = weight_col ? p2_read_numeric_as_f64(*weight_col, e) : 1.0;
             double contrib = (subop == 1u) ? (rv_val * ew) : (rv_val + ew);
             if (std::isnan(contrib)) continue;
             ++hits;

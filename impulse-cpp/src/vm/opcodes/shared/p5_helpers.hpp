@@ -199,8 +199,9 @@ IMPULSE_VM_NOINLINE inline bool p5_lane_walk_step_once(
                 uint32_t v = static_cast<uint32_t>(v64);
                 for (uint32_t p = rel.csc_row_off(v); p < rel.csc_row_off(v + 1u); ++p) {
                     uint64_t u = rel.csc_col_src(p);
+                    uint32_t e = rel.csc_edge_id(p);
                     uint64_t ev = !edge_mask ? ~0ULL
-                        : ((p < edge_mask->length && edge_mask->is_valid_at(p)) ? static_cast<uint64_t>(edge_mask->i64_data[p]) : 0ULL);
+                        : ((e < edge_mask->length && edge_mask->is_valid_at(e)) ? static_cast<uint64_t>(edge_mask->i64_data[e]) : 0ULL);
                     uint64_t pass = mask & ev & ~excl.get(u);
                     if (pass != 0ULL) pairs[cnt++] = {u, pass};
                 }

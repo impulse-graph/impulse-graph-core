@@ -210,6 +210,8 @@ if(IMPULSE_BUILD_TESTS)
         test_imps_malicious_hardening
         test_property_snapshot
         test_vm
+        test_vm_validator_mcdc
+        test_vm_concurrent_tsan
     )
     foreach(t ${IMPULSE_ACTIVE_TESTS})
         add_executable(${t} tests/${t}.cpp)
@@ -232,6 +234,10 @@ if(IMPULSE_BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE} ${_IMPULSE_VM_ASM_SUITE}
                          --ocaml-bin $<TARGET_FILE:vm_fixture_batch_runner>
                          --check-coverage)
+        add_test(NAME test_vm_impas_spec_scalar_simd
+                 COMMAND ${Python3_EXECUTABLE} ${_IMPULSE_VM_ASM_SUITE}
+                         --ocaml-bin $<TARGET_FILE:vm_fixture_batch_runner>
+                         --java-cmd "$<TARGET_FILE:vm_fixture_batch_runner> --scalar-simd")
     endif()
 
     add_executable(bench_vm_e2e tests/bench_vm_e2e.cpp)
