@@ -3149,11 +3149,8 @@ int pure_dst_bank(uint8_t op_raw, uint8_t subop) noexcept {
             return 1; // F
         case Opcode::OP_SPMV:
         case Opcode::OP_LOAD_COLUMN:
-        case Opcode::OP_GATHER_NODE_ATTR:
-        case Opcode::OP_GATHER_EDGE_ATTR:
         case Opcode::OP_GATHER_VEC:
         case Opcode::OP_VEC_CMP:
-        case Opcode::OP_VEC_3VL_OP:
         case Opcode::OP_VEC_STR_PRED:
         case Opcode::OP_VEC_MATH_ARITH:
         case Opcode::OP_VEC_MATH_EXP_LOG:
@@ -3166,25 +3163,912 @@ int pure_dst_bank(uint8_t op_raw, uint8_t subop) noexcept {
         case Opcode::OP_VEC_INIT:
         case Opcode::OP_VEC_DECIMAL_ALU:
             return 2; // V
+        case Opcode::OP_GATHER_NODE_ATTR:
+            return (subop == subop::kGATHER_NODE_ATTR_SCALAR) ? 0 : 2;
+        case Opcode::OP_GATHER_EDGE_ATTR:
+            return (subop == subop::kGATHER_EDGE_ATTR_SCALAR) ? 0 : 2;
+        case Opcode::OP_VEC_3VL_OP:
+            return (subop == subop::kVEC_3VL_OP_ASSERT_FINITE) ? -1 : 2;
         case Opcode::OP_DEGREE:
-            return (subop == subop::kDEGREE_VEC_FWD_V || subop == subop::kDEGREE_VEC_REV_V) ? 2 : 0;
+            if (subop == subop::kDEGREE_VEC_FWD_V || subop == subop::kDEGREE_VEC_REV_V) return 2;
+            if (subop == subop::kDEGREE_SUM_FWD_R || subop == subop::kDEGREE_SUM_REV_R ||
+                subop == subop::kDEGREE_NODE_FWD_R || subop == subop::kDEGREE_NODE_REV_R) return 0;
+            return -1;
         case Opcode::OP_LOAD_CONST_POOL:
             if (subop == subop::kLOAD_CONST_POOL_STR) return 0;
             if (subop == subop::kLOAD_CONST_POOL_FRONTIER) return 1;
-            return 2;
+            if (subop == subop::kLOAD_CONST_POOL_VEC) return 2;
+            return -1;
         case Opcode::OP_LOAD_PARAM:
             return (subop == subop::kLOAD_PARAM_SCALAR) ? 0
                  : (subop == subop::kLOAD_PARAM_FRONTIER ? 1 : 2);
         case Opcode::OP_MOV:
             if (subop == subop::kMOV_R || subop == subop::kMOV_CLEAR_R) return 0;
             if (subop == subop::kMOV_F || subop == subop::kMOV_CLEAR_F) return 1;
-            return 2;
+            if (subop == subop::kMOV_V || subop == subop::kMOV_CLEAR_V) return 2;
+            return -1;
         case Opcode::OP_SET_CONVERT:
             return (subop == subop::kSET_CONVERT_V2F_IDS || subop == subop::kSET_CONVERT_B2F) ? 1 : 2;
         case Opcode::OP_VEC_POINT:
             return (subop == subop::kVEC_POINT_VEC_GET || subop == subop::kVEC_POINT_VEC_LEN) ? 0 : 2;
         default:
             return -1;
+    }
+}
+
+bool is_straight_line_root_op(uint8_t op_raw, uint8_t subop) noexcept {
+    switch (static_cast<Opcode>(op_raw)) {
+        case Opcode::OP_HALT:
+        case Opcode::OP_NOP:
+        case Opcode::OP_TRAP:
+        case Opcode::OP_THROW:
+        case Opcode::OP_SET_MAX_DOP:
+        case Opcode::OP_ASSERT:
+        case Opcode::OP_STABLE_CHECK:
+        case Opcode::OP_COLLECT:
+            return true;
+        case Opcode::OP_VEC_3VL_OP:
+            return subop == subop::kVEC_3VL_OP_ASSERT_FINITE;
+        default:
+            return false;
+    }
+}
+
+// Returns a packed 32-bit mask of source registers read by instruction word w:
+// bits 0..15 are R0..R15 and bits 16..31 are V0..V15.
+uint32_t read_rv_masks(uint64_t w) noexcept {
+    const Opcode op = static_cast<Opcode>(IMP_OPCODE(w));
+    const uint8_t subop = IMP_SUBOP(w);
+    const uint8_t flags = IMP_FLAGS(w);
+    const uint8_t s1 = IMP_S1(w);
+    const uint8_t s2 = IMP_S2(w);
+    const uint8_t s3 = IMP_S3(w);
+    const bool scalar_rhs = (flags & FLAG_SCALAR_RHS) != 0u;
+    uint16_t r_mask = 0u;
+    uint16_t v_mask = 0u;
+
+    switch (op) {
+        case Opcode::OP_HALT:
+        case Opcode::OP_NOP:
+        case Opcode::OP_TRAP:
+        case Opcode::OP_LOAD_CONST:
+        case Opcode::OP_LOAD_CONST_POOL:
+        case Opcode::OP_LOAD_PARAM:
+        case Opcode::OP_LOAD_COLUMN:
+        case Opcode::OP_HAS_TOPOLOGY:
+        case Opcode::OP_SET_OP:
+        case Opcode::OP_SET_COMPLEMENT:
+        case Opcode::OP_SET_CARDINALITY:
+        case Opcode::OP_WALK:
+            break;
+        case Opcode::OP_STABLE_CHECK:
+            if (subop == subop::kSTABLE_CHECK_VEC_L1) {
+                v_mask |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                r_mask |= static_cast<uint16_t>(1u << s3);
+            }
+            break;
+        case Opcode::OP_THROW:
+            if (subop == subop::kTHROW_REG) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_SET_MAX_DOP:
+            if (subop == subop::kSET_MAX_DOP_REG) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_ASSERT:
+            if (subop == subop::kASSERT_TRUE_R ||
+                subop == subop::kASSERT_NOT_NULL_R ||
+                subop == subop::kASSERT_IS_NULL_R) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_COLLECT:
+            if (subop == subop::kCOLLECT_SCALAR) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            } else if (subop == subop::kCOLLECT_VEC || subop == subop::kCOLLECT_TABLE_COL) {
+                v_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_INIT_DOMAIN_SPAN:
+            if (subop != subop::kINIT_DOMAIN_SPAN_ALL_SPAN) {
+                r_mask |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+            }
+            break;
+        case Opcode::OP_FSEED:
+            if (subop == subop::kFSEED_SINGLE_REG ||
+                subop == subop::kFSEED_INSERT_REG ||
+                subop == subop::kFSEED_REMOVE_REG) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_MOV:
+            if (subop == subop::kMOV_R) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            } else if (subop == subop::kMOV_V) {
+                v_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_SCALAR_INT_ALU:
+            r_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop != subop::kSCALAR_INT_ALU_NOT && s3 == 0u) {
+                r_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_SCALAR_FP_ALU:
+            r_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop <= subop::kSCALAR_FP_ALU_DIV ||
+                subop == subop::kSCALAR_FP_ALU_MIN ||
+                subop == subop::kSCALAR_FP_ALU_MAX ||
+                subop == subop::kSCALAR_FP_ALU_FMA ||
+                subop == subop::kSCALAR_FP_ALU_SAFE_DIV) {
+                r_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            if (subop == subop::kSCALAR_FP_ALU_FMA) {
+                r_mask |= static_cast<uint16_t>(1u << s3);
+            }
+            break;
+        case Opcode::OP_SCALAR_3VL:
+            r_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop != subop::kSCALAR_3VL_NOT &&
+                subop != subop::kSCALAR_3VL_IS_NULL &&
+                subop != subop::kSCALAR_3VL_IS_NOT_NULL) {
+                r_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_SCALAR_DECIMAL_ALU:
+            r_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop <= subop::kSCALAR_DECIMAL_ALU_DIV_ROUND ||
+                subop == subop::kSCALAR_DECIMAL_ALU_DIV_SAFE) {
+                r_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            if (subop == subop::kSCALAR_DECIMAL_ALU_MUL_DIV_ROUND) {
+                r_mask |= static_cast<uint16_t>(1u << s3);
+            }
+            break;
+        case Opcode::OP_SET_CONTAINS:
+            r_mask |= static_cast<uint16_t>(1u << s2);
+            break;
+        case Opcode::OP_SET_CONVERT:
+            if (subop == subop::kSET_CONVERT_V2F_IDS || subop == subop::kSET_CONVERT_B2F) {
+                v_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_WALK_FILTERED:
+            if ((subop & 7u) <= 5u) {
+                r_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_DEGREE:
+            if (subop == subop::kDEGREE_NODE_FWD_R || subop == subop::kDEGREE_NODE_REV_R) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_SPMV:
+            if (subop != subop::kSPMV_FWD_FIRST_SRC) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_GATHER_NODE_ATTR:
+            if (subop == subop::kGATHER_NODE_ATTR_VEC) {
+                v_mask |= static_cast<uint16_t>(1u << s1);
+            } else if (subop == subop::kGATHER_NODE_ATTR_SCALAR) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_GATHER_EDGE_ATTR:
+            if (subop == subop::kGATHER_EDGE_ATTR_VEC) {
+                v_mask |= static_cast<uint16_t>(1u << s1);
+            } else if (subop == subop::kGATHER_EDGE_ATTR_SCALAR) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_GATHER_VEC:
+            v_mask |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+            break;
+        case Opcode::OP_NODE_FILTER:
+            if (subop != subop::kNODE_FILTER_IS_NULL && subop != subop::kNODE_FILTER_IS_NOT_NULL) {
+                if (scalar_rhs) {
+                    r_mask |= static_cast<uint16_t>(1u << s2);
+                    if (subop == subop::kNODE_FILTER_BETWEEN) r_mask |= static_cast<uint16_t>(1u << s3);
+                } else {
+                    v_mask |= static_cast<uint16_t>(1u << s2);
+                    if (subop == subop::kNODE_FILTER_BETWEEN) v_mask |= static_cast<uint16_t>(1u << s3);
+                }
+            }
+            break;
+        case Opcode::OP_INDEX_SCAN:
+            r_mask |= static_cast<uint16_t>(1u << s2);
+            if (subop == subop::kINDEX_SCAN_BETWEEN_CC || subop == subop::kINDEX_SCAN_BETWEEN_CO) {
+                r_mask |= static_cast<uint16_t>(1u << s3);
+            }
+            break;
+        case Opcode::OP_VEC_CMP:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop != subop::kVEC_CMP_IN_SET) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            if (subop == subop::kVEC_CMP_BETWEEN) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s3);
+                else v_mask |= static_cast<uint16_t>(1u << s3);
+            }
+            break;
+        case Opcode::OP_VEC_3VL_OP:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop == subop::kVEC_3VL_OP_AND ||
+                subop == subop::kVEC_3VL_OP_OR ||
+                subop == subop::kVEC_3VL_OP_XOR) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_VEC_STR_PRED:
+        case Opcode::OP_COALESCE:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+            else v_mask |= static_cast<uint16_t>(1u << s2);
+            break;
+        case Opcode::OP_VEC_MATH_ARITH:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop <= subop::kVEC_MATH_ARITH_COPYSIGN) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_VEC_MATH_EXP_LOG:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop == subop::kVEC_MATH_EXP_LOG_POW || subop == subop::kVEC_MATH_EXP_LOG_HYPOT) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_VEC_MATH_TRIG_HYP:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop == subop::kVEC_MATH_TRIG_HYP_ATAN2) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_VEC_MATH_ACT:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop == subop::kVEC_MATH_ACT_LEAKY_RELU) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_VEC_INT_BITWISE:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop != subop::kVEC_INT_BITWISE_NOT &&
+                subop != subop::kVEC_INT_BITWISE_POPCOUNT &&
+                subop != subop::kVEC_INT_BITWISE_CLZ &&
+                subop != subop::kVEC_INT_BITWISE_CTZ &&
+                subop != subop::kVEC_INT_BITWISE_BSWAP) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_VEC_TERNARY:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+            else v_mask |= static_cast<uint16_t>(1u << s2);
+            if (subop == subop::kVEC_TERNARY_FMA_V ||
+                subop == subop::kVEC_TERNARY_LERP_V ||
+                subop == subop::kVEC_TERNARY_CLAMP_V ||
+                subop == subop::kVEC_TERNARY_SAFE_DIV_V) {
+                v_mask |= static_cast<uint16_t>(1u << s3);
+            } else {
+                r_mask |= static_cast<uint16_t>(1u << s3);
+            }
+            break;
+        case Opcode::OP_VEC_BLEND:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+            else v_mask |= static_cast<uint16_t>(1u << s2);
+            if ((subop & 1u) != 0u) r_mask |= static_cast<uint16_t>(1u << s3);
+            else v_mask |= static_cast<uint16_t>(1u << s3);
+            break;
+        case Opcode::OP_VEC_INIT:
+            if (scalar_rhs) {
+                r_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            break;
+        case Opcode::OP_VEC_POINT:
+            if (subop == subop::kVEC_POINT_VEC_GET) {
+                v_mask |= static_cast<uint16_t>(1u << s1);
+                r_mask |= static_cast<uint16_t>(1u << s2);
+            } else if (subop == subop::kVEC_POINT_VEC_SET) {
+                r_mask |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+            } else {
+                v_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_VEC_REDUCE:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            break;
+        case Opcode::OP_VEC_DECIMAL_ALU:
+            v_mask |= static_cast<uint16_t>(1u << s1);
+            if (subop <= subop::kVEC_DECIMAL_ALU_DIV_SAFE ||
+                subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_SAFE_R) {
+                if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
+                else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            if (subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_R ||
+                subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_SAFE_R) {
+                r_mask |= static_cast<uint16_t>(1u << s3);
+            } else if (subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_V) {
+                v_mask |= static_cast<uint16_t>(1u << s3);
+            }
+            break;
+        default:
+            break;
+    }
+    return static_cast<uint32_t>(r_mask) | (static_cast<uint32_t>(v_mask) << 16);
+}
+
+inline uint64_t replace_s1(uint64_t w, uint8_t reg) noexcept {
+    return (w & ~(0xFULL << 16)) | (static_cast<uint64_t>(reg & 0xFu) << 16);
+}
+
+inline uint64_t replace_s3(uint64_t w, uint8_t reg) noexcept {
+    return (w & ~(0xFULL << 24)) | (static_cast<uint64_t>(reg & 0xFu) << 24);
+}
+
+inline uint64_t replace_s2(uint64_t w, uint8_t reg) noexcept {
+    return (w & ~(0xFULL << 28)) | (static_cast<uint64_t>(reg & 0xFu) << 28);
+}
+
+uint64_t rewrite_src_operands(
+    uint64_t w,
+    const int8_t alias_r[16],
+    const int8_t alias_v[16]
+) noexcept {
+    auto map_r = [&](uint8_t r) noexcept -> uint8_t {
+        return (r < 16u && alias_r[r] >= 0) ? static_cast<uint8_t>(alias_r[r]) : r;
+    };
+    auto map_v = [&](uint8_t v) noexcept -> uint8_t {
+        return (v < 16u && alias_v[v] >= 0) ? static_cast<uint8_t>(alias_v[v]) : v;
+    };
+
+    const Opcode op = static_cast<Opcode>(IMP_OPCODE(w));
+    const uint8_t subop = IMP_SUBOP(w);
+    const uint8_t flags = IMP_FLAGS(w);
+    const uint8_t s1 = IMP_S1(w);
+    const uint8_t s2 = IMP_S2(w);
+    const uint8_t s3 = IMP_S3(w);
+    const bool scalar_rhs = (flags & FLAG_SCALAR_RHS) != 0u;
+
+    switch (op) {
+        case Opcode::OP_HALT:
+        case Opcode::OP_NOP:
+        case Opcode::OP_TRAP:
+        case Opcode::OP_LOAD_CONST:
+        case Opcode::OP_LOAD_CONST_POOL:
+        case Opcode::OP_LOAD_PARAM:
+        case Opcode::OP_LOAD_COLUMN:
+        case Opcode::OP_HAS_TOPOLOGY:
+        case Opcode::OP_SET_OP:
+        case Opcode::OP_SET_COMPLEMENT:
+        case Opcode::OP_SET_CARDINALITY:
+        case Opcode::OP_WALK:
+            return w;
+        case Opcode::OP_STABLE_CHECK:
+            if (subop == subop::kSTABLE_CHECK_VEC_L1) {
+                w = replace_s1(w, map_v(s1));
+                w = replace_s2(w, map_v(s2));
+                w = replace_s3(w, map_r(s3));
+            }
+            return w;
+        case Opcode::OP_THROW:
+            if (subop == subop::kTHROW_REG) {
+                w = replace_s1(w, map_r(s1));
+            }
+            return w;
+        case Opcode::OP_SET_MAX_DOP:
+            if (subop == subop::kSET_MAX_DOP_REG) {
+                w = replace_s1(w, map_r(s1));
+            }
+            return w;
+        case Opcode::OP_ASSERT:
+            if (subop == subop::kASSERT_TRUE_R ||
+                subop == subop::kASSERT_NOT_NULL_R ||
+                subop == subop::kASSERT_IS_NULL_R) {
+                w = replace_s1(w, map_r(s1));
+            }
+            return w;
+        case Opcode::OP_COLLECT:
+            if (subop == subop::kCOLLECT_SCALAR) {
+                w = replace_s1(w, map_r(s1));
+            } else if (subop == subop::kCOLLECT_VEC || subop == subop::kCOLLECT_TABLE_COL) {
+                w = replace_s1(w, map_v(s1));
+            }
+            return w;
+        case Opcode::OP_INIT_DOMAIN_SPAN:
+            if (subop != subop::kINIT_DOMAIN_SPAN_ALL_SPAN) {
+                w = replace_s1(w, map_r(s1));
+                w = replace_s2(w, map_r(s2));
+            }
+            return w;
+        case Opcode::OP_FSEED:
+            if (subop == subop::kFSEED_SINGLE_REG ||
+                subop == subop::kFSEED_INSERT_REG ||
+                subop == subop::kFSEED_REMOVE_REG) {
+                w = replace_s1(w, map_r(s1));
+            }
+            return w;
+        case Opcode::OP_MOV:
+            if (subop == subop::kMOV_R) {
+                w = replace_s1(w, map_r(s1));
+            } else if (subop == subop::kMOV_V) {
+                w = replace_s1(w, map_v(s1));
+            }
+            return w;
+        case Opcode::OP_SCALAR_INT_ALU:
+            w = replace_s1(w, map_r(s1));
+            if (subop != subop::kSCALAR_INT_ALU_NOT && s3 == 0u) {
+                w = replace_s2(w, map_r(s2));
+            }
+            return w;
+        case Opcode::OP_SCALAR_FP_ALU:
+            w = replace_s1(w, map_r(s1));
+            if (subop <= subop::kSCALAR_FP_ALU_DIV ||
+                subop == subop::kSCALAR_FP_ALU_MIN ||
+                subop == subop::kSCALAR_FP_ALU_MAX ||
+                subop == subop::kSCALAR_FP_ALU_FMA ||
+                subop == subop::kSCALAR_FP_ALU_SAFE_DIV) {
+                w = replace_s2(w, map_r(s2));
+            }
+            if (subop == subop::kSCALAR_FP_ALU_FMA) {
+                w = replace_s3(w, map_r(s3));
+            }
+            return w;
+        case Opcode::OP_SCALAR_3VL:
+            w = replace_s1(w, map_r(s1));
+            if (subop != subop::kSCALAR_3VL_NOT &&
+                subop != subop::kSCALAR_3VL_IS_NULL &&
+                subop != subop::kSCALAR_3VL_IS_NOT_NULL) {
+                w = replace_s2(w, map_r(s2));
+            }
+            return w;
+        case Opcode::OP_SCALAR_DECIMAL_ALU:
+            w = replace_s1(w, map_r(s1));
+            if (subop <= subop::kSCALAR_DECIMAL_ALU_DIV_ROUND ||
+                subop == subop::kSCALAR_DECIMAL_ALU_DIV_SAFE) {
+                w = replace_s2(w, map_r(s2));
+            }
+            if (subop == subop::kSCALAR_DECIMAL_ALU_MUL_DIV_ROUND) {
+                w = replace_s3(w, map_r(s3));
+            }
+            return w;
+        case Opcode::OP_SET_CONTAINS:
+            w = replace_s2(w, map_r(s2));
+            return w;
+        case Opcode::OP_SET_CONVERT:
+            if (subop == subop::kSET_CONVERT_V2F_IDS || subop == subop::kSET_CONVERT_B2F) {
+                w = replace_s1(w, map_v(s1));
+            }
+            return w;
+        case Opcode::OP_WALK_FILTERED:
+            if ((subop & 7u) <= 5u) {
+                w = replace_s2(w, map_r(s2));
+            }
+            return w;
+        case Opcode::OP_DEGREE:
+            if (subop == subop::kDEGREE_NODE_FWD_R || subop == subop::kDEGREE_NODE_REV_R) {
+                w = replace_s1(w, map_r(s1));
+            }
+            return w;
+        case Opcode::OP_SPMV:
+            if (subop != subop::kSPMV_FWD_FIRST_SRC) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            return w;
+        case Opcode::OP_GATHER_NODE_ATTR:
+            if (subop == subop::kGATHER_NODE_ATTR_VEC) {
+                w = replace_s1(w, map_v(s1));
+            } else if (subop == subop::kGATHER_NODE_ATTR_SCALAR) {
+                w = replace_s1(w, map_r(s1));
+            }
+            return w;
+        case Opcode::OP_GATHER_EDGE_ATTR:
+            if (subop == subop::kGATHER_EDGE_ATTR_VEC) {
+                w = replace_s1(w, map_v(s1));
+            } else if (subop == subop::kGATHER_EDGE_ATTR_SCALAR) {
+                w = replace_s1(w, map_r(s1));
+            }
+            return w;
+        case Opcode::OP_GATHER_VEC:
+            w = replace_s1(w, map_v(s1));
+            w = replace_s2(w, map_v(s2));
+            return w;
+        case Opcode::OP_NODE_FILTER:
+            if (subop != subop::kNODE_FILTER_IS_NULL && subop != subop::kNODE_FILTER_IS_NOT_NULL) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+                if (subop == subop::kNODE_FILTER_BETWEEN) {
+                    w = replace_s3(w, scalar_rhs ? map_r(s3) : map_v(s3));
+                }
+            }
+            return w;
+        case Opcode::OP_INDEX_SCAN:
+            w = replace_s2(w, map_r(s2));
+            if (subop == subop::kINDEX_SCAN_BETWEEN_CC || subop == subop::kINDEX_SCAN_BETWEEN_CO) {
+                w = replace_s3(w, map_r(s3));
+            }
+            return w;
+        case Opcode::OP_VEC_CMP:
+            w = replace_s1(w, map_v(s1));
+            if (subop != subop::kVEC_CMP_IN_SET) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            if (subop == subop::kVEC_CMP_BETWEEN) {
+                w = replace_s3(w, scalar_rhs ? map_r(s3) : map_v(s3));
+            }
+            return w;
+        case Opcode::OP_VEC_3VL_OP:
+            w = replace_s1(w, map_v(s1));
+            if (subop == subop::kVEC_3VL_OP_AND ||
+                subop == subop::kVEC_3VL_OP_OR ||
+                subop == subop::kVEC_3VL_OP_XOR) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            return w;
+        case Opcode::OP_VEC_STR_PRED:
+        case Opcode::OP_COALESCE:
+            w = replace_s1(w, map_v(s1));
+            w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            return w;
+        case Opcode::OP_VEC_MATH_ARITH:
+            w = replace_s1(w, map_v(s1));
+            if (subop <= subop::kVEC_MATH_ARITH_COPYSIGN) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            return w;
+        case Opcode::OP_VEC_MATH_EXP_LOG:
+            w = replace_s1(w, map_v(s1));
+            if (subop == subop::kVEC_MATH_EXP_LOG_POW || subop == subop::kVEC_MATH_EXP_LOG_HYPOT) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            return w;
+        case Opcode::OP_VEC_MATH_TRIG_HYP:
+            w = replace_s1(w, map_v(s1));
+            if (subop == subop::kVEC_MATH_TRIG_HYP_ATAN2) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            return w;
+        case Opcode::OP_VEC_MATH_ACT:
+            w = replace_s1(w, map_v(s1));
+            if (subop == subop::kVEC_MATH_ACT_LEAKY_RELU) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            return w;
+        case Opcode::OP_VEC_INT_BITWISE:
+            w = replace_s1(w, map_v(s1));
+            if (subop != subop::kVEC_INT_BITWISE_NOT &&
+                subop != subop::kVEC_INT_BITWISE_POPCOUNT &&
+                subop != subop::kVEC_INT_BITWISE_CLZ &&
+                subop != subop::kVEC_INT_BITWISE_CTZ &&
+                subop != subop::kVEC_INT_BITWISE_BSWAP) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            return w;
+        case Opcode::OP_VEC_TERNARY:
+            w = replace_s1(w, map_v(s1));
+            w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            if (subop == subop::kVEC_TERNARY_FMA_V ||
+                subop == subop::kVEC_TERNARY_LERP_V ||
+                subop == subop::kVEC_TERNARY_CLAMP_V ||
+                subop == subop::kVEC_TERNARY_SAFE_DIV_V) {
+                w = replace_s3(w, map_v(s3));
+            } else {
+                w = replace_s3(w, map_r(s3));
+            }
+            return w;
+        case Opcode::OP_VEC_BLEND:
+            w = replace_s1(w, map_v(s1));
+            w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            w = replace_s3(w, ((subop & 1u) != 0u) ? map_r(s3) : map_v(s3));
+            return w;
+        case Opcode::OP_VEC_INIT:
+            if (scalar_rhs) {
+                w = replace_s2(w, map_r(s2));
+            }
+            return w;
+        case Opcode::OP_VEC_POINT:
+            if (subop == subop::kVEC_POINT_VEC_GET) {
+                w = replace_s1(w, map_v(s1));
+                w = replace_s2(w, map_r(s2));
+            } else if (subop == subop::kVEC_POINT_VEC_SET) {
+                w = replace_s1(w, map_r(s1));
+                w = replace_s2(w, map_r(s2));
+            } else {
+                w = replace_s1(w, map_v(s1));
+            }
+            return w;
+        case Opcode::OP_VEC_REDUCE:
+            w = replace_s1(w, map_v(s1));
+            return w;
+        case Opcode::OP_VEC_DECIMAL_ALU:
+            w = replace_s1(w, map_v(s1));
+            if (subop <= subop::kVEC_DECIMAL_ALU_DIV_SAFE ||
+                subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_SAFE_R) {
+                w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            if (subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_R ||
+                subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_SAFE_R) {
+                w = replace_s3(w, map_r(s3));
+            } else if (subop == subop::kVEC_DECIMAL_ALU_MUL_DIV_V) {
+                w = replace_s3(w, map_v(s3));
+            }
+            return w;
+        default:
+            return w;
+    }
+}
+
+// Post-lowering straight-line CSE & peephole deduplication pass over impOps v0.11 bytecode:
+// deduplicates identical OP_LOAD_CONST and OP_LOAD_COLUMN instructions (with forward-span
+// overwrite safety and FLAG_ACCUM exclusion), rewrites source R/V operands through aliases,
+// and drops redundant self-OP_MOV instructions. Bails out unchanged on any control flow,
+// morsel, spill/reload, swap, or unknown opcode.
+void deduplicate_straight_line(std::vector<uint64_t>& words) {
+    if (words.empty()) return;
+
+    struct InsnSpan {
+        size_t start;
+        uint8_t len;
+    };
+    std::vector<InsnSpan> spans;
+    std::vector<int8_t> write_bank;
+    std::vector<uint8_t> write_dst;
+    std::vector<uint16_t> read_r_mask;
+    std::vector<uint16_t> read_v_mask;
+    std::vector<uint8_t> is_raw_self_move;
+    spans.reserve(words.size());
+    write_bank.reserve(words.size());
+    write_dst.reserve(words.size());
+    read_r_mask.reserve(words.size());
+    read_v_mask.reserve(words.size());
+    is_raw_self_move.reserve(words.size());
+    uint16_t accum_r_mask = 0u;
+    uint16_t accum_v_mask = 0u;
+
+    for (size_t i = 0; i < words.size();) {
+        const uint64_t w = words[i];
+        const uint8_t op_raw = IMP_OPCODE(w);
+        const Opcode op = static_cast<Opcode>(op_raw);
+        const uint8_t subop = IMP_SUBOP(w);
+        const uint8_t flags = IMP_FLAGS(w);
+        const uint8_t s1 = IMP_S1(w);
+        const uint8_t dst = IMP_DST(w);
+        const bool has_ext = (flags & FLAG_EXTENDED) != 0u;
+        if (has_ext && i + 1u >= words.size()) {
+            return;
+        }
+        const uint8_t len = has_ext ? 2u : 1u;
+        if (is_dce_bailout_op(op_raw)) {
+            return;
+        }
+        if (op == Opcode::OP_ASSERT &&
+            (subop == subop::kASSERT_ZF_SET || subop == subop::kASSERT_ZF_CLEAR ||
+             subop == subop::kASSERT_ST_SET)) {
+            return;
+        }
+        int w_bank = -1;
+        if (is_straight_line_root_op(op_raw, subop)) {
+            if (op == Opcode::OP_STABLE_CHECK && subop == subop::kSTABLE_CHECK_VEC_L1) {
+                w_bank = 0;
+            } else {
+                w_bank = -1;
+            }
+        } else {
+            w_bank = pure_dst_bank(op_raw, subop);
+            if (w_bank < 0) {
+                return;
+            }
+        }
+        if (w_bank == 0 && (flags & FLAG_ACCUM) != 0u) {
+            accum_r_mask |= static_cast<uint16_t>(1u << dst);
+        } else if (w_bank == 2 &&
+                   (((flags & FLAG_ACCUM) != 0u) ||
+                    (op == Opcode::OP_VEC_POINT && subop == subop::kVEC_POINT_VEC_SET))) {
+            accum_v_mask |= static_cast<uint16_t>(1u << dst);
+        }
+        const uint32_t packed_reads = read_rv_masks(w);
+        const bool raw_self_move =
+            (op == Opcode::OP_MOV && flags == 0u &&
+             (subop == subop::kMOV_R || subop == subop::kMOV_F || subop == subop::kMOV_V) &&
+             dst == s1);
+        spans.push_back({i, len});
+        write_bank.push_back(static_cast<int8_t>(w_bank));
+        write_dst.push_back(dst);
+        read_r_mask.push_back(static_cast<uint16_t>(packed_reads & 0xFFFFu));
+        read_v_mask.push_back(static_cast<uint16_t>((packed_reads >> 16) & 0xFFFFu));
+        is_raw_self_move.push_back(raw_self_move ? 1u : 0u);
+        i += len;
+    }
+
+    struct ConstVal {
+        bool valid = false;
+        uint8_t subop = 0;
+        uint16_t imm_lo = 0;
+        uint16_t imm_hi = 0;
+        bool has_ext = false;
+        uint64_t ext_word = 0;
+
+        bool matches(uint8_t s, uint16_t lo, uint16_t hi, bool ext, uint64_t ew) const noexcept {
+            return valid && subop == s && imm_lo == lo && imm_hi == hi && has_ext == ext && ext_word == ew;
+        }
+    };
+
+    struct ColVal {
+        bool valid = false;
+        uint8_t subop = 0;
+        uint16_t imm_lo = 0;
+        uint16_t imm_hi = 0;
+
+        bool matches(uint8_t s, uint16_t lo, uint16_t hi) const noexcept {
+            return valid && subop == s && imm_lo == lo && imm_hi == hi;
+        }
+    };
+
+    ConstVal const_val[16]{};
+    ColVal col_val[16]{};
+    int8_t alias_r[16];
+    int8_t alias_v[16];
+    std::fill_n(alias_r, 16, static_cast<int8_t>(-1));
+    std::fill_n(alias_v, 16, static_cast<int8_t>(-1));
+
+    auto invalidate_r = [&](uint8_t r) noexcept {
+        const_val[r].valid = false;
+        alias_r[r] = -1;
+        for (int k = 0; k < 16; ++k) {
+            if (alias_r[k] == static_cast<int8_t>(r)) {
+                alias_r[k] = -1;
+            }
+        }
+    };
+
+    auto invalidate_v = [&](uint8_t v) noexcept {
+        col_val[v].valid = false;
+        alias_v[v] = -1;
+        for (int k = 0; k < 16; ++k) {
+            if (alias_v[k] == static_cast<int8_t>(v)) {
+                alias_v[k] = -1;
+            }
+        }
+    };
+
+    auto is_alias_safe = [&](size_t cur_idx, int bank, uint8_t dst, uint8_t existing) noexcept -> bool {
+        if (existing == dst) {
+            return true;
+        }
+        const uint16_t dst_bit = static_cast<uint16_t>(1u << dst);
+        bool existing_clobbered = false;
+        for (size_t j = cur_idx + 1u; j < spans.size(); ++j) {
+            if (is_raw_self_move[j] != 0u) {
+                continue;
+            }
+            if (existing_clobbered) {
+                const uint16_t rmask = (bank == 0) ? read_r_mask[j] : read_v_mask[j];
+                if ((rmask & dst_bit) != 0u) {
+                    return false;
+                }
+            }
+            if (write_bank[j] == bank) {
+                if (write_dst[j] == dst) {
+                    return true;
+                }
+                if (write_dst[j] == existing) {
+                    existing_clobbered = true;
+                }
+            }
+        }
+        return true;
+    };
+
+    std::vector<uint64_t> out;
+    out.reserve(words.size());
+    bool changed = false;
+
+    for (size_t idx = 0; idx < spans.size(); ++idx) {
+        const uint64_t orig_w = words[spans[idx].start];
+        const bool has_ext = (spans[idx].len == 2u);
+        const uint64_t ext_word = has_ext ? words[spans[idx].start + 1u] : 0ULL;
+
+        const uint64_t w = rewrite_src_operands(orig_w, alias_r, alias_v);
+        const uint8_t op_raw = IMP_OPCODE(w);
+        const Opcode op = static_cast<Opcode>(op_raw);
+        const uint8_t subop = IMP_SUBOP(w);
+        const uint8_t flags = IMP_FLAGS(w);
+        const uint8_t s1 = IMP_S1(w);
+        const uint8_t dst = IMP_DST(w);
+
+        // Redundant self-move elimination
+        if (op == Opcode::OP_MOV && flags == 0u &&
+            (subop == subop::kMOV_R || subop == subop::kMOV_F || subop == subop::kMOV_V) &&
+            dst == s1) {
+            changed = true;
+            continue;
+        }
+
+        // Duplicate OP_LOAD_CONST elimination
+        if (op == Opcode::OP_LOAD_CONST &&
+            (flags == 0u || flags == FLAG_EXTENDED) &&
+            (accum_r_mask & static_cast<uint16_t>(1u << dst)) == 0u) {
+            const uint16_t imm_lo = IMP_IMM16_LO(w);
+            const uint16_t imm_hi = IMP_IMM16_HI(w);
+            if (const_val[dst].matches(subop, imm_lo, imm_hi, has_ext, ext_word)) {
+                changed = true;
+                continue;
+            }
+            bool dropped = false;
+            for (int r = 0; r < 16; ++r) {
+                if (const_val[r].matches(subop, imm_lo, imm_hi, has_ext, ext_word) &&
+                    is_alias_safe(idx, 0, dst, static_cast<uint8_t>(r))) {
+                    invalidate_r(dst);
+                    alias_r[dst] = static_cast<int8_t>(r);
+                    changed = true;
+                    dropped = true;
+                    break;
+                }
+            }
+            if (dropped) continue;
+            invalidate_r(dst);
+            const_val[dst] = {true, subop, imm_lo, imm_hi, has_ext, ext_word};
+            if (w != orig_w) changed = true;
+            out.push_back(w);
+            if (has_ext) out.push_back(ext_word);
+            continue;
+        }
+
+        // Duplicate OP_LOAD_COLUMN elimination
+        if (op == Opcode::OP_LOAD_COLUMN &&
+            flags == 0u &&
+            (accum_v_mask & static_cast<uint16_t>(1u << dst)) == 0u) {
+            const uint16_t imm_lo = IMP_IMM16_LO(w);
+            const uint16_t imm_hi = IMP_IMM16_HI(w);
+            if (col_val[dst].matches(subop, imm_lo, imm_hi)) {
+                changed = true;
+                continue;
+            }
+            bool dropped = false;
+            for (int v = 0; v < 16; ++v) {
+                if (col_val[v].matches(subop, imm_lo, imm_hi) &&
+                    is_alias_safe(idx, 2, dst, static_cast<uint8_t>(v))) {
+                    invalidate_v(dst);
+                    alias_v[dst] = static_cast<int8_t>(v);
+                    changed = true;
+                    dropped = true;
+                    break;
+                }
+            }
+            if (dropped) continue;
+            invalidate_v(dst);
+            col_val[dst] = {true, subop, imm_lo, imm_hi};
+            if (w != orig_w) changed = true;
+            out.push_back(w);
+            if (has_ext) out.push_back(ext_word);
+            continue;
+        }
+
+        // General kept instruction: invalidate destination register if in R or V
+        const int dst_bank = write_bank[idx];
+        if (dst_bank == 0) {
+            invalidate_r(dst);
+        } else if (dst_bank == 2) {
+            invalidate_v(dst);
+        }
+        if (w != orig_w) {
+            changed = true;
+        }
+        out.push_back(w);
+        if (has_ext) out.push_back(ext_word);
+    }
+
+    if (changed) {
+        words = std::move(out);
     }
 }
 
@@ -3203,9 +4087,19 @@ void eliminate_dead_code(std::vector<uint64_t>& words) {
     for (size_t i = 0; i < words.size();) {
         const uint64_t w = words[i];
         const uint8_t op = IMP_OPCODE(w);
+        const uint8_t subop = IMP_SUBOP(w);
         const uint8_t flags = IMP_FLAGS(w);
-        const uint8_t len = ((flags & FLAG_EXTENDED) != 0u && i + 1u < words.size()) ? 2u : 1u;
+        const bool has_ext = (flags & FLAG_EXTENDED) != 0u;
+        if (has_ext && i + 1u >= words.size()) {
+            return;
+        }
+        const uint8_t len = has_ext ? 2u : 1u;
         if (is_dce_bailout_op(op)) {
+            return;
+        }
+        if (static_cast<Opcode>(op) == Opcode::OP_ASSERT &&
+            (subop == subop::kASSERT_ZF_SET || subop == subop::kASSERT_ZF_CLEAR ||
+             subop == subop::kASSERT_ST_SET)) {
             return;
         }
         spans.push_back({i, len});
@@ -3239,25 +4133,56 @@ void eliminate_dead_code(std::vector<uint64_t>& words) {
             case Opcode::OP_HALT:
             case Opcode::OP_NOP:
             case Opcode::OP_TRAP:
+                keep[idx] = 1u;
+                kept_word_count += spans[idx].len;
+                continue;
             case Opcode::OP_THROW:
+                keep[idx] = 1u;
+                kept_word_count += spans[idx].len;
+                if (subop == subop::kTHROW_REG) {
+                    live_r |= static_cast<uint16_t>(1u << s1);
+                }
+                continue;
             case Opcode::OP_SET_MAX_DOP:
                 keep[idx] = 1u;
                 kept_word_count += spans[idx].len;
+                if (subop == subop::kSET_MAX_DOP_REG) {
+                    live_r |= static_cast<uint16_t>(1u << s1);
+                }
                 continue;
             case Opcode::OP_ASSERT:
                 keep[idx] = 1u;
                 kept_word_count += spans[idx].len;
                 if (subop == subop::kASSERT_NONEMPTY_F || subop == subop::kASSERT_EMPTY_F) {
                     live_f |= static_cast<uint16_t>(1u << s1);
-                } else {
+                } else if (subop == subop::kASSERT_TRUE_R ||
+                           subop == subop::kASSERT_NOT_NULL_R ||
+                           subop == subop::kASSERT_IS_NULL_R) {
                     live_r |= static_cast<uint16_t>(1u << s1);
                 }
                 continue;
             case Opcode::OP_STABLE_CHECK:
                 keep[idx] = 1u;
                 kept_word_count += spans[idx].len;
-                live_f |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                if (subop == subop::kSTABLE_CHECK_VEC_L1) {
+                    live_r = static_cast<uint16_t>(live_r & ~(1u << dst));
+                    live_v |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                    live_r |= static_cast<uint16_t>(1u << s3);
+                } else {
+                    live_f |= static_cast<uint16_t>((1u << s1) | (1u << s2));
+                }
                 continue;
+            case Opcode::OP_VEC_3VL_OP:
+                if (subop == subop::kVEC_3VL_OP_ASSERT_FINITE) {
+                    keep[idx] = 1u;
+                    kept_word_count += spans[idx].len;
+                    live_v |= static_cast<uint16_t>(1u << s1);
+                    if (masked) {
+                        live_f |= static_cast<uint16_t>(1u << s3);
+                    }
+                    continue;
+                }
+                break;
             case Opcode::OP_COLLECT:
                 keep[idx] = 1u;
                 kept_word_count += spans[idx].len;
@@ -3330,7 +4255,7 @@ void eliminate_dead_code(std::vector<uint64_t>& words) {
                 break;
             case Opcode::OP_SCALAR_INT_ALU:
                 live_r |= static_cast<uint16_t>(1u << s1);
-                if (subop != subop::kSCALAR_INT_ALU_NOT) {
+                if (subop != subop::kSCALAR_INT_ALU_NOT && s3 == 0u) {
                     live_r |= static_cast<uint16_t>(1u << s2);
                 }
                 break;
@@ -3389,8 +4314,9 @@ void eliminate_dead_code(std::vector<uint64_t>& words) {
                 break;
             case Opcode::OP_WALK_FILTERED:
                 live_f |= static_cast<uint16_t>(1u << s1);
-                if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
-                else live_v |= static_cast<uint16_t>(1u << s2);
+                if ((subop & 7u) <= 5u) {
+                    live_r |= static_cast<uint16_t>(1u << s2);
+                }
                 if (masked) live_f |= static_cast<uint16_t>(1u << s3);
                 break;
             case Opcode::OP_DEGREE:
@@ -3402,13 +4328,22 @@ void eliminate_dead_code(std::vector<uint64_t>& words) {
                 if (masked) live_f |= static_cast<uint16_t>(1u << s3);
                 break;
             case Opcode::OP_SPMV:
-                live_v |= static_cast<uint16_t>(1u << s1);
-                if (subop >= 1u) live_v |= static_cast<uint16_t>(1u << s2);
+                live_f |= static_cast<uint16_t>(1u << s1);
+                if (subop != subop::kSPMV_FWD_FIRST_SRC) {
+                    if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                    else live_v |= static_cast<uint16_t>(1u << s2);
+                }
                 if (masked) live_f |= static_cast<uint16_t>(1u << s3);
                 break;
             case Opcode::OP_GATHER_NODE_ATTR:
+                if (subop == subop::kGATHER_NODE_ATTR_VEC) live_v |= static_cast<uint16_t>(1u << s1);
+                else if (subop == subop::kGATHER_NODE_ATTR_SCALAR) live_r |= static_cast<uint16_t>(1u << s1);
+                else live_f |= static_cast<uint16_t>(1u << s1);
+                if (masked) live_f |= static_cast<uint16_t>(1u << s3);
+                break;
             case Opcode::OP_GATHER_EDGE_ATTR:
-                if (subop == 0u) live_v |= static_cast<uint16_t>(1u << s1);
+                if (subop == subop::kGATHER_EDGE_ATTR_VEC) live_v |= static_cast<uint16_t>(1u << s1);
+                else if (subop == subop::kGATHER_EDGE_ATTR_SCALAR) live_r |= static_cast<uint16_t>(1u << s1);
                 else live_f |= static_cast<uint16_t>(1u << s1);
                 if (masked) live_f |= static_cast<uint16_t>(1u << s3);
                 break;
@@ -3483,21 +4418,26 @@ void eliminate_dead_code(std::vector<uint64_t>& words) {
                 if (masked) live_f |= static_cast<uint16_t>(1u << s3);
                 break;
             case Opcode::OP_VEC_TERNARY:
-                live_v |= static_cast<uint16_t>((1u << s1) | (1u << s3));
+                live_v |= static_cast<uint16_t>(1u << s1);
                 if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
                 else live_v |= static_cast<uint16_t>(1u << s2);
-                break;
-            case Opcode::OP_VEC_BLEND:
-                live_v |= static_cast<uint16_t>((1u << s1) | (1u << s2));
-                if (subop == subop::kVEC_BLEND_KLEENE_VR ||
-                    subop == subop::kVEC_BLEND_CASE_VR || scalar_rhs) {
-                    live_r |= static_cast<uint16_t>(1u << s3);
-                } else {
+                if (subop == subop::kVEC_TERNARY_FMA_V ||
+                    subop == subop::kVEC_TERNARY_LERP_V ||
+                    subop == subop::kVEC_TERNARY_CLAMP_V ||
+                    subop == subop::kVEC_TERNARY_SAFE_DIV_V) {
                     live_v |= static_cast<uint16_t>(1u << s3);
+                } else {
+                    live_r |= static_cast<uint16_t>(1u << s3);
                 }
                 break;
+            case Opcode::OP_VEC_BLEND:
+                live_v |= static_cast<uint16_t>(1u << s1);
+                if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
+                else live_v |= static_cast<uint16_t>(1u << s2);
+                if ((subop & 1u) != 0u) live_r |= static_cast<uint16_t>(1u << s3);
+                else live_v |= static_cast<uint16_t>(1u << s3);
+                break;
             case Opcode::OP_VEC_INIT:
-                if (subop < 8u) live_r |= static_cast<uint16_t>(1u << s1);
                 if (scalar_rhs) live_r |= static_cast<uint16_t>(1u << s2);
                 break;
             case Opcode::OP_VEC_POINT:
@@ -3551,6 +4491,10 @@ void eliminate_dead_code(std::vector<uint64_t>& words) {
 }
 
 } // namespace
+
+void deduplicate_straight_line_pass(std::vector<uint64_t>& words) {
+    deduplicate_straight_line(words);
+}
 
 FoldedDecimalComparison fold_decimal_comparison(
     DecimalCmpOp op,
@@ -3819,6 +4763,7 @@ ImpScmCompileResult ImpScmCompiler::compile(
 
     if (enable_optimizations) {
         std::vector<uint64_t> pruned = ctx.b.words();
+        deduplicate_straight_line(pruned);
         eliminate_dead_code(pruned);
         ctx.b.replace_words(std::move(pruned));
     }
