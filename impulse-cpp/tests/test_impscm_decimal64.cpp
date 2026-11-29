@@ -928,6 +928,208 @@ void test_index_scan_pushdown_and_3vl() {
     std::cout << "  [PASS] explicit index-scan, automatic node-filter -> OP_INDEX_SCAN pushdown, & 3VL and/or/not\n";
 }
 
+void test_f64_fseed_nonzero_domain_and_backward_dce() {
+    const std::string snap_path = "test_impscm_f64_fseed_dce.imps";
+
+    // Domain 0 ("User", 3 nodes):
+    //   score (FLOAT64 = 0x07): [1.5, 3.25, 2.75]
+    //   price (DECIMAL(10, 2)): [19.99, 20.00, 10.00]
+    // Domain 1 ("NonZeroDomain", 2 nodes):
+    //   weight (FLOAT64 = 0x07): [0.5, 4.5]
+    // Relation 0 ("LIKES": User(0) -> NonZeroDomain(1)): edges 0->0, 1->1, 2->0
+    //   CSR: row_offsets=[0, 1, 2, 3], col_indices=[0, 1, 0]
+    //   CSC: row_offsets=[0, 2, 3], col_indices=[0, 2, 1]
+    // Relation 1 ("OWNED_BY": NonZeroDomain(1) -> User(0)): edges 0->1, 1->2
+    //   CSR: row_offsets=[0, 1, 2], col_indices=[1, 2]
+    //   CSC: row_offsets=[0, 0, 1, 2], col_indices=[0, 1]
+    const double user_scores[3] = {1.5, 3.25, 2.75};
+    const int64_t user_prices[3] = {1999, 2000, 1000};
+    const double nz_weights[2] = {0.5, 4.5};
+
+    const uint32_t likes_csr_off[4] = {0, 1, 2, 3};
+    const uint32_t likes_csr_col[3] = {0, 1, 0};
+    const uint32_t likes_csc_off[3] = {0, 2, 3};
+    const uint32_t likes_csc_col[3] = {0, 2, 1};
+
+    const uint32_t owned_csr_off[3] = {0, 1, 2};
+    const uint32_t owned_csr_col[2] = {1, 2};
+    const uint32_t owned_csc_off[4] = {0, 0, 1, 2};
+    const uint32_t owned_csc_col[2] = {0, 1};
+
+    impulse_writer_t* w = impulse_writer_create(snap_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+    CHECK(w != nullptr);
+    CHECK(impulse_writer_add_domain(w, 0, 1, "User") == IMPULSE_OK);
+    CHECK(impulse_writer_add_domain(w, 1, 1, "NonZeroDomain") == IMPULSE_OK);
+    CHECK(impulse_writer_set_domain_node_count(w, 0, 3) == IMPULSE_OK);
+    CHECK(impulse_writer_set_domain_node_count(w, 1, 2) == IMPULSE_OK);
+
+    CHECK(impulse_writer_add_domain_attribute(w, 0, "score", 0x07, 1, user_scores, sizeof(user_scores), nullptr, 0) == IMPULSE_OK);
+    CHECK(impulse_writer_add_domain_attribute_decimal64(w, 0, "price", 0x15, 1, 10, 2, user_prices, sizeof(user_prices)) == IMPULSE_OK);
+    CHECK(impulse_writer_add_domain_attribute(w, 1, "weight", 0x07, 1, nz_weights, sizeof(nz_weights), nullptr, 0) == IMPULSE_OK);
+
+    void* perm_score = nullptr;
+    size_t perm_score_sz = 0;
+    CHECK(impulse_index_build_permutation(user_scores, 3, 0x07, &perm_score, &perm_score_sz) == IMPULSE_OK);
+    CHECK(impulse_writer_add_index(w, 0, 0xFFFFu, 0, 1u, "idx_score_perm", perm_score, perm_score_sz, 0ULL) == IMPULSE_OK);
+    impulse_index_free(perm_score);
+
+    CHECK(impulse_writer_add_relation_ex(
+        w, 0, 1, 0, 4, 4, 3, 3, 0,
+        likes_csr_off, sizeof(likes_csr_off), likes_csr_col, sizeof(likes_csr_col),
+        likes_csc_off, sizeof(likes_csc_off), likes_csc_col, sizeof(likes_csc_col),
+        nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+    CHECK(impulse_writer_set_metadata(w, "relation.0.name", "LIKES") == IMPULSE_OK);
+
+    CHECK(impulse_writer_add_relation_ex(
+        w, 1, 0, 0, 4, 4, 2, 2, 0,
+        owned_csr_off, sizeof(owned_csr_off), owned_csr_col, sizeof(owned_csr_col),
+        owned_csc_off, sizeof(owned_csc_off), owned_csc_col, sizeof(owned_csc_col),
+        nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+    CHECK(impulse_writer_set_metadata(w, "relation.1.name", "OWNED_BY") == IMPULSE_OK);
+
+    CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+    impulse_writer_destroy(w);
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap = impulse_snapshot_open(snap_path.c_str(), &st);
+    CHECK(snap != nullptr && st == IMPULSE_OK);
+
+    // 1. FLOAT64 (0x07) node-filter and index-scan (previously misclassified as VecU64)
+    {
+        auto r_nf = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (node-filter (domain-all \"NonZeroDomain\") \"weight\" > 1.0)))",
+            snap, true);
+        CHECK(count_opcode(r_nf, impulse::vm::Opcode::OP_NODE_FILTER) == 1u);
+        CHECK(exec_vec_i64(r_nf, snap) == (std::vector<int64_t>{1}));
+
+        auto r_idx = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"User\" \"score\" >= 2.75)))",
+            snap, true);
+        CHECK(count_opcode(r_idx, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(exec_vec_i64(r_idx, snap) == (std::vector<int64_t>{1, 2}));
+
+        auto r_push = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (node-filter (domain-all \"User\") \"score\" > 2.0)))",
+            snap, true);
+        CHECK(count_opcode(r_push, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(count_opcode(r_push, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(exec_vec_i64(r_push, snap) == (std::vector<int64_t>{1, 2}));
+    }
+
+    // 2. (seed "NonZeroDomain" 0) on dom_id == 1 followed by (walk :rev "LIKES" ...)
+    {
+        auto r_rev = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (walk :rev \"LIKES\" (seed \"NonZeroDomain\" 0))))",
+            snap, true);
+        CHECK(exec_vec_i64(r_rev, snap) == (std::vector<int64_t>{0, 2}));
+
+        auto r_rev_multi = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (walk :rev \"LIKES\" (seed \"NonZeroDomain\" 0 1))))",
+            snap, true);
+        CHECK(exec_vec_i64(r_rev_multi, snap) == (std::vector<int64_t>{0, 1, 2}));
+    }
+
+    // 3. Constant-bool folding & backward register-liveness DCE
+    {
+        // seed -> walk A -> walk B -> node-filter(1 == 0) -> collect
+        auto r_false_cmp = ImpScmCompiler::compile(
+            "(query (let ((f0 (seed \"User\" 0)) "
+            "             (f1 (walk :fwd \"LIKES\" f0)) "
+            "             (f2 (walk :fwd \"OWNED_BY\" f1)) "
+            "             (f3 (node-filter f2 (lambda (u) (= 1 0))))) "
+            "  (collect :frontier-ids \"ids\" f3)))",
+            snap, true);
+        CHECK(count_opcode(r_false_cmp, impulse::vm::Opcode::OP_WALK) == 0u);
+        CHECK(count_opcode(r_false_cmp, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(count_opcode(r_false_cmp, impulse::vm::Opcode::OP_LOAD_CONST) == 0u);
+        CHECK(count_opcode(r_false_cmp, impulse::vm::Opcode::OP_FSEED) == 1u);
+        CHECK(r_false_cmp.code_words.size() == 3u); // OP_FSEED.empty + OP_COLLECT + OP_HALT
+        CHECK(exec_vec_i64(r_false_cmp, snap).empty());
+
+        // seed -> walk A -> walk B -> node-filter(false) -> collect
+        auto r_false_lit = ImpScmCompiler::compile(
+            "(query (let ((f0 (seed \"User\" 0)) "
+            "             (f1 (walk :fwd \"LIKES\" f0)) "
+            "             (f2 (walk :fwd \"OWNED_BY\" f1)) "
+            "             (f3 (node-filter f2 (lambda (u) false)))) "
+            "  (collect :frontier-ids \"ids\" f3)))",
+            snap, true);
+        CHECK(count_opcode(r_false_lit, impulse::vm::Opcode::OP_WALK) == 0u);
+        CHECK(count_opcode(r_false_lit, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(r_false_lit.code_words.size() == 3u);
+        CHECK(exec_vec_i64(r_false_lit, snap).empty());
+
+        // seed -> walk A -> walk B -> node-filter("price" = 19.995) -> collect
+        auto r_dec_imp = ImpScmCompiler::compile(
+            "(query (let ((f0 (seed \"User\" 0)) "
+            "             (f1 (walk :fwd \"LIKES\" f0)) "
+            "             (f2 (walk :fwd \"OWNED_BY\" f1)) "
+            "             (f3 (node-filter f2 \"price\" = (dec \"19.995\" 5 3)))) "
+            "  (collect :frontier-ids \"ids\" f3)))",
+            snap, true);
+        CHECK(count_opcode(r_dec_imp, impulse::vm::Opcode::OP_WALK) == 0u);
+        CHECK(count_opcode(r_dec_imp, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(count_opcode(r_dec_imp, impulse::vm::Opcode::OP_LOAD_CONST) == 0u);
+        CHECK(r_dec_imp.code_words.size() == 3u);
+        CHECK(exec_vec_i64(r_dec_imp, snap).empty());
+
+        // Constant true node-filter folds to src frontier directly (0 OP_NODE_FILTER)
+        auto r_true_cmp = ImpScmCompiler::compile(
+            "(query (let ((f0 (seed \"User\" 0)) "
+            "             (f1 (walk :fwd \"LIKES\" f0)) "
+            "             (f2 (node-filter f1 (lambda (u) (= 1 1))))) "
+            "  (collect :frontier-ids \"ids\" f2)))",
+            snap, true);
+        CHECK(count_opcode(r_true_cmp, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(count_opcode(r_true_cmp, impulse::vm::Opcode::OP_WALK) == 1u);
+        CHECK(exec_vec_i64(r_true_cmp, snap) == (std::vector<int64_t>{0}));
+
+        auto r_true_lit = ImpScmCompiler::compile(
+            "(query (let ((f0 (seed \"User\" 0)) "
+            "             (f1 (walk :fwd \"LIKES\" f0)) "
+            "             (f2 (node-filter f1 (lambda (u) true)))) "
+            "  (collect :frontier-ids \"ids\" f2)))",
+            snap, true);
+        CHECK(count_opcode(r_true_lit, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(exec_vec_i64(r_true_lit, snap) == (std::vector<int64_t>{0}));
+
+        // Unused let-bound walk eliminated by backward DCE
+        auto r_unused_let = ImpScmCompiler::compile(
+            "(query (let ((dead1 (walk :fwd \"LIKES\" (seed \"User\" 0))) "
+            "             (dead2 (walk :fwd \"OWNED_BY\" dead1))) "
+            "  (collect :frontier-ids \"ids\" (seed \"User\" 2))))",
+            snap, true);
+        CHECK(count_opcode(r_unused_let, impulse::vm::Opcode::OP_WALK) == 0u);
+        CHECK(exec_vec_i64(r_unused_let, snap) == (std::vector<int64_t>{2}));
+
+        // Constant scalar comparisons fold with 0 OP_SCALAR_3VL
+        auto r_cmp_i64 = ImpScmCompiler::compile("(query (collect :scalar \"b\" (< 3 5)))", nullptr, true);
+        CHECK(count_opcode(r_cmp_i64, impulse::vm::Opcode::OP_SCALAR_3VL) == 0u);
+        CHECK(exec_scalar_i64(r_cmp_i64, nullptr) == 1LL);
+
+        auto r_cmp_f64 = ImpScmCompiler::compile("(query (collect :scalar \"b\" (> 1.5 2.5)))", nullptr, true);
+        CHECK(count_opcode(r_cmp_f64, impulse::vm::Opcode::OP_SCALAR_3VL) == 0u);
+        CHECK(exec_scalar_i64(r_cmp_f64, nullptr) == 0LL);
+
+        auto r_cmp_dec = ImpScmCompiler::compile(
+            "(query (collect :scalar \"b\" (= (dec \"1.5\" 5 1) (dec \"1.50\" 5 2))))", nullptr, true);
+        CHECK(count_opcode(r_cmp_dec, impulse::vm::Opcode::OP_SCALAR_3VL) == 0u);
+        CHECK(exec_scalar_i64(r_cmp_dec, nullptr) == 1LL);
+
+        // With enable_optimizations = false, DCE is bypassed
+        auto r_no_opt = ImpScmCompiler::compile(
+            "(query (let ((dead (walk :fwd \"LIKES\" (seed \"User\" 0)))) "
+            "  (collect :frontier-ids \"ids\" (seed \"User\" 2))))",
+            snap, false);
+        CHECK(count_opcode(r_no_opt, impulse::vm::Opcode::OP_WALK) == 1u);
+        CHECK(exec_vec_i64(r_no_opt, snap) == (std::vector<int64_t>{2}));
+    }
+
+    impulse_snapshot_close(snap);
+    std::remove(snap_path.c_str());
+    std::cout << "  [PASS] f64 (0x07) attr, nonzero-domain OP_FSEED, & backward register-liveness DCE\n";
+}
+
 } // namespace
 
 int main() {
@@ -937,6 +1139,7 @@ int main() {
     test_e2e_financial_ledger_and_cypher_v11();
     test_decimal_dce_and_constant_folding();
     test_index_scan_pushdown_and_3vl();
+    test_f64_fseed_nonzero_domain_and_backward_dce();
     std::cout << "ALL test_impscm_decimal64 TESTS PASSED!\n";
     return 0;
 }
