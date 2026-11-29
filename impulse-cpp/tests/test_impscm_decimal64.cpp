@@ -443,6 +443,181 @@ void test_e2e_financial_ledger_and_cypher_v11() {
     std::cout << "  [PASS] E2E financial ledger (.imps) + Cypher v11 DECIMAL64 execution\n";
 }
 
+static size_t count_opcode(const ImpScmCompileResult& compiled, impulse::vm::Opcode op) {
+    const uint8_t target = static_cast<uint8_t>(op);
+    size_t count = 0;
+    for (uint64_t w : compiled.code_words) {
+        if (static_cast<uint8_t>(w & 0xFFu) == target) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void test_decimal_dce_and_constant_folding() {
+    const std::string snap_path = "test_impscm_decimal_dce.imps";
+
+    const int64_t balances[4] = {1000LL, 2550LL, 5000LL, 9999LL}; // 10.00, 25.50, 50.00, 99.99
+
+    // Nullable DECIMAL(10, 2): 128-byte padded validity bitmap + 4 * int64_t payload
+    // Valid accounts: 0 and 2 (bits 0 and 2 set => 0b0101 = 0x05); accounts 1 and 3 are NULL.
+    std::vector<uint8_t> nullable_buf(128u + sizeof(balances), 0u);
+    nullable_buf[0] = 0x05u;
+    const int64_t nullable_vals[4] = {1000LL, 0LL, 5000LL, 0LL};
+    std::memcpy(nullable_buf.data() + 128u, nullable_vals, sizeof(nullable_vals));
+
+    const uint32_t row_offsets[5] = {0, 1, 2, 3, 3};
+    const uint32_t col_indices[3] = {1, 2, 3};
+
+    impulse_writer_t* w = impulse_writer_create(snap_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+    CHECK(w != nullptr);
+    CHECK(impulse_writer_add_domain(w, 0, 1, "Account") == IMPULSE_OK);
+    CHECK(impulse_writer_set_domain_node_count(w, 0, 4) == IMPULSE_OK);
+    CHECK(impulse_writer_add_domain_attribute_decimal64(
+        w, 0, "balance", 0x15, 1, 10, 2, balances, sizeof(balances)) == IMPULSE_OK);
+    CHECK(impulse_writer_add_domain_attribute_decimal64(
+        w, 0, "nullable_bal", 0x95, 1, 10, 2, nullable_buf.data(), nullable_buf.size()) == IMPULSE_OK);
+    CHECK(impulse_writer_add_relation(
+        w, 0, 0, 0, 4, 3, 0,
+        row_offsets, sizeof(row_offsets),
+        col_indices, sizeof(col_indices)) == IMPULSE_OK);
+    CHECK(impulse_writer_set_metadata(w, "relation.0.name", "TRANSFER") == IMPULSE_OK);
+    CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+    impulse_writer_destroy(w);
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap = impulse_snapshot_open(snap_path.c_str(), &st);
+    CHECK(snap != nullptr && st == IMPULSE_OK);
+
+    // 1. Non-nullable ALWAYS_TRUE elides OP_NODE_FILTER completely; nullable ALWAYS_TRUE emits IS_NOT_NULL
+    {
+        auto r_nonnull = ImpScmCompiler::compile(
+            "(query (let ((f (node-filter (domain-all \"Account\") \"balance\" != (dec \"19.995\" 5 3)))) "
+            "  (collect :frontier-ids \"ids\" f)))",
+            snap, true);
+        CHECK(count_opcode(r_nonnull, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        auto ids = exec_vec_i64(r_nonnull, snap);
+        CHECK(ids.size() == 4 && ids[0] == 0 && ids[1] == 1 && ids[2] == 2 && ids[3] == 3);
+
+        auto r_nullable = ImpScmCompiler::compile(
+            "(query (let ((f (node-filter (domain-all \"Account\") \"nullable_bal\" != (dec \"19.995\" 5 3)))) "
+            "  (collect :frontier-ids \"ids\" f)))",
+            snap, true);
+        CHECK(count_opcode(r_nullable, impulse::vm::Opcode::OP_NODE_FILTER) == 1u);
+        auto nids = exec_vec_i64(r_nullable, snap);
+        CHECK(nids.size() == 2 && nids[0] == 0 && nids[1] == 2);
+    }
+
+    // 2. Multi-hop ALWAYS_FALSE + (empty-frontier ...) + empty (seed ...) DCE
+    {
+        auto r_dead = ImpScmCompiler::compile(
+            "(query (let ((f0 (node-filter (domain-all \"Account\") \"balance\" = (dec \"19.995\" 5 3))) "
+            "             (f1 (node-filter f0 \"balance\" > (dec \"10.00\" 10 2))) "
+            "             (f2 (walk :fwd \"TRANSFER\" f1)) "
+            "             (f3 (node-filter f2 \"balance\" < (dec \"90.00\" 10 2))) "
+            "             (f4 (set-intersect f3 (domain-all \"Account\"))) "
+            "             (f5 (set-diff f4 (seed \"Account\" 1)))) "
+            "  (collect :frontier-ids \"ids\" f5)))",
+            snap, true);
+        CHECK(count_opcode(r_dead, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(count_opcode(r_dead, impulse::vm::Opcode::OP_WALK) == 0u);
+        CHECK(count_opcode(r_dead, impulse::vm::Opcode::OP_SET_OP) == 0u);
+        auto ids = exec_vec_i64(r_dead, snap);
+        CHECK(ids.empty());
+
+        auto r_ef = ImpScmCompiler::compile(
+            "(query (let ((f0 (empty-frontier \"Account\")) "
+            "             (f1 (walk :fwd \"TRANSFER\" f0)) "
+            "             (f2 (node-filter f1 \"balance\" > (dec \"1.00\" 10 2)))) "
+            "  (collect :frontier-ids \"ids\" f2)))",
+            snap, true);
+        CHECK(count_opcode(r_ef, impulse::vm::Opcode::OP_WALK) == 0u);
+        CHECK(count_opcode(r_ef, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(exec_vec_i64(r_ef, snap).empty());
+
+        auto r_union = ImpScmCompiler::compile(
+            "(query (let ((f (set-union (empty-frontier \"Account\") (seed \"Account\" 2)))) "
+            "  (collect :frontier-ids \"ids\" f)))",
+            snap, true);
+        CHECK(count_opcode(r_union, impulse::vm::Opcode::OP_SET_OP) == 0u);
+        auto uids = exec_vec_i64(r_union, snap);
+        CHECK(uids.size() == 1 && uids[0] == 2);
+
+        auto r_seed_empty = ImpScmCompiler::compile(
+            "(query (let ((f (set-diff (seed \"Account\" 2) (seed \"Account\")))) "
+            "  (collect :frontier-ids \"ids\" f)))",
+            snap, true);
+        CHECK(count_opcode(r_seed_empty, impulse::vm::Opcode::OP_SET_OP) == 0u);
+        auto sids = exec_vec_i64(r_seed_empty, snap);
+        CHECK(sids.size() == 1 && sids[0] == 2);
+    }
+
+    // 3. Compile-time DECIMAL64 constant folding (0 OP_SCALAR_DECIMAL_ALU)
+    {
+        auto r_mul = ImpScmCompiler::compile(
+            "(query (collect :scalar \"v\" (* (dec \"10.00\" 10 2) (dec \"1.0825\" 10 4))))",
+            nullptr, true);
+        CHECK(count_opcode(r_mul, impulse::vm::Opcode::OP_SCALAR_DECIMAL_ALU) == 0u);
+        CHECK(r_mul.output_schema[0].is_decimal && r_mul.output_schema[0].scale == 6);
+        CHECK(exec_scalar_i64(r_mul, nullptr) == 10825000LL);
+
+        auto r_add = ImpScmCompiler::compile(
+            "(query (collect :scalar \"v\" (+ (dec \"1.50\" 10 2) (dec \"0.005\" 10 3))))",
+            nullptr, true);
+        CHECK(count_opcode(r_add, impulse::vm::Opcode::OP_SCALAR_DECIMAL_ALU) == 0u);
+        CHECK(r_add.output_schema[0].scale == 3);
+        CHECK(exec_scalar_i64(r_add, nullptr) == 1505LL);
+
+        auto r_sub = ImpScmCompiler::compile(
+            "(query (collect :scalar \"v\" (- (dec \"10.00\" 10 2) (dec \"0.005\" 10 3))))",
+            nullptr, true);
+        CHECK(count_opcode(r_sub, impulse::vm::Opcode::OP_SCALAR_DECIMAL_ALU) == 0u);
+        CHECK(r_sub.output_schema[0].scale == 3);
+        CHECK(exec_scalar_i64(r_sub, nullptr) == 9995LL);
+
+        auto r_div = ImpScmCompiler::compile(
+            "(query (collect :scalar \"v\" (/ (dec \"10.00\" 10 2) (dec \"4\" 10 0))))",
+            nullptr, true);
+        CHECK(count_opcode(r_div, impulse::vm::Opcode::OP_SCALAR_DECIMAL_ALU) == 0u);
+        CHECK(r_div.output_schema[0].scale == 6);
+        CHECK(exec_scalar_i64(r_div, nullptr) == 2500000LL);
+
+        auto r_sdiv = ImpScmCompiler::compile(
+            "(query (collect :scalar \"v\" (safe-div (dec \"10.00\" 10 2) (dec \"4\" 10 0))))",
+            nullptr, true);
+        CHECK(count_opcode(r_sdiv, impulse::vm::Opcode::OP_SCALAR_DECIMAL_ALU) == 0u);
+        CHECK(exec_scalar_i64(r_sdiv, nullptr) == 2500000LL);
+
+        // Chained constant folding straight into node-filter boundary folding:
+        // balance > 10.00 * 1.0825 (= 10.825) => balance >= 10.83 => accounts {1, 2, 3}
+        auto r_chain = ImpScmCompiler::compile(
+            "(query (let ((f (node-filter (domain-all \"Account\") \"balance\" > "
+            "                   (* (dec \"10.00\" 10 2) (dec \"1.0825\" 10 4))))) "
+            "  (collect :frontier-ids \"ids\" f)))",
+            snap, true);
+        CHECK(count_opcode(r_chain, impulse::vm::Opcode::OP_SCALAR_DECIMAL_ALU) == 0u);
+        auto cids = exec_vec_i64(r_chain, snap);
+        CHECK(cids.size() == 3 && cids[0] == 1 && cids[1] == 2 && cids[2] == 3);
+
+        // Graceful runtime fallback on compile-time overflow and div-by-zero
+        auto r_ovf = ImpScmCompiler::compile(
+            "(query (collect :scalar \"v\" (* (dec \"999999999999999999\" 18 0) (dec \"10\" 18 0))))",
+            nullptr, true);
+        CHECK(count_opcode(r_ovf, impulse::vm::Opcode::OP_SCALAR_DECIMAL_ALU) >= 1u);
+        (void)exec_scalar_i64(r_ovf, nullptr, {}, IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW);
+
+        auto r_dbz = ImpScmCompiler::compile(
+            "(query (collect :scalar \"v\" (/ (dec \"10.00\" 10 2) (dec \"0.00\" 10 2))))",
+            nullptr, true);
+        CHECK(count_opcode(r_dbz, impulse::vm::Opcode::OP_SCALAR_DECIMAL_ALU) >= 1u);
+        (void)exec_scalar_i64(r_dbz, nullptr, {}, IMPULSE_VM_ERR_DIV_BY_ZERO);
+    }
+
+    impulse_snapshot_close(snap);
+    std::remove(snap_path.c_str());
+    std::cout << "  [PASS] non-nullable ALWAYS_TRUE elision, known_empty DCE, & DECIMAL64 constant folding\n";
+}
+
 } // namespace
 
 int main() {
@@ -450,6 +625,7 @@ int main() {
     test_exact_parser_and_boundary_folder();
     test_coercion_matrix_and_casts();
     test_e2e_financial_ledger_and_cypher_v11();
+    test_decimal_dce_and_constant_folding();
     std::cout << "ALL test_impscm_decimal64 TESTS PASSED!\n";
     return 0;
 }
