@@ -1,6 +1,7 @@
 #include "vm/impulse_impscm.hpp"
 #include "impulse_cypher.hpp"
 #include "impulse_graph.h"
+#include "impulse_index.h"
 #include "impulse_vm.h"
 
 #include <cstdio>
@@ -618,6 +619,315 @@ void test_decimal_dce_and_constant_folding() {
     std::cout << "  [PASS] non-nullable ALWAYS_TRUE elision, known_empty DCE, & DECIMAL64 constant folding\n";
 }
 
+static bool exec_scalar_3vl(
+    const ImpScmCompileResult& compiled,
+    const impulse_snapshot_t* snap,
+    bool* out_valid,
+    int64_t* out_val
+) {
+    AlignedWorkspace aw;
+    impulse_vm_params_t params{};
+    params.gas_limit = UINT64_MAX;
+    size_t out_bytes = 0;
+    impulse_vm_status_t rc = impulse_vm_execute(
+        compiled.impb_bytes.data(), compiled.impb_bytes.size(),
+        snap, &params, aw.ws, nullptr, 0, &out_bytes);
+    CHECK(rc == IMPULSE_VM_OK);
+    impulse_vm_output_view_t view{};
+    CHECK(impulse_vm_get_output(aw.ws, 0, &view) != 0);
+    CHECK(view.length == 1);
+    bool valid = (view.valid_bits == nullptr) || ((view.valid_bits[0] & 1ULL) != 0ULL);
+    *out_valid = valid;
+    if (valid) {
+        if (view.bool_data_bits != nullptr) {
+            *out_val = (view.bool_data_bits[0] & 1ULL) ? 1LL : 0LL;
+        } else {
+            CHECK(view.i64_data != nullptr);
+            *out_val = view.i64_data[0];
+        }
+    } else {
+        *out_val = 0LL;
+    }
+    return true;
+}
+
+void test_index_scan_pushdown_and_3vl() {
+    const std::string path_no_idx = "test_impscm_no_idx.imps";
+    const std::string path_with_idx = "test_impscm_with_idx.imps";
+
+    // 6 nodes in domain "Item" (id 0..5):
+    // entrez_id: [9000, 7157, 7150, 100, 7160, 7155]
+    // balance (DECIMAL(10,2)): [5.00, 10.00, 10.01, 20.00, 15.50, 10.00]
+    // rank (i64): [10, 42, 30, 42, 50, 60]
+    // tag (nullable i64): [1, 2, NULL, 1, 2, 1]
+    const int64_t entrez_vals[6] = {9000, 7157, 7150, 100, 7160, 7155};
+    const int64_t bal_vals[6]    = {500, 1000, 1001, 2000, 1550, 1000};
+    const int64_t rank_vals[6]   = {10, 42, 30, 42, 50, 60};
+    const int64_t tag_vals[6]    = {1, 2, 0, 1, 2, 1};
+    // Nullable payload for tag: 128B-padded validity bitmap (bit 2 = 0 => node 2 is NULL) + 6 * i64
+    std::vector<uint8_t> tag_nullable_payload(128 + 6 * sizeof(int64_t), 0u);
+    tag_nullable_payload[0] = static_cast<uint8_t>(0b00111011u); // nodes 0,1,3,4,5 valid; node 2 NULL
+    std::memcpy(tag_nullable_payload.data() + 128, tag_vals, sizeof(tag_vals));
+
+    auto write_test_snap = [&](const std::string& path, bool add_indexes) {
+        impulse_writer_t* w = impulse_writer_create(path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, 1, "Item") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 6) == IMPULSE_OK);
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "entrez_id", 0x04, 1, entrez_vals, sizeof(entrez_vals), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_domain_attribute_decimal64(w, 0, "balance", 0x15, 1, 10, 2, bal_vals, sizeof(bal_vals)) == IMPULSE_OK);
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "rank", 0x04, 1, rank_vals, sizeof(rank_vals), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "tag", 0x84, 1, tag_nullable_payload.data(), tag_nullable_payload.size(), nullptr, 0) == IMPULSE_OK);
+
+        if (add_indexes) {
+            void* perm_entrez = nullptr;
+            size_t perm_entrez_sz = 0;
+            CHECK(impulse_index_build_permutation(entrez_vals, 6, 0x04, &perm_entrez, &perm_entrez_sz) == IMPULSE_OK);
+            CHECK(impulse_writer_add_index(w, 0, 0xFFFFu, 0, 1u, "idx_entrez_perm", perm_entrez, perm_entrez_sz, 0ULL) == IMPULSE_OK);
+            impulse_index_free(perm_entrez);
+
+            void* perm_bal = nullptr;
+            size_t perm_bal_sz = 0;
+            CHECK(impulse_index_build_permutation(bal_vals, 6, 0x15, &perm_bal, &perm_bal_sz) == IMPULSE_OK);
+            CHECK(impulse_writer_add_index(w, 0, 0xFFFFu, 1, 1u, "idx_balance_perm", perm_bal, perm_bal_sz, 0ULL) == IMPULSE_OK);
+            impulse_index_free(perm_bal);
+
+            void* zm_rank = nullptr;
+            size_t zm_rank_sz = 0;
+            CHECK(impulse_index_build_zone_map(rank_vals, 6, 0x04, &zm_rank, &zm_rank_sz) == IMPULSE_OK);
+            CHECK(impulse_writer_add_index(w, 0, 0xFFFFu, 2, 2u, "idx_rank_zm", zm_rank, zm_rank_sz, 0ULL) == IMPULSE_OK);
+            impulse_index_free(zm_rank);
+        }
+
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    };
+
+    write_test_snap(path_no_idx, false);
+    write_test_snap(path_with_idx, true);
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap_no = impulse_snapshot_open(path_no_idx.c_str(), &st);
+    CHECK(snap_no != nullptr && st == IMPULSE_OK);
+    impulse_snapshot_t* snap_idx = impulse_snapshot_open(path_with_idx.c_str(), &st);
+    CHECK(snap_idx != nullptr && st == IMPULSE_OK);
+
+    // 1. Explicit (index-scan ...) on int64 (entrez_id) with Permutation index
+    {
+        auto r_eq = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"entrez_id\" = 7157)))", snap_idx, true);
+        CHECK(count_opcode(r_eq, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        auto ids = exec_vec_i64(r_eq, snap_idx);
+        CHECK(ids == (std::vector<int64_t>{1}));
+
+        auto r_lt = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"entrez_id\" < 7155)))", snap_idx, true);
+        CHECK(exec_vec_i64(r_lt, snap_idx) == (std::vector<int64_t>{2, 3}));
+
+        auto r_le = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"entrez_id\" <= 7155)))", snap_idx, true);
+        CHECK(exec_vec_i64(r_le, snap_idx) == (std::vector<int64_t>{2, 3, 5}));
+
+        auto r_gt = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"entrez_id\" > 7157)))", snap_idx, true);
+        CHECK(exec_vec_i64(r_gt, snap_idx) == (std::vector<int64_t>{0, 4}));
+
+        auto r_ge = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"entrez_id\" >= 7157)))", snap_idx, true);
+        CHECK(exec_vec_i64(r_ge, snap_idx) == (std::vector<int64_t>{0, 1, 4}));
+
+        auto r_btw_cc = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"entrez_id\" between 7150 7160)))", snap_idx, true);
+        CHECK(count_opcode(r_btw_cc, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(exec_vec_i64(r_btw_cc, snap_idx) == (std::vector<int64_t>{1, 2, 4, 5}));
+
+        auto r_btw_co = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"entrez_id\" between-co 7150 7160)))", snap_idx, true);
+        CHECK(exec_vec_i64(r_btw_co, snap_idx) == (std::vector<int64_t>{1, 2, 5}));
+
+        // != is unsupported by OP_INDEX_SCAN
+        assert_compile_error(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"entrez_id\" != 7157)))",
+            snap_idx, "PARSE_ERROR");
+    }
+
+    // 2. Explicit (index-scan ...) on decimal64 (balance) + boundary folding
+    {
+        // balance = 10.00 -> nodes 1, 5
+        auto r_deq = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"balance\" = (dec \"10.00\" 10 2))))", snap_idx, true);
+        CHECK(count_opcode(r_deq, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(exec_vec_i64(r_deq, snap_idx) == (std::vector<int64_t>{1, 5}));
+
+        // balance = 10.005 (unreachable scale) -> ALWAYS_FALSE -> 0 OP_INDEX_SCAN
+        auto r_dfalse = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"balance\" = (dec \"10.005\" 10 3))))", snap_idx, true);
+        CHECK(count_opcode(r_dfalse, impulse::vm::Opcode::OP_INDEX_SCAN) == 0u);
+        CHECK(exec_vec_i64(r_dfalse, snap_idx).empty());
+
+        // balance > 10.005 -> folded to >= 10.01 -> nodes 2, 3, 4
+        auto r_dgt = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"balance\" > (dec \"10.005\" 10 3))))", snap_idx, true);
+        CHECK(count_opcode(r_dgt, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(exec_vec_i64(r_dgt, snap_idx) == (std::vector<int64_t>{2, 3, 4}));
+
+        // balance between 10.005 and 15.505 -> [10.01, 15.50] -> nodes 2, 4
+        auto r_dbtw = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"balance\" between (dec \"10.005\" 10 3) (dec \"15.505\" 10 3))))",
+            snap_idx, true);
+        CHECK(count_opcode(r_dbtw, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(exec_vec_i64(r_dbtw, snap_idx) == (std::vector<int64_t>{2, 4}));
+
+        // Non-nullable ALWAYS_TRUE elision: balance >= -99999999.99 -> OP_INIT_DOMAIN_SPAN (0 OP_INDEX_SCAN)
+        auto r_dtrue = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" (index-scan \"Item\" \"balance\" >= (dec \"-99999999.99\" 10 2))))",
+            snap_idx, true);
+        CHECK(count_opcode(r_dtrue, impulse::vm::Opcode::OP_INDEX_SCAN) == 0u);
+        CHECK(count_opcode(r_dtrue, impulse::vm::Opcode::OP_INIT_DOMAIN_SPAN) == 1u);
+        CHECK(exec_vec_i64(r_dtrue, snap_idx) == (std::vector<int64_t>{0, 1, 2, 3, 4, 5}));
+    }
+
+    // 3. Automatic node-filter (domain-all ...) -> OP_INDEX_SCAN pushdown vs OP_NODE_FILTER
+    {
+        const std::string q_eq =
+            "(query (collect :frontier-ids \"ids\" (node-filter (domain-all \"Item\") \"entrez_id\" = 7157)))";
+        auto c_no = ImpScmCompiler::compile(q_eq, snap_no, true);
+        auto c_idx = ImpScmCompiler::compile(q_eq, snap_idx, true);
+        CHECK(count_opcode(c_no, impulse::vm::Opcode::OP_NODE_FILTER) == 1u);
+        CHECK(count_opcode(c_no, impulse::vm::Opcode::OP_INDEX_SCAN) == 0u);
+        CHECK(count_opcode(c_idx, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(count_opcode(c_idx, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(count_opcode(c_idx, impulse::vm::Opcode::OP_INIT_DOMAIN_SPAN) == 0u);
+        CHECK(exec_vec_i64(c_no, snap_no) == exec_vec_i64(c_idx, snap_idx));
+        CHECK(exec_vec_i64(c_idx, snap_idx) == (std::vector<int64_t>{1}));
+
+        // let-bound (domain-all "Item") also pushes down
+        const std::string q_let =
+            "(query (let ((all (domain-all \"Item\"))) (collect :frontier-ids \"ids\" (node-filter all \"entrez_id\" >= 7157))))";
+        auto c_let_no = ImpScmCompiler::compile(q_let, snap_no, true);
+        auto c_let_idx = ImpScmCompiler::compile(q_let, snap_idx, true);
+        CHECK(count_opcode(c_let_no, impulse::vm::Opcode::OP_NODE_FILTER) == 1u);
+        CHECK(count_opcode(c_let_idx, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(count_opcode(c_let_idx, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(exec_vec_i64(c_let_no, snap_no) == exec_vec_i64(c_let_idx, snap_idx));
+
+        // Compound range lambda: (node-filter (domain-all "Item") (lambda (u) (and (>= (attr u "entrez_id") 7150) (<= (attr u "entrez_id") 7160))))
+        const std::string q_rng =
+            "(query (collect :frontier-ids \"ids\" "
+            "  (node-filter (domain-all \"Item\") "
+            "    (lambda (u) (and (>= (attr u \"entrez_id\") 7150) (<= (attr u \"entrez_id\") 7160))))))";
+        auto c_rng_no = ImpScmCompiler::compile(q_rng, snap_no, true);
+        auto c_rng_idx = ImpScmCompiler::compile(q_rng, snap_idx, true);
+        CHECK(count_opcode(c_rng_no, impulse::vm::Opcode::OP_INDEX_SCAN) == 0u);
+        CHECK(count_opcode(c_rng_idx, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(count_opcode(c_rng_idx, impulse::vm::Opcode::OP_NODE_FILTER) == 0u);
+        CHECK(count_opcode(c_rng_idx, impulse::vm::Opcode::OP_INIT_DOMAIN_SPAN) == 0u);
+        CHECK(exec_vec_i64(c_rng_no, snap_no) == (std::vector<int64_t>{1, 2, 4, 5}));
+        CHECK(exec_vec_i64(c_rng_idx, snap_idx) == (std::vector<int64_t>{1, 2, 4, 5}));
+
+        // ZoneMap (type=2) pushdown on rank = 42
+        const std::string q_zm =
+            "(query (collect :frontier-ids \"ids\" (node-filter (domain-all \"Item\") \"rank\" = 42)))";
+        auto c_zm_no = ImpScmCompiler::compile(q_zm, snap_no, true);
+        auto c_zm_idx = ImpScmCompiler::compile(q_zm, snap_idx, true);
+        CHECK(count_opcode(c_zm_no, impulse::vm::Opcode::OP_NODE_FILTER) == 1u);
+        CHECK(count_opcode(c_zm_idx, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(exec_vec_i64(c_zm_no, snap_no) == (std::vector<int64_t>{1, 3}));
+        CHECK(exec_vec_i64(c_zm_idx, snap_idx) == (std::vector<int64_t>{1, 3}));
+
+        // Decimal64 node-filter pushdown on balance > 10.005
+        const std::string q_dec =
+            "(query (collect :frontier-ids \"ids\" (node-filter (domain-all \"Item\") \"balance\" > (dec \"10.005\" 10 3))))";
+        auto c_dec_no = ImpScmCompiler::compile(q_dec, snap_no, true);
+        auto c_dec_idx = ImpScmCompiler::compile(q_dec, snap_idx, true);
+        CHECK(count_opcode(c_dec_no, impulse::vm::Opcode::OP_NODE_FILTER) == 1u);
+        CHECK(count_opcode(c_dec_idx, impulse::vm::Opcode::OP_INDEX_SCAN) == 1u);
+        CHECK(exec_vec_i64(c_dec_no, snap_no) == (std::vector<int64_t>{2, 3, 4}));
+        CHECK(exec_vec_i64(c_dec_idx, snap_idx) == (std::vector<int64_t>{2, 3, 4}));
+
+        // != does NOT push down to OP_INDEX_SCAN
+        const std::string q_ne =
+            "(query (collect :frontier-ids \"ids\" (node-filter (domain-all \"Item\") \"entrez_id\" != 7157)))";
+        auto c_ne_idx = ImpScmCompiler::compile(q_ne, snap_idx, true);
+        CHECK(count_opcode(c_ne_idx, impulse::vm::Opcode::OP_NODE_FILTER) == 1u);
+        CHECK(count_opcode(c_ne_idx, impulse::vm::Opcode::OP_INDEX_SCAN) == 0u);
+        CHECK(exec_vec_i64(c_ne_idx, snap_idx) == (std::vector<int64_t>{0, 2, 3, 4, 5}));
+    }
+
+    // 4. Scalar & Vector 3VL boolean logic: and, or, not
+    {
+        auto check_s3vl = [&](const std::string& expr, bool exp_valid, int64_t exp_val) {
+            auto r = ImpScmCompiler::compile("(query (collect :scalar \"b\" " + expr + "))", nullptr, true);
+            bool v = false;
+            int64_t val = -1;
+            exec_scalar_3vl(r, nullptr, &v, &val);
+            CHECK(v == exp_valid);
+            if (exp_valid) CHECK(val == exp_val);
+        };
+        // Kleene 3VL AND truth table
+        check_s3vl("(and #t #t)", true, 1);
+        check_s3vl("(and #t #f)", true, 0);
+        check_s3vl("(and #f #t)", true, 0);
+        check_s3vl("(and #f #f)", true, 0);
+        check_s3vl("(and #f null)", true, 0);
+        check_s3vl("(and null #f)", true, 0);
+        check_s3vl("(and #t null)", false, 0);
+        check_s3vl("(and null #t)", false, 0);
+        check_s3vl("(and null null)", false, 0);
+
+        // Kleene 3VL OR truth table
+        check_s3vl("(or #t #t)", true, 1);
+        check_s3vl("(or #t #f)", true, 1);
+        check_s3vl("(or #f #t)", true, 1);
+        check_s3vl("(or #f #f)", true, 0);
+        check_s3vl("(or #t null)", true, 1);
+        check_s3vl("(or null #t)", true, 1);
+        check_s3vl("(or #f null)", false, 0);
+        check_s3vl("(or null #f)", false, 0);
+        check_s3vl("(or null null)", false, 0);
+
+        // Kleene 3VL NOT truth table
+        check_s3vl("(not #t)", true, 0);
+        check_s3vl("(not #f)", true, 1);
+        check_s3vl("(not null)", false, 0);
+
+        // Vector 3VL in node-filter (nullable tag: [1, 2, NULL, 1, 2, 1])
+        // (and (= tag 1) (> entrez_id 7000)) -> node 0 (9000,1) and node 5 (7155,1)
+        auto r_vand = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" "
+            "  (node-filter (domain-all \"Item\") "
+            "    (lambda (u) (and (= (attr u \"tag\") 1) (> (attr u \"entrez_id\") 7000))))))",
+            snap_no, true);
+        CHECK(exec_vec_i64(r_vand, snap_no) == (std::vector<int64_t>{0, 5}));
+
+        // (or (= entrez_id 7157) (= tag 1)):
+        // node 0: F or T = T; node 1: T or F = T; node 2: F or NULL = NULL;
+        // node 3: F or T = T; node 4: F or F = F; node 5: F or T = T => {0, 1, 3, 5}
+        auto r_vor = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" "
+            "  (node-filter (domain-all \"Item\") "
+            "    (lambda (u) (or (= (attr u \"entrez_id\") 7157) (= (attr u \"tag\") 1))))))",
+            snap_no, true);
+        CHECK(exec_vec_i64(r_vor, snap_no) == (std::vector<int64_t>{0, 1, 3, 5}));
+
+        // (not (= tag 1)):
+        // tag = [1, 2, NULL, 1, 2, 1] -> (= tag 1) = [T, F, NULL, T, F, T]
+        // not => [F, T, NULL, F, T, F] -> {1, 4} (node 2 is NULL, NOT true!)
+        auto r_vnot = ImpScmCompiler::compile(
+            "(query (collect :frontier-ids \"ids\" "
+            "  (node-filter (domain-all \"Item\") "
+            "    (lambda (u) (not (= (attr u \"tag\") 1))))))",
+            snap_no, true);
+        CHECK(exec_vec_i64(r_vnot, snap_no) == (std::vector<int64_t>{1, 4}));
+    }
+
+    impulse_snapshot_close(snap_no);
+    impulse_snapshot_close(snap_idx);
+    std::remove(path_no_idx.c_str());
+    std::remove(path_with_idx.c_str());
+    std::cout << "  [PASS] explicit index-scan, automatic node-filter -> OP_INDEX_SCAN pushdown, & 3VL and/or/not\n";
+}
+
 } // namespace
 
 int main() {
@@ -626,6 +936,7 @@ int main() {
     test_coercion_matrix_and_casts();
     test_e2e_financial_ledger_and_cypher_v11();
     test_decimal_dce_and_constant_folding();
+    test_index_scan_pushdown_and_3vl();
     std::cout << "ALL test_impscm_decimal64 TESTS PASSED!\n";
     return 0;
 }

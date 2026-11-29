@@ -129,6 +129,7 @@ struct VmStrSlice {
 /** Typed nullable vector (V0..V15, const pool, params, outputs). */
 struct VmVector {
     uint8_t  elem_tag = kVecTagI64;
+    bool     nullable = false;
     uint32_t length   = 0;
 
     int64_t*     i64_data       = nullptr; // TAG_I64, TAG_U64
@@ -575,9 +576,13 @@ struct VmKeyCatalog {
 };
 
 struct VmIndexEntry {
-    uint16_t    dom_id  = 0;
-    uint16_t    attr_id = 0;
-    VmStrSlice kind{};
+    uint16_t       dom_id       = 0;
+    uint16_t       attr_id      = 0;
+    VmStrSlice     kind{};
+    uint8_t        index_type   = 0;
+    const uint8_t* data_ptr     = nullptr;
+    uint64_t       data_bytes   = 0;
+    uint64_t       feature_mask = 0;
 };
 
 struct VmSnapshotView {

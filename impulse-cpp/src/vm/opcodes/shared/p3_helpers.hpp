@@ -68,6 +68,21 @@ inline bool p3_has_index(const VmSnapshotView* snap, uint16_t dom, uint16_t attr
     return false;
 }
 
+inline const VmIndexEntry* p3_find_index(const VmSnapshotView* snap,
+                                         uint16_t dom,
+                                         uint16_t attr,
+                                         uint8_t index_type) noexcept {
+    if (!snap) return nullptr;
+    for (uint32_t i = 0; i < snap->index_count; ++i) {
+        const auto& ie = snap->indexes[i];
+        if (ie.dom_id == dom && ie.attr_id == attr && ie.index_type == index_type &&
+            ie.data_ptr != nullptr && ie.data_bytes > 0u) {
+            return &ie;
+        }
+    }
+    return nullptr;
+}
+
 inline bool p3_sorted_contains(const uint32_t* arr, uint32_t len, uint32_t x) noexcept {
     return len > 0u && arr != nullptr && std::binary_search(arr, arr + len, x);
 }

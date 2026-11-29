@@ -305,33 +305,41 @@ struct TypedVal {
     bool is_const = false;
     int64_t const_val = 0;
     bool known_empty = false;
+    bool is_domain_all = false;
+    bool is_null_lit = false;
 
     static TypedVal scalar(ValBank bank, uint8_t reg) noexcept {
-        return {bank, reg, 0xFFFFu, 0, 0, false, 0, false};
+        return {bank, reg, 0xFFFFu, 0, 0, false, 0, false, false, false};
+    }
+    static TypedVal null_scalar(uint8_t reg) noexcept {
+        return {ValBank::ScalarI64, reg, 0xFFFFu, 0, 0, false, 0, false, false, true};
     }
     static TypedVal scalar_with_dom(ValBank bank, uint8_t reg, uint16_t dom_id) noexcept {
-        return {bank, reg, dom_id, 0, 0, false, 0, false};
+        return {bank, reg, dom_id, 0, 0, false, 0, false, false, false};
     }
     static TypedVal const_int(uint8_t reg, int64_t val) noexcept {
-        return {ValBank::ScalarI64, reg, 0xFFFFu, 0, 0, true, val, false};
+        return {ValBank::ScalarI64, reg, 0xFFFFu, 0, 0, true, val, false, false, false};
     }
     static TypedVal decimal(uint8_t reg, uint16_t precision, uint8_t scale) noexcept {
-        return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, false, 0, false};
+        return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, false, 0, false, false, false};
     }
     static TypedVal const_decimal(uint8_t reg, uint16_t precision, uint8_t scale, int64_t unscaled) noexcept {
-        return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, true, unscaled, false};
+        return {ValBank::ScalarDecimal, reg, 0xFFFFu, precision, scale, true, unscaled, false, false, false};
     }
     static TypedVal frontier(uint8_t reg, uint16_t dom_id) noexcept {
-        return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, false};
+        return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, false, false, false};
+    }
+    static TypedVal domain_all_frontier(uint8_t reg, uint16_t dom_id) noexcept {
+        return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, false, true, false};
     }
     static TypedVal empty_frontier(uint8_t reg, uint16_t dom_id) noexcept {
-        return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, true};
+        return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, true, false, false};
     }
     static TypedVal vec(ValBank bank, uint8_t reg, uint16_t dom_id) noexcept {
-        return {bank, reg, dom_id, 0, 0, false, 0, false};
+        return {bank, reg, dom_id, 0, 0, false, 0, false, false, false};
     }
     static TypedVal vec_decimal(uint8_t reg, uint16_t dom_id, uint16_t precision, uint8_t scale) noexcept {
-        return {ValBank::VecDecimal, reg, dom_id, precision, scale, false, 0, false};
+        return {ValBank::VecDecimal, reg, dom_id, precision, scale, false, 0, false, false, false};
     }
 
     OutputColumnMeta to_output_meta(const std::string& name, const std::string& collect_kind) const {
@@ -443,6 +451,19 @@ uint8_t cmp_op_to_node_filter_subop(DecimalCmpOp op) noexcept {
     return subop::kNODE_FILTER_EQ;
 }
 
+uint8_t cmp_op_to_index_scan_subop(DecimalCmpOp op) {
+    switch (op) {
+        case DecimalCmpOp::EQ: return subop::kINDEX_SCAN_EQ;
+        case DecimalCmpOp::LT: return subop::kINDEX_SCAN_LT;
+        case DecimalCmpOp::LE: return subop::kINDEX_SCAN_LE;
+        case DecimalCmpOp::GT: return subop::kINDEX_SCAN_GT;
+        case DecimalCmpOp::GE: return subop::kINDEX_SCAN_GE;
+        case DecimalCmpOp::NE:
+            throw std::runtime_error("PARSE_ERROR: OP_INDEX_SCAN does not support != operator");
+    }
+    throw std::runtime_error("PARSE_ERROR: unsupported index-scan op");
+}
+
 uint8_t cmp_op_to_vec_cmp_subop(DecimalCmpOp op) noexcept {
     switch (op) {
         case DecimalCmpOp::EQ: return subop::kVEC_CMP_EQ;
@@ -485,6 +506,25 @@ struct CompilerCtx {
     std::vector<std::string> output_names;
     std::vector<OutputColumnMeta> output_schema;
     std::unique_ptr<MorselScope> morsel;
+    std::string node_filter_var;
+    uint16_t node_filter_dom = 0;
+
+    bool has_range_index(uint16_t dom_id, uint16_t attr_id) const noexcept {
+        if (!snap) return false;
+        const uint16_t cnt = impulse_snapshot_get_index_count(snap);
+        for (uint16_t i = 0; i < cnt; ++i) {
+            impulse_index_directory_entry_t entry{};
+            if (impulse_snapshot_get_index_entry(snap, i, &entry, nullptr) == IMPULSE_OK) {
+                if (entry.relation_id == 0xFFFFu &&
+                    entry.domain_id == dom_id &&
+                    entry.attribute_index == attr_id &&
+                    (entry.index_type == 1u || entry.index_type == 2u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     VmProgramBuilder& const_builder() noexcept {
         return (morsel && morsel->hoisted_b) ? *morsel->hoisted_b : b;
@@ -1413,46 +1453,380 @@ struct CompilerCtx {
         return TypedVal::vec(ValBank::VecBool, dst, out_dom);
     }
 
+    TypedVal eval_index_scan_range(
+        uint16_t dom_id,
+        const AttrInfo& ai,
+        const std::string& attr_name,
+        const std::string& op_str,
+        bool is_between_cc,
+        const SExprPtr& lo_expr,
+        const SExprPtr& hi_expr
+    ) {
+        uint8_t dst_f = alloc_f();
+        TypedVal lo_val = eval_expr(lo_expr);
+        TypedVal hi_val{};
+        {
+            PinGuard pg(pinned_r_mask, pinned_v_mask);
+            pin_r(lo_val);
+            hi_val = eval_expr(hi_expr);
+        }
+        if (ai.is_decimal() || is_decimal_bank(lo_val.bank) || is_decimal_bank(hi_val.bank)) {
+            uint16_t col_prec = 0;
+            uint8_t col_scale = 0;
+            if (ai.is_decimal()) {
+                col_prec = ai.precision;
+                col_scale = ai.scale;
+            } else {
+                ValBank col_bank = attr_type_to_vec_bank(ai);
+                if (!is_int_bank(col_bank)) {
+                    throw std::runtime_error("TYPE_MISMATCH: cannot index-scan non-decimal column '" + attr_name +
+                                             "' (" + val_bank_name(col_bank) + ") with DECIMAL; use (cast ...)");
+                }
+                col_prec = 18u;
+                col_scale = 0u;
+            }
+            TypedVal dec_lo = ensure_decimal(lo_val, op_str);
+            TypedVal dec_hi = ensure_decimal(hi_val, op_str);
+            uint8_t r_lo = 0;
+            if (dec_lo.is_const) {
+                FoldedDecimalComparison fc_lo = fold_decimal_comparison(
+                    DecimalCmpOp::GE, col_prec, col_scale, dec_lo.const_val, dec_lo.scale);
+                if (fc_lo.kind == DecimalFoldKind::ALWAYS_FALSE) {
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, dom_id, 0);
+                    return TypedVal::empty_frontier(dst_f, dom_id);
+                }
+                int64_t lo_thresh = (fc_lo.kind == DecimalFoldKind::ALWAYS_TRUE)
+                    ? (ai.is_decimal() ? -(kDecPow10[col_prec] - 1LL) : std::numeric_limits<int64_t>::min())
+                    : fc_lo.threshold_unscaled;
+                if (lo_thresh == dec_lo.const_val) {
+                    r_lo = dec_lo.reg;
+                } else {
+                    r_lo = alloc_r();
+                    emit_const_i64(r_lo, lo_thresh);
+                }
+            } else {
+                if (dec_lo.scale > col_scale) {
+                    throw std::runtime_error("TYPE_MISMATCH: dynamic index-scan lo scale (" +
+                                             std::to_string(dec_lo.scale) + ") exceeds column scale (" +
+                                             std::to_string(col_scale) + ")");
+                }
+                r_lo = (dec_lo.scale < col_scale) ? rescale_decimal_up(dec_lo, col_scale).reg : dec_lo.reg;
+            }
+            uint8_t r_hi = 0;
+            uint8_t sub = is_between_cc ? subop::kINDEX_SCAN_BETWEEN_CC : subop::kINDEX_SCAN_BETWEEN_CO;
+            {
+                PinGuard pg_lo(pinned_r_mask, pinned_v_mask);
+                pinned_r_mask |= (1u << r_lo);
+                if (dec_hi.is_const) {
+                    DecimalCmpOp hi_cmp = is_between_cc ? DecimalCmpOp::LE : DecimalCmpOp::LT;
+                    FoldedDecimalComparison fc_hi = fold_decimal_comparison(
+                        hi_cmp, col_prec, col_scale, dec_hi.const_val, dec_hi.scale);
+                    if (fc_hi.kind == DecimalFoldKind::ALWAYS_FALSE) {
+                        b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, dom_id, 0);
+                        return TypedVal::empty_frontier(dst_f, dom_id);
+                    }
+                    int64_t hi_thresh = 0;
+                    if (fc_hi.kind == DecimalFoldKind::ALWAYS_TRUE) {
+                        hi_thresh = ai.is_decimal() ? (kDecPow10[col_prec] - 1LL) : std::numeric_limits<int64_t>::max();
+                        sub = subop::kINDEX_SCAN_BETWEEN_CC;
+                    } else {
+                        hi_thresh = fc_hi.threshold_unscaled;
+                        sub = (fc_hi.op == DecimalCmpOp::LT)
+                            ? subop::kINDEX_SCAN_BETWEEN_CO
+                            : subop::kINDEX_SCAN_BETWEEN_CC;
+                    }
+                    if (hi_thresh == dec_hi.const_val) {
+                        r_hi = dec_hi.reg;
+                    } else {
+                        r_hi = alloc_r();
+                        emit_const_i64(r_hi, hi_thresh);
+                    }
+                } else {
+                    if (dec_hi.scale > col_scale) {
+                        throw std::runtime_error("TYPE_MISMATCH: dynamic index-scan hi scale (" +
+                                                 std::to_string(dec_hi.scale) + ") exceeds column scale (" +
+                                                 std::to_string(col_scale) + ")");
+                    }
+                    r_hi = (dec_hi.scale < col_scale) ? rescale_decimal_up(dec_hi, col_scale).reg : dec_hi.reg;
+                }
+            }
+            b.emit_u16(Opcode::OP_INDEX_SCAN, sub, 0, dst_f, 0, r_lo, r_hi, dom_id, ai.attr_id);
+            return TypedVal::frontier(dst_f, dom_id);
+        }
+        ValBank col_bank = attr_type_to_vec_bank(ai);
+        if ((is_int_bank(col_bank) && (is_float_bank(lo_val.bank) || is_float_bank(hi_val.bank))) ||
+            (is_float_bank(col_bank) && (is_int_bank(lo_val.bank) || is_int_bank(hi_val.bank)))) {
+            throw std::runtime_error("TYPE_MISMATCH: implicit int/float index-scan comparison forbidden; use (cast ...)");
+        }
+        uint8_t sub = is_between_cc ? subop::kINDEX_SCAN_BETWEEN_CC : subop::kINDEX_SCAN_BETWEEN_CO;
+        b.emit_u16(Opcode::OP_INDEX_SCAN, sub, 0, dst_f, 0, lo_val.reg, hi_val.reg, dom_id, ai.attr_id);
+        return TypedVal::frontier(dst_f, dom_id);
+    }
+
+    TypedVal eval_index_scan(const SExprPtr& e) {
+        // (index-scan "Domain" "attr" op lo [hi])
+        if (e->elems.size() < 5 || e->elems.size() > 6 ||
+            e->elems[1]->kind != SExprKind::String || e->elems[2]->kind != SExprKind::String) {
+            throw std::runtime_error("PARSE_ERROR: (index-scan \"Domain\" \"attr\" op lo [hi]) expected");
+        }
+        uint16_t dom_id = resolve_domain(e->elems[1]->text);
+        const std::string& attr_name = e->elems[2]->text;
+        AttrInfo ai = resolve_node_attr(dom_id, attr_name);
+        const std::string& op_str = e->elems[3]->text;
+        bool is_between_cc = (op_str == "between" || op_str == "between_cc");
+        bool is_between_co = (op_str == "between-co" || op_str == "between_co");
+
+        if (is_between_cc || is_between_co) {
+            if (e->elems.size() != 6) {
+                throw std::runtime_error("PARSE_ERROR: index-scan " + op_str + " requires lo and hi");
+            }
+            return eval_index_scan_range(dom_id, ai, attr_name, op_str, is_between_cc, e->elems[4], e->elems[5]);
+        }
+
+        if (e->elems.size() != 5) {
+            throw std::runtime_error("PARSE_ERROR: (index-scan \"Domain\" \"attr\" op val) expected");
+        }
+        DecimalCmpOp cmp_op = DecimalCmpOp::EQ;
+        if (!parse_cmp_op(op_str, cmp_op) || cmp_op == DecimalCmpOp::NE) {
+            throw std::runtime_error("PARSE_ERROR: unsupported index-scan op '" + op_str + "'");
+        }
+        uint8_t dst_f = alloc_f();
+        TypedVal lo_val = eval_expr(e->elems[4]);
+        if (ai.is_decimal() || is_decimal_bank(lo_val.bank)) {
+            uint16_t col_prec = 0;
+            uint8_t col_scale = 0;
+            if (ai.is_decimal()) {
+                col_prec = ai.precision;
+                col_scale = ai.scale;
+            } else {
+                ValBank col_bank = attr_type_to_vec_bank(ai);
+                if (!is_int_bank(col_bank)) {
+                    throw std::runtime_error("TYPE_MISMATCH: cannot index-scan non-decimal column '" + attr_name +
+                                             "' (" + val_bank_name(col_bank) + ") with DECIMAL; use (cast ...)");
+                }
+                col_prec = 18u;
+                col_scale = 0u;
+            }
+            TypedVal dec_lo = ensure_decimal(lo_val, op_str);
+            if (dec_lo.is_const) {
+                FoldedDecimalComparison fc = fold_decimal_comparison(
+                    cmp_op, col_prec, col_scale, dec_lo.const_val, dec_lo.scale);
+                if (fc.kind == DecimalFoldKind::ALWAYS_FALSE) {
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, dom_id, 0);
+                    return TypedVal::empty_frontier(dst_f, dom_id);
+                }
+                if (fc.kind == DecimalFoldKind::ALWAYS_TRUE) {
+                    if (!ai.is_nullable()) {
+                        b.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, subop::kINIT_DOMAIN_SPAN_ALL_SPAN, 0,
+                                   dst_f, 0, 0, 0, dom_id, 0);
+                        return TypedVal::domain_all_frontier(dst_f, dom_id);
+                    }
+                    uint8_t f_all = alloc_f();
+                    b.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, subop::kINIT_DOMAIN_SPAN_ALL_SPAN, 0,
+                               f_all, 0, 0, 0, dom_id, 0);
+                    b.emit_u16(Opcode::OP_NODE_FILTER, subop::kNODE_FILTER_IS_NOT_NULL, 0,
+                               dst_f, f_all, 0, 0, dom_id, ai.attr_id);
+                    return TypedVal::frontier(dst_f, dom_id);
+                }
+                uint8_t r_thresh = 0;
+                if (fc.threshold_unscaled == dec_lo.const_val) {
+                    r_thresh = dec_lo.reg;
+                } else {
+                    r_thresh = alloc_r();
+                    emit_const_i64(r_thresh, fc.threshold_unscaled);
+                }
+                b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(fc.op), 0,
+                           dst_f, 0, r_thresh, 0, dom_id, ai.attr_id);
+                return TypedVal::frontier(dst_f, dom_id);
+            }
+            uint8_t r_cmp = dec_lo.reg;
+            if (dec_lo.scale < col_scale) {
+                r_cmp = rescale_decimal_up(dec_lo, col_scale).reg;
+            } else if (dec_lo.scale > col_scale) {
+                throw std::runtime_error("TYPE_MISMATCH: dynamic index-scan parameter scale (" +
+                                         std::to_string(dec_lo.scale) + ") exceeds column scale (" +
+                                         std::to_string(col_scale) + "); cast parameter first");
+            }
+            b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(cmp_op), 0,
+                       dst_f, 0, r_cmp, 0, dom_id, ai.attr_id);
+            return TypedVal::frontier(dst_f, dom_id);
+        }
+
+        ValBank col_bank = attr_type_to_vec_bank(ai);
+        if ((is_int_bank(col_bank) && is_float_bank(lo_val.bank)) ||
+            (is_float_bank(col_bank) && is_int_bank(lo_val.bank))) {
+            throw std::runtime_error("TYPE_MISMATCH: implicit int/float index-scan comparison forbidden; use (cast ...)");
+        }
+        b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(cmp_op), 0,
+                   dst_f, 0, lo_val.reg, 0, dom_id, ai.attr_id);
+        return TypedVal::frontier(dst_f, dom_id);
+    }
+
     TypedVal eval_node_filter(const SExprPtr& e) {
         if (e->elems.size() < 3) throw std::runtime_error("PARSE_ERROR: malformed node-filter");
-        TypedVal src_f = eval_expr(e->elems[1]);
-        if (src_f.bank != ValBank::Frontier) {
-            throw std::runtime_error("TYPE_MISMATCH: node-filter expects frontier");
+
+        // Detect inline (domain-all "Dom") so index-scan pushdown avoids emitting a dead OP_INIT_DOMAIN_SPAN.
+        bool inline_domain_all =
+            e->elems[1]->kind == SExprKind::List &&
+            e->elems[1]->elems.size() == 2 &&
+            e->elems[1]->elems[0]->kind == SExprKind::Symbol &&
+            e->elems[1]->elems[0]->text == "domain-all" &&
+            e->elems[1]->elems[1]->kind == SExprKind::String;
+
+        uint16_t dom_id = 0;
+        bool is_domain_all = false;
+        TypedVal src_f{};
+        bool src_materialized = false;
+
+        if (inline_domain_all) {
+            dom_id = resolve_domain(e->elems[1]->elems[1]->text);
+            is_domain_all = true;
+        } else {
+            src_f = eval_expr(e->elems[1]);
+            if (src_f.bank != ValBank::Frontier) {
+                throw std::runtime_error("TYPE_MISMATCH: node-filter expects frontier");
+            }
+            dom_id = src_f.dom_id;
+            is_domain_all = src_f.is_domain_all;
+            src_materialized = true;
         }
+
+        auto ensure_src_f = [&]() -> TypedVal& {
+            if (!src_materialized) {
+                uint8_t f_all = alloc_f();
+                b.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, subop::kINIT_DOMAIN_SPAN_ALL_SPAN, 0,
+                           f_all, 0, 0, 0, dom_id, 0);
+                src_f = TypedVal::domain_all_frontier(f_all, dom_id);
+                src_materialized = true;
+            }
+            return src_f;
+        };
+
         std::string attr_name;
         std::string op_str;
         SExprPtr rhs_expr;
+        std::string lam_var;
+        SExprPtr lam_body;
+        bool fast_path = false;
+
         if (e->elems.size() == 5 && e->elems[2]->kind == SExprKind::String) {
             attr_name = e->elems[2]->text;
             op_str = e->elems[3]->text;
             rhs_expr = e->elems[4];
+            fast_path = true;
         } else if (e->elems.size() == 3 && e->elems[2]->kind == SExprKind::List &&
                    e->elems[2]->elems.size() >= 3 && e->elems[2]->elems[0]->text == "lambda") {
-            const auto& pred = e->elems[2]->elems[2];
-            if (pred->kind != SExprKind::List || pred->elems.size() != 3) {
-                throw std::runtime_error("PARSE_ERROR: unsupported node-filter predicate");
+            const auto& lam = e->elems[2];
+            if (lam->elems[1]->kind == SExprKind::List && !lam->elems[1]->elems.empty()) {
+                lam_var = lam->elems[1]->elems[0]->text;
             }
-            op_str = pred->elems[0]->text;
-            const auto& lhs_form = pred->elems[1];
-            rhs_expr = pred->elems[2];
-            if (lhs_form->kind != SExprKind::List || lhs_form->elems.size() != 3 ||
-                lhs_form->elems[0]->text != "attr") {
-                throw std::runtime_error("PARSE_ERROR: node-filter predicate expects (attr u \"name\")");
+            lam_body = lam->elems[2];
+
+            auto match_attr_cmp = [&](const SExprPtr& pred, std::string& out_attr, std::string& out_op, SExprPtr& out_rhs) -> bool {
+                if (!pred || pred->kind != SExprKind::List || pred->elems.size() != 3) return false;
+                DecimalCmpOp dummy = DecimalCmpOp::EQ;
+                if (!parse_cmp_op(pred->elems[0]->text, dummy)) return false;
+                const auto& lhs_form = pred->elems[1];
+                if (lhs_form->kind == SExprKind::List && lhs_form->elems.size() == 3 &&
+                    lhs_form->elems[0]->text == "attr" &&
+                    (lam_var.empty() || lhs_form->elems[1]->text == lam_var) &&
+                    lhs_form->elems[2]->kind == SExprKind::String) {
+                    out_attr = lhs_form->elems[2]->text;
+                    out_op = pred->elems[0]->text;
+                    out_rhs = pred->elems[2];
+                    return true;
+                }
+                return false;
+            };
+
+            if (match_attr_cmp(lam_body, attr_name, op_str, rhs_expr)) {
+                fast_path = true;
+            } else if (opt && is_domain_all &&
+                       lam_body->kind == SExprKind::List && lam_body->elems.size() == 3 &&
+                       lam_body->elems[0]->kind == SExprKind::Symbol && lam_body->elems[0]->text == "and") {
+                // Automatic range pushdown: (and (>= (attr u "a") lo) (<=|< (attr u "a") hi)) -> OP_INDEX_SCAN BETWEEN
+                std::string a1, op1, a2, op2;
+                SExprPtr r1, r2;
+                if (match_attr_cmp(lam_body->elems[1], a1, op1, r1) &&
+                    match_attr_cmp(lam_body->elems[2], a2, op2, r2) &&
+                    a1 == a2) {
+                    SExprPtr lo_e, hi_e;
+                    bool is_cc = false;
+                    bool matched_range = false;
+                    if (op1 == ">=" && (op2 == "<=" || op2 == "<")) {
+                        lo_e = r1; hi_e = r2; is_cc = (op2 == "<="); matched_range = true;
+                    } else if (op2 == ">=" && (op1 == "<=" || op1 == "<")) {
+                        lo_e = r2; hi_e = r1; is_cc = (op1 == "<="); matched_range = true;
+                    }
+                    if (matched_range) {
+                        AttrInfo ai = resolve_node_attr(dom_id, a1);
+                        ValBank col_bank = attr_type_to_vec_bank(ai);
+                        if (has_range_index(dom_id, ai.attr_id) &&
+                            (ai.is_decimal() || is_int_bank(col_bank) || is_float_bank(col_bank))) {
+                            return eval_index_scan_range(
+                                dom_id, ai, a1, is_cc ? "between" : "between-co", is_cc, lo_e, hi_e);
+                        }
+                    }
+                }
             }
-            attr_name = lhs_form->elems[2]->text;
         } else {
             throw std::runtime_error("PARSE_ERROR: malformed node-filter");
+        }
+
+        if (!fast_path) {
+            TypedVal& sf = ensure_src_f();
+            if (sf.known_empty) return sf;
+            std::string prev_var = node_filter_var;
+            uint16_t prev_dom = node_filter_dom;
+            node_filter_var = lam_var;
+            node_filter_dom = dom_id;
+            TypedVal pred_vec{};
+            try {
+                pred_vec = eval_expr(lam_body);
+            } catch (...) {
+                node_filter_var = prev_var;
+                node_filter_dom = prev_dom;
+                throw;
+            }
+            node_filter_var = prev_var;
+            node_filter_dom = prev_dom;
+            if (pred_vec.bank != ValBank::VecBool) {
+                throw std::runtime_error(std::string("TYPE_MISMATCH: node-filter predicate must evaluate to BOOL vector, got ") +
+                                         val_bank_name(pred_vec.bank));
+            }
+            uint8_t f_pred = alloc_f();
+            b.emit_u16(Opcode::OP_SET_CONVERT, subop::kSET_CONVERT_B2F, 0, f_pred, pred_vec.reg, 0, 0, dom_id, 0);
+            uint8_t dst_f = alloc_f();
+            b.emit(Opcode::OP_SET_OP, subop::kSET_OP_INTERSECT, 0, dst_f, sf.reg, f_pred, 0, 0);
+            return TypedVal::frontier(dst_f, dom_id);
         }
 
         DecimalCmpOp cmp_op = DecimalCmpOp::EQ;
         if (!parse_cmp_op(op_str, cmp_op)) {
             throw std::runtime_error("PARSE_ERROR: unsupported node-filter op '" + op_str + "'");
         }
-        AttrInfo ai = resolve_node_attr(src_f.dom_id, attr_name);
-        if (src_f.known_empty) {
+        AttrInfo ai = resolve_node_attr(dom_id, attr_name);
+        if (src_materialized && src_f.known_empty) {
             return src_f;
         }
         TypedVal rhs_val = eval_expr(rhs_expr);
+
+        if (is_vec_bank(rhs_val.bank)) {
+            TypedVal& sf = ensure_src_f();
+            uint8_t v_col = alloc_v();
+            b.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, v_col, 0, 0, 0, dom_id, ai.attr_id);
+            TypedVal col_vec = ai.is_decimal()
+                ? TypedVal::vec_decimal(v_col, dom_id, ai.precision, ai.scale)
+                : TypedVal::vec(attr_type_to_vec_bank(ai), v_col, dom_id);
+            TypedVal pred_vec = eval_comparison(op_str, col_vec, rhs_val);
+            uint8_t f_pred = alloc_f();
+            b.emit_u16(Opcode::OP_SET_CONVERT, subop::kSET_CONVERT_B2F, 0, f_pred, pred_vec.reg, 0, 0, dom_id, 0);
+            uint8_t dst_f = alloc_f();
+            b.emit(Opcode::OP_SET_OP, subop::kSET_OP_INTERSECT, 0, dst_f, sf.reg, f_pred, 0, 0);
+            return TypedVal::frontier(dst_f, dom_id);
+        }
+
+        const bool can_pushdown = opt && is_domain_all && has_range_index(dom_id, ai.attr_id);
 
         if (ai.is_decimal() || is_decimal_bank(rhs_val.bank)) {
             uint16_t col_prec = 0;
@@ -1475,24 +1849,31 @@ struct CompilerCtx {
                     cmp_op, col_prec, col_scale, dec_rhs.const_val, dec_rhs.scale);
                 if (fc.kind == DecimalFoldKind::ALWAYS_FALSE) {
                     uint8_t dst_f = alloc_f();
-                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, src_f.dom_id, 0);
-                    return TypedVal::empty_frontier(dst_f, src_f.dom_id);
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, dom_id, 0);
+                    return TypedVal::empty_frontier(dst_f, dom_id);
                 }
                 if (fc.kind == DecimalFoldKind::ALWAYS_TRUE) {
+                    TypedVal& sf = ensure_src_f();
                     if (!ai.is_nullable()) {
-                        return src_f;
+                        return sf;
                     }
                     uint8_t dst_f = alloc_f();
                     b.emit_u16(Opcode::OP_NODE_FILTER, subop::kNODE_FILTER_IS_NOT_NULL, 0,
-                               dst_f, src_f.reg, 0, 0, src_f.dom_id, ai.attr_id);
-                    return TypedVal::frontier(dst_f, src_f.dom_id);
+                               dst_f, sf.reg, 0, 0, dom_id, ai.attr_id);
+                    return TypedVal::frontier(dst_f, dom_id);
                 }
                 uint8_t dst_f = alloc_f();
                 uint8_t r_thresh = alloc_r();
                 b.emit_load_const_i64(r_thresh, fc.threshold_unscaled);
+                if (can_pushdown && fc.op != DecimalCmpOp::NE) {
+                    b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(fc.op), 0,
+                               dst_f, 0, r_thresh, 0, dom_id, ai.attr_id);
+                    return TypedVal::frontier(dst_f, dom_id);
+                }
+                TypedVal& sf = ensure_src_f();
                 b.emit_u16(Opcode::OP_NODE_FILTER, cmp_op_to_node_filter_subop(fc.op), FLAG_SCALAR_RHS,
-                           dst_f, src_f.reg, r_thresh, 0, src_f.dom_id, ai.attr_id);
-                return TypedVal::frontier(dst_f, src_f.dom_id);
+                           dst_f, sf.reg, r_thresh, 0, dom_id, ai.attr_id);
+                return TypedVal::frontier(dst_f, dom_id);
             }
             uint8_t dst_f = alloc_f();
             uint8_t r_cmp = dec_rhs.reg;
@@ -1503,9 +1884,15 @@ struct CompilerCtx {
                                          std::to_string(dec_rhs.scale) + ") exceeds column scale (" +
                                          std::to_string(col_scale) + "); cast parameter first");
             }
+            if (can_pushdown && cmp_op != DecimalCmpOp::NE) {
+                b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(cmp_op), 0,
+                           dst_f, 0, r_cmp, 0, dom_id, ai.attr_id);
+                return TypedVal::frontier(dst_f, dom_id);
+            }
+            TypedVal& sf = ensure_src_f();
             b.emit_u16(Opcode::OP_NODE_FILTER, cmp_op_to_node_filter_subop(cmp_op), FLAG_SCALAR_RHS,
-                       dst_f, src_f.reg, r_cmp, 0, src_f.dom_id, ai.attr_id);
-            return TypedVal::frontier(dst_f, src_f.dom_id);
+                       dst_f, sf.reg, r_cmp, 0, dom_id, ai.attr_id);
+            return TypedVal::frontier(dst_f, dom_id);
         }
 
         ValBank col_bank = attr_type_to_vec_bank(ai);
@@ -1514,9 +1901,16 @@ struct CompilerCtx {
             throw std::runtime_error("TYPE_MISMATCH: implicit int/float node-filter comparison forbidden; use (cast ...)");
         }
         uint8_t dst_f = alloc_f();
+        if (can_pushdown && cmp_op != DecimalCmpOp::NE &&
+            (is_int_bank(col_bank) || is_float_bank(col_bank))) {
+            b.emit_u16(Opcode::OP_INDEX_SCAN, cmp_op_to_index_scan_subop(cmp_op), 0,
+                       dst_f, 0, rhs_val.reg, 0, dom_id, ai.attr_id);
+            return TypedVal::frontier(dst_f, dom_id);
+        }
+        TypedVal& sf = ensure_src_f();
         b.emit_u16(Opcode::OP_NODE_FILTER, cmp_op_to_node_filter_subop(cmp_op), FLAG_SCALAR_RHS,
-                   dst_f, src_f.reg, rhs_val.reg, 0, src_f.dom_id, ai.attr_id);
-        return TypedVal::frontier(dst_f, src_f.dom_id);
+                   dst_f, sf.reg, rhs_val.reg, 0, dom_id, ai.attr_id);
+        return TypedVal::frontier(dst_f, dom_id);
     }
 
     TypedVal eval_edge_stream(const SExprPtr& e) {
@@ -1665,7 +2059,7 @@ struct CompilerCtx {
         if (e->kind == SExprKind::Null) {
             uint8_t r = alloc_r();
             emit_const_null(r);
-            return TypedVal::scalar(ValBank::ScalarI64, r);
+            return TypedVal::null_scalar(r);
         }
         if (e->kind == SExprKind::Symbol || e->kind == SExprKind::Param) {
             auto it = env.find(e->text);
@@ -1725,7 +2119,7 @@ struct CompilerCtx {
             uint16_t dom = resolve_domain(e->elems[1]->text);
             uint8_t dst = alloc_f();
             b.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, subop::kINIT_DOMAIN_SPAN_ALL_SPAN, 0, dst, 0, 0, 0, dom, 0);
-            return TypedVal::frontier(dst, dom);
+            return TypedVal::domain_all_frontier(dst, dom);
         }
 
         if (head == "empty-frontier") {
@@ -1925,6 +2319,7 @@ struct CompilerCtx {
         }
 
         if (head == "node-filter") return eval_node_filter(e);
+        if (head == "index-scan") return eval_index_scan(e);
         if (head == "edge-stream") return eval_edge_stream(e);
 
         if (head == "edge-attr") {
@@ -1942,10 +2337,20 @@ struct CompilerCtx {
         }
 
         if (head == "attr") {
-            if (!morsel) throw std::runtime_error("PARSE_ERROR: attr only valid inside edge-stream/node-filter");
             if (e->elems.size() != 3 || e->elems[2]->kind != SExprKind::String)
                 throw std::runtime_error("PARSE_ERROR: (attr cursor \"attr\")");
             const std::string& cursor = e->elems[1]->text;
+            if (!morsel && !node_filter_var.empty() && cursor == node_filter_var) {
+                AttrInfo ai = resolve_node_attr(node_filter_dom, e->elems[2]->text);
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0,
+                           dst_v, 0, 0, 0, node_filter_dom, ai.attr_id);
+                if (ai.is_decimal()) {
+                    return TypedVal::vec_decimal(dst_v, node_filter_dom, ai.precision, ai.scale);
+                }
+                return TypedVal::vec(attr_type_to_vec_bank(ai), dst_v, node_filter_dom);
+            }
+            if (!morsel) throw std::runtime_error("PARSE_ERROR: attr only valid inside edge-stream/node-filter");
             uint8_t idx_v = 0;
             uint16_t dom_id = 0;
             if (cursor == morsel->src_var) {
@@ -1965,6 +2370,70 @@ struct CompilerCtx {
                 return TypedVal::vec_decimal(dst_v, dom_id, ai.precision, ai.scale);
             }
             return TypedVal::vec(attr_type_to_vec_bank(ai), dst_v, dom_id);
+        }
+
+        if (head == "and" || head == "or") {
+            if (e->elems.size() < 3) {
+                throw std::runtime_error("PARSE_ERROR: (" + head + " a b ...) requires at least 2 operands");
+            }
+            TypedVal acc = eval_expr(e->elems[1]);
+            for (size_t i = 2; i < e->elems.size(); ++i) {
+                TypedVal rhs{};
+                {
+                    PinGuard pg(pinned_r_mask, pinned_v_mask);
+                    pin_r(acc);
+                    pin_v(acc);
+                    rhs = eval_expr(e->elems[i]);
+                }
+                const bool l_vec = (acc.bank == ValBank::VecBool);
+                const bool r_vec = (rhs.bank == ValBank::VecBool);
+                const bool l_sc = (acc.bank == ValBank::ScalarBool || acc.is_null_lit);
+                const bool r_sc = (rhs.bank == ValBank::ScalarBool || rhs.is_null_lit);
+                if (l_vec && r_vec) {
+                    uint8_t dst = alloc_dst_v(&acc, &rhs);
+                    uint8_t sub = (head == "and") ? subop::kVEC_3VL_OP_AND : subop::kVEC_3VL_OP_OR;
+                    b.emit(Opcode::OP_VEC_3VL_OP, sub, 0, dst, acc.reg, rhs.reg, 0, 0);
+                    acc = TypedVal::vec(ValBank::VecBool, dst, acc.dom_id);
+                } else if (l_vec && r_sc) {
+                    uint8_t dst = alloc_dst_v(&acc, nullptr);
+                    uint8_t sub = (head == "and") ? subop::kVEC_3VL_OP_AND : subop::kVEC_3VL_OP_OR;
+                    b.emit(Opcode::OP_VEC_3VL_OP, sub, FLAG_SCALAR_RHS, dst, acc.reg, rhs.reg, 0, 0);
+                    acc = TypedVal::vec(ValBank::VecBool, dst, acc.dom_id);
+                } else if (l_sc && r_vec) {
+                    uint8_t dst = alloc_dst_v(&rhs, nullptr);
+                    uint8_t sub = (head == "and") ? subop::kVEC_3VL_OP_AND : subop::kVEC_3VL_OP_OR;
+                    b.emit(Opcode::OP_VEC_3VL_OP, sub, FLAG_SCALAR_RHS, dst, rhs.reg, acc.reg, 0, 0);
+                    acc = TypedVal::vec(ValBank::VecBool, dst, rhs.dom_id);
+                } else if (l_sc && r_sc) {
+                    uint8_t dst = alloc_r();
+                    uint8_t sub = (head == "and") ? subop::kSCALAR_3VL_AND : subop::kSCALAR_3VL_OR;
+                    b.emit(Opcode::OP_SCALAR_3VL, sub, 0, dst, acc.reg, rhs.reg, 0, 0);
+                    acc = TypedVal::scalar(ValBank::ScalarBool, dst);
+                } else {
+                    throw std::runtime_error("TYPE_MISMATCH: " + head + " expects BOOL vectors or scalars, got " +
+                                             val_bank_name(acc.bank) + " and " + val_bank_name(rhs.bank));
+                }
+            }
+            return acc;
+        }
+
+        if (head == "not") {
+            if (e->elems.size() != 2) {
+                throw std::runtime_error("PARSE_ERROR: (not expr) requires 1 operand");
+            }
+            TypedVal v = eval_expr(e->elems[1]);
+            if (v.bank == ValBank::VecBool) {
+                uint8_t dst = alloc_dst_v(&v, nullptr);
+                b.emit(Opcode::OP_VEC_3VL_OP, subop::kVEC_3VL_OP_NOT, 0, dst, v.reg, 0, 0, 0);
+                return TypedVal::vec(ValBank::VecBool, dst, v.dom_id);
+            }
+            if (v.bank == ValBank::ScalarBool || v.is_null_lit) {
+                uint8_t dst = alloc_r();
+                b.emit(Opcode::OP_SCALAR_3VL, subop::kSCALAR_3VL_NOT, 0, dst, v.reg, 0, 0, 0);
+                return TypedVal::scalar(ValBank::ScalarBool, dst);
+            }
+            throw std::runtime_error(std::string("TYPE_MISMATCH: not expects BOOL vector or scalar, got ") +
+                                     val_bank_name(v.bank));
         }
 
         if (head == "vec-at") {
