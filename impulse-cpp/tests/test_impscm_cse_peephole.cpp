@@ -232,7 +232,7 @@ void test_overwrite_safety(const impulse_snapshot_t* snap) {
     oss << ")\n"
         << "    (collect :scalar \"res\" (+ (+ tmp_use keep_const) (+ k0 t20)))))";
 
-    auto unopt = ImpScmCompiler::compile(oss.str(), snap, false);
+    auto unopt = ImpScmCompiler::compile_with_flags(oss.str(), snap, kOPT_REGISTER_REUSE);
     auto opt = ImpScmCompiler::compile(oss.str(), snap, true);
 
     impulse_vm_param_binding_t pb{};
@@ -259,7 +259,7 @@ void test_overwrite_safety(const impulse_snapshot_t* snap) {
     voss << ")\n"
          << "    (collect :scalar \"vres\" (+ s1 (+ (reduce :sum v_keep) (reduce :sum vt10))))))";
 
-    auto v_unopt = ImpScmCompiler::compile(voss.str(), snap, false);
+    auto v_unopt = ImpScmCompiler::compile_with_flags(voss.str(), snap, kOPT_REGISTER_REUSE);
     auto v_opt = ImpScmCompiler::compile(voss.str(), snap, true);
 
     const int64_t vr_unopt = exec_scalar_i64(v_unopt, snap);

@@ -15,12 +15,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -410,10 +413,17 @@ struct MorselScope {
     std::string edge_var;
     int pred_reg = -1;
     uint8_t next_morsel_v = 12; // V8=src, V9=tgt, V10=edge, V11=pred, V12..V15=temps
+    uint8_t next_morsel_f = 9;  // F8=active-lane mask (MF0), F9..F15=morsel-private frontiers
     uint32_t hoisted_r_mask = 0; // Scalar R-regs hoisted before OP_WALK_MORSEL (pinned for entire morsel)
     VmProgramBuilder* hoisted_b = nullptr; // Points to outer builder before OP_WALK_MORSEL
 
-    uint8_t alloc_temp_v(uint32_t live_v_mask) {
+    uint8_t alloc_temp_v(uint32_t live_v_mask, bool reuse) {
+        if (!reuse) {
+            if (next_morsel_v > 15u) {
+                throw std::runtime_error("REGISTER_EXHAUSTION: morsel V12..V15");
+            }
+            return next_morsel_v++;
+        }
         for (int attempt = 0; attempt < 4; ++attempt) {
             uint8_t r = next_morsel_v++;
             if (next_morsel_v > 15u) next_morsel_v = 12u;
@@ -568,10 +578,278 @@ const char* cmp_op_to_str(DecimalCmpOp op) noexcept {
     return "=";
 }
 
+constexpr double kINDEX_SCAN_MAX_SELECTIVITY = 0.50;
+
+struct AttrStats {
+    bool has_min_max = false;
+    double min_val = 0.0;
+    double max_val = 0.0;
+    bool has_ndv = false;
+    double ndv = 0.0;
+};
+
+double clamp01(double v) noexcept {
+    if (std::isnan(v)) return v;
+    if (v <= 0.0) return 0.0;
+    if (v >= 1.0) return 1.0;
+    return v;
+}
+
+std::optional<AttrStats> parse_attr_stats_json(std::string_view json) noexcept {
+    const size_t len = json.size();
+    size_t pos = 0;
+    auto is_json_ws = [](char c) noexcept -> bool {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    auto skip_ws = [&]() {
+        while (pos < len && is_json_ws(json[pos])) {
+            ++pos;
+        }
+    };
+    auto skip_string = [&]() -> bool {
+        if (pos >= len || json[pos] != '"') return false;
+        ++pos;
+        while (pos < len) {
+            char c = json[pos++];
+            if (c == '\\') {
+                if (pos >= len) return false;
+                ++pos;
+            } else if (c == '"') {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    skip_ws();
+    if (pos >= len || json[pos] != '{') return std::nullopt;
+    ++pos;
+    skip_ws();
+    if (pos >= len) return std::nullopt;
+    if (json[pos] == '}') {
+        ++pos;
+        skip_ws();
+        return std::nullopt;
+    }
+
+    bool has_min = false;
+    bool has_max = false;
+    bool has_ndv = false;
+    double min_v = 0.0;
+    double max_v = 0.0;
+    double ndv_v = 0.0;
+
+    while (pos < len) {
+        skip_ws();
+        if (pos >= len || json[pos] != '"') return std::nullopt;
+        ++pos;
+        const size_t key_start = pos;
+        size_t key_end = pos;
+        bool closed = false;
+        while (pos < len) {
+            char c = json[pos++];
+            if (c == '\\') {
+                if (pos >= len) return std::nullopt;
+                ++pos;
+            } else if (c == '"') {
+                key_end = pos - 1;
+                closed = true;
+                break;
+            }
+        }
+        if (!closed) return std::nullopt;
+        const std::string_view key = json.substr(key_start, key_end - key_start);
+
+        skip_ws();
+        if (pos >= len || json[pos] != ':') return std::nullopt;
+        ++pos;
+        skip_ws();
+        if (pos >= len) return std::nullopt;
+
+        if (json[pos] == '"') {
+            if (!skip_string()) return std::nullopt;
+        } else if (json[pos] == '{' || json[pos] == '[') {
+            int depth = 0;
+            while (pos < len) {
+                char c = json[pos];
+                if (c == '"') {
+                    if (!skip_string()) return std::nullopt;
+                    continue;
+                }
+                if (c == '{' || c == '[') {
+                    ++depth;
+                    if (depth > 64) return std::nullopt;
+                } else if (c == '}' || c == ']') {
+                    --depth;
+                    ++pos;
+                    if (depth == 0) break;
+                    continue;
+                }
+                ++pos;
+            }
+            if (depth != 0) return std::nullopt;
+        } else {
+            const size_t tok_start = pos;
+            while (pos < len && json[pos] != ',' && json[pos] != '}' && json[pos] != ']' && !is_json_ws(json[pos])) {
+                ++pos;
+            }
+            if (pos == tok_start) return std::nullopt;
+            if (key == "min" || key == "max" || key == "ndv") {
+                const char first = json[tok_start];
+                bool valid_chars = (first == '-' || (first >= '0' && first <= '9'));
+                for (size_t k = tok_start; valid_chars && k < pos; ++k) {
+                    const char ch = json[k];
+                    if (!((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E')) {
+                        valid_chars = false;
+                    }
+                }
+                if (valid_chars) {
+                    std::string tok(json.substr(tok_start, pos - tok_start));
+                    char* endptr = nullptr;
+                    const double val = std::strtod(tok.c_str(), &endptr);
+                    if (endptr == tok.c_str() + tok.size() && std::isfinite(val)) {
+                        if (key == "min") {
+                            has_min = true;
+                            min_v = val;
+                        } else if (key == "max") {
+                            has_max = true;
+                            max_v = val;
+                        } else {
+                            has_ndv = true;
+                            ndv_v = val;
+                        }
+                    }
+                }
+            }
+        }
+
+        skip_ws();
+        if (pos >= len) return std::nullopt;
+        if (json[pos] == ',') {
+            ++pos;
+            skip_ws();
+            if (pos >= len || json[pos] == '}') return std::nullopt;
+            continue;
+        }
+        if (json[pos] == '}') {
+            ++pos;
+            break;
+        }
+        return std::nullopt;
+    }
+
+    skip_ws();
+    if (pos != len) return std::nullopt;
+
+    AttrStats st{};
+    if (has_min && has_max && std::isfinite(min_v) && std::isfinite(max_v) && min_v <= max_v) {
+        st.has_min_max = true;
+        st.min_val = min_v;
+        st.max_val = max_v;
+    }
+    if (has_ndv && std::isfinite(ndv_v) && ndv_v >= 1.0) {
+        st.has_ndv = true;
+        st.ndv = ndv_v;
+    }
+    if (!st.has_min_max && !st.has_ndv) return std::nullopt;
+    return st;
+}
+
+bool extract_const_numeric(const SExprPtr& expr, double& out) noexcept {
+    if (!expr) return false;
+    if (expr->kind == SExprKind::Int) {
+        out = static_cast<double>(expr->i_val);
+        return true;
+    }
+    if (expr->kind == SExprKind::Float) {
+        if (!std::isfinite(expr->f_val)) return false;
+        out = expr->f_val;
+        return true;
+    }
+    return false;
+}
+
+bool estimate_scalar_selectivity(
+    const AttrStats& st,
+    DecimalCmpOp op,
+    double rhs,
+    double& out_sel
+) noexcept {
+    if (!std::isfinite(rhs)) return false;
+    switch (op) {
+        case DecimalCmpOp::EQ:
+            if (st.has_ndv) {
+                out_sel = clamp01(1.0 / st.ndv);
+                return true;
+            }
+            if (st.has_min_max && st.min_val == st.max_val) {
+                out_sel = (rhs == st.min_val) ? 1.0 : 0.0;
+                return true;
+            }
+            return false;
+        case DecimalCmpOp::NE:
+            if (st.has_ndv) {
+                out_sel = clamp01(1.0 - 1.0 / st.ndv);
+                return true;
+            }
+            if (st.has_min_max && st.min_val == st.max_val) {
+                out_sel = (rhs != st.min_val) ? 1.0 : 0.0;
+                return true;
+            }
+            return false;
+        case DecimalCmpOp::LT:
+        case DecimalCmpOp::LE:
+            if (!st.has_min_max) return false;
+            if (st.max_val == st.min_val) {
+                out_sel = ((op == DecimalCmpOp::LT) ? (st.min_val < rhs) : (st.min_val <= rhs)) ? 1.0 : 0.0;
+                return true;
+            }
+            out_sel = clamp01((rhs - st.min_val) / (st.max_val - st.min_val));
+            return !std::isnan(out_sel);
+        case DecimalCmpOp::GT:
+        case DecimalCmpOp::GE:
+            if (!st.has_min_max) return false;
+            if (st.max_val == st.min_val) {
+                out_sel = ((op == DecimalCmpOp::GT) ? (st.min_val > rhs) : (st.min_val >= rhs)) ? 1.0 : 0.0;
+                return true;
+            }
+            out_sel = clamp01((st.max_val - rhs) / (st.max_val - st.min_val));
+            return !std::isnan(out_sel);
+    }
+    return false;
+}
+
+bool estimate_between_selectivity(
+    const AttrStats& st,
+    double lo,
+    double hi,
+    bool is_cc,
+    double& out_sel
+) noexcept {
+    if (!st.has_min_max || !std::isfinite(lo) || !std::isfinite(hi)) return false;
+    if (lo > hi) {
+        out_sel = 0.0;
+        return true;
+    }
+    if (st.max_val == st.min_val) {
+        out_sel = (st.min_val >= lo && (is_cc ? (st.min_val <= hi) : (st.min_val < hi))) ? 1.0 : 0.0;
+        return true;
+    }
+    const double c_lo = std::clamp(lo, st.min_val, st.max_val);
+    const double c_hi = std::clamp(hi, st.min_val, st.max_val);
+    out_sel = clamp01((c_hi - c_lo) / (st.max_val - st.min_val));
+    return !std::isnan(out_sel);
+}
+
 struct CompilerCtx {
     const impulse_snapshot_t* snap = nullptr;
-    bool opt = true;
+    uint64_t opt_flags = kOPT_DEFAULT;
+    uint8_t next_r = 0;
+    uint8_t next_f = 0;
+    uint8_t next_v = 0;
     VmProgramBuilder b;
+
+    bool has_opt(uint64_t f) const noexcept { return (opt_flags & f) != 0ULL; }
     uint32_t next_param_id = 0;
     uint16_t output_slot = 0;
     uint32_t pinned_r_mask = 0;
@@ -603,6 +881,20 @@ struct CompilerCtx {
             }
         }
         return false;
+    }
+
+    std::optional<AttrStats> load_attr_stats(uint16_t dom_id, uint16_t attr_id) const noexcept {
+        if (!snap) return std::nullopt;
+        const std::string key = "impulse.stats.attr." + std::to_string(dom_id) + "." + std::to_string(attr_id);
+        const uint32_t cnt = impulse_snapshot_get_metadata_count(snap);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const char* k = nullptr;
+            const char* v = nullptr;
+            if (impulse_snapshot_get_metadata_entry(snap, i, &k, &v) == IMPULSE_OK && k && v && key == k) {
+                return parse_attr_stats_json(std::string_view(v));
+            }
+        }
+        return std::nullopt;
     }
 
     VmProgramBuilder& const_builder() noexcept {
@@ -668,6 +960,10 @@ struct CompilerCtx {
     }
 
     uint8_t alloc_r() {
+        if (!has_opt(kOPT_REGISTER_REUSE)) {
+            if (next_r >= 16u) throw std::runtime_error("REGISTER_EXHAUSTION: R0..R15");
+            return next_r++;
+        }
         uint32_t live = live_r_mask();
         for (uint8_t r = 0; r < 16u; ++r) {
             if ((live & (1u << r)) == 0u) return r;
@@ -676,8 +972,16 @@ struct CompilerCtx {
     }
 
     uint8_t alloc_f() {
-        uint32_t live = live_f_mask();
         if (morsel) {
+            if (!has_opt(kOPT_REGISTER_REUSE)) {
+                if (morsel->next_morsel_f >= 16u) {
+                    throw std::runtime_error("REGISTER_EXHAUSTION: morsel F9..F15");
+                }
+                uint8_t f = morsel->next_morsel_f++;
+                mutated_f_mask = static_cast<uint16_t>(mutated_f_mask & ~(1u << f));
+                return f;
+            }
+            uint32_t live = live_f_mask();
             // Inside a morsel, F8 is reserved for MF0 (active-lane mask) and
             // validator requires morsel F-writes and FLAG_MASKED_S3 masks to be in F8..F15.
             // Prefer F9..F15 not in outer env, then any unpinned F9..F15 (outer F8..F15 are spilled/reloaded).
@@ -695,6 +999,13 @@ struct CompilerCtx {
             }
             throw std::runtime_error("REGISTER_EXHAUSTION: morsel F9..F15");
         }
+        if (!has_opt(kOPT_REGISTER_REUSE)) {
+            if (next_f >= 16u) throw std::runtime_error("REGISTER_EXHAUSTION: F0..F15");
+            uint8_t f = next_f++;
+            mutated_f_mask = static_cast<uint16_t>(mutated_f_mask & ~(1u << f));
+            return f;
+        }
+        uint32_t live = live_f_mask();
         for (uint8_t f = 0; f < 16u; ++f) {
             if ((live & (1u << f)) == 0u) {
                 mutated_f_mask = static_cast<uint16_t>(mutated_f_mask & ~(1u << f));
@@ -705,7 +1016,11 @@ struct CompilerCtx {
     }
 
     uint8_t alloc_v() {
-        if (morsel) return morsel->alloc_temp_v(live_v_mask());
+        if (morsel) return morsel->alloc_temp_v(live_v_mask(), has_opt(kOPT_REGISTER_REUSE));
+        if (!has_opt(kOPT_REGISTER_REUSE)) {
+            if (next_v >= 8u) throw std::runtime_error("REGISTER_EXHAUSTION: V0..V7");
+            return next_v++;
+        }
         uint32_t live = live_v_mask();
         for (uint8_t v = 0; v < 8u; ++v) {
             if ((live & (1u << v)) == 0u) return v;
@@ -776,6 +1091,9 @@ struct CompilerCtx {
     }
 
     uint8_t alloc_dst_r(const TypedVal* t1, const TypedVal* t2, uint32_t outer_saved_r) {
+        if (!has_opt(kOPT_REGISTER_REUSE)) {
+            return alloc_r();
+        }
         uint32_t live = live_r_mask();
         for (uint8_t r = 0; r < 16u; ++r) {
             if ((live & (1u << r)) == 0u) return r;
@@ -793,6 +1111,9 @@ struct CompilerCtx {
     }
 
     uint8_t alloc_dst_v(const TypedVal* t1, const TypedVal* t2, uint32_t outer_saved_v = 0u) {
+        if (!has_opt(kOPT_REGISTER_REUSE)) {
+            return alloc_v();
+        }
         uint32_t live = live_v_mask();
         if (morsel) {
             for (int attempt = 0; attempt < 4; ++attempt) {
@@ -2022,22 +2343,19 @@ struct CompilerCtx {
     }
 
     template <typename EnsureSrcFn>
-    TypedVal emit_simple_node_filter(
+    TypedVal emit_simple_node_filter_val(
         uint16_t dom_id,
         EnsureSrcFn&& ensure_src_f,
-        bool is_src_known_empty,
+        const AttrInfo& ai,
         const std::string& attr_name,
         const std::string& op_str,
         DecimalCmpOp cmp_op,
-        const SExprPtr& rhs_expr,
-        bool allow_index_pushdown
+        const TypedVal& rhs_val,
+        bool allow_index_pushdown,
+        bool has_rhs_num = false,
+        double rhs_num = 0.0
     ) {
         PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
-        AttrInfo ai = resolve_node_attr(dom_id, attr_name);
-        if (is_src_known_empty) {
-            return ensure_src_f();
-        }
-        TypedVal rhs_val = eval_expr(rhs_expr);
         pin_val(rhs_val);
 
         if (is_vec_bank(rhs_val.bank)) {
@@ -2055,7 +2373,17 @@ struct CompilerCtx {
             return TypedVal::frontier(dst_f, dom_id);
         }
 
-        const bool can_pushdown = allow_index_pushdown && has_range_index(dom_id, ai.attr_id);
+        bool can_pushdown =
+            allow_index_pushdown && has_opt(kOPT_INDEX_PUSHDOWN) && has_range_index(dom_id, ai.attr_id);
+        if (can_pushdown && has_opt(kOPT_COST_BASED_PLANNING) && has_rhs_num) {
+            if (auto st = load_attr_stats(dom_id, ai.attr_id)) {
+                double sel = 0.0;
+                if (estimate_scalar_selectivity(*st, cmp_op, rhs_num, sel) &&
+                    sel > kINDEX_SCAN_MAX_SELECTIVITY) {
+                    can_pushdown = false;
+                }
+            }
+        }
 
         if (ai.is_decimal() || is_decimal_bank(rhs_val.bank)) {
             uint16_t col_prec = 0;
@@ -2145,9 +2473,199 @@ struct CompilerCtx {
         return TypedVal::frontier(dst_f, dom_id);
     }
 
+    template <typename EnsureSrcFn>
+    TypedVal emit_simple_node_filter(
+        uint16_t dom_id,
+        EnsureSrcFn&& ensure_src_f,
+        bool is_src_known_empty,
+        const std::string& attr_name,
+        const std::string& op_str,
+        DecimalCmpOp cmp_op,
+        const SExprPtr& rhs_expr,
+        bool allow_index_pushdown
+    ) {
+        PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+        AttrInfo ai = resolve_node_attr(dom_id, attr_name);
+        if (is_src_known_empty) {
+            return ensure_src_f();
+        }
+        TypedVal rhs_val = eval_expr(rhs_expr);
+        double rhs_num = 0.0;
+        const bool has_rhs_num = extract_const_numeric(rhs_expr, rhs_num);
+        return emit_simple_node_filter_val(
+            dom_id, std::forward<EnsureSrcFn>(ensure_src_f), ai,
+            attr_name, op_str, cmp_op, rhs_val, allow_index_pushdown,
+            has_rhs_num, rhs_num);
+    }
+
     TypedVal eval_node_filter(const SExprPtr& e) {
         if (e->elems.size() < 3) throw std::runtime_error("PARSE_ERROR: malformed node-filter");
         PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+
+        auto match_attr_cmp_with_var = [&](const SExprPtr& pred, const std::string& lv,
+                                           std::string& out_attr, std::string& out_op, SExprPtr& out_rhs) -> bool {
+            if (!pred || pred->kind != SExprKind::List || pred->elems.size() != 3) return false;
+            DecimalCmpOp dummy = DecimalCmpOp::EQ;
+            if (!parse_cmp_op(pred->elems[0]->text, dummy)) return false;
+            const auto& lhs_form = pred->elems[1];
+            const auto& rhs_form = pred->elems[2];
+            if (lhs_form->kind == SExprKind::List && lhs_form->elems.size() == 3 &&
+                lhs_form->elems[0]->text == "attr" &&
+                (lv.empty() || lhs_form->elems[1]->text == lv) &&
+                lhs_form->elems[2]->kind == SExprKind::String) {
+                if (!lv.empty() && expr_uses_symbol(rhs_form, lv)) {
+                    return false;
+                }
+                out_attr = lhs_form->elems[2]->text;
+                out_op = pred->elems[0]->text;
+                out_rhs = rhs_form;
+                return true;
+            }
+            if (rhs_form->kind == SExprKind::List && rhs_form->elems.size() == 3 &&
+                rhs_form->elems[0]->text == "attr" &&
+                (lv.empty() || rhs_form->elems[1]->text == lv) &&
+                rhs_form->elems[2]->kind == SExprKind::String) {
+                if (!lv.empty() && expr_uses_symbol(lhs_form, lv)) {
+                    return false;
+                }
+                out_attr = rhs_form->elems[2]->text;
+                out_op = cmp_op_to_str(flip_cmp_op(dummy));
+                out_rhs = lhs_form;
+                return true;
+            }
+            return false;
+        };
+
+        // Item 5: Walk + Filter Fusion (kOPT_WALK_FILTER_FUSION).
+        // Check BEFORE eagerly evaluating e->elems[1] so we can fuse (walk :fwd|:rev "Rel" src)
+        // + simple target-node comparison into a single OP_WALK_MORSEL block.
+        if (has_opt(kOPT_WALK_FILTER_FUSION) && morsel == nullptr &&
+            e->elems[1]->kind == SExprKind::List &&
+            e->elems[1]->elems.size() == 4 &&
+            e->elems[1]->elems[0]->kind == SExprKind::Symbol &&
+            e->elems[1]->elems[0]->text == "walk" &&
+            (e->elems[1]->elems[1]->text == ":fwd" || e->elems[1]->elems[1]->text == ":rev") &&
+            e->elems[1]->elems[2]->kind == SExprKind::String) {
+
+            std::string f_attr;
+            std::string f_op_str;
+            SExprPtr f_rhs_expr;
+            bool f_simple = false;
+
+            if (e->elems.size() == 5 && e->elems[2]->kind == SExprKind::String) {
+                f_attr = e->elems[2]->text;
+                f_op_str = e->elems[3]->text;
+                f_rhs_expr = e->elems[4];
+                f_simple = true;
+            } else if (e->elems.size() == 3 && e->elems[2]->kind == SExprKind::List &&
+                       e->elems[2]->elems.size() >= 3 && e->elems[2]->elems[0]->text == "lambda") {
+                const auto& lam = e->elems[2];
+                std::string f_lv;
+                if (lam->elems[1]->kind == SExprKind::List && !lam->elems[1]->elems.empty()) {
+                    f_lv = lam->elems[1]->elems[0]->text;
+                }
+                if (match_attr_cmp_with_var(lam->elems[2], f_lv, f_attr, f_op_str, f_rhs_expr)) {
+                    f_simple = true;
+                }
+            }
+
+            if (f_simple) {
+                const auto& walk_e = e->elems[1];
+                const std::string& dir = walk_e->elems[1]->text;
+                const std::string& rel_name = walk_e->elems[2]->text;
+                const SExprPtr& src_expr = walk_e->elems[3];
+
+                RelInfo rel = resolve_rel(rel_name);
+                const bool is_rev = (dir == ":rev");
+                const uint16_t expected_src_dom = is_rev ? rel.tgt_dom : rel.src_dom;
+                const uint16_t tgt_dom = is_rev ? rel.src_dom : rel.tgt_dom;
+
+                TypedVal w_src_f = eval_expr(src_expr);
+                if (w_src_f.bank != ValBank::Frontier) {
+                    throw std::runtime_error("TYPE_MISMATCH: walk expects frontier");
+                }
+                if (w_src_f.dom_id != expected_src_dom) {
+                    throw std::runtime_error("DOMAIN_MISMATCH: walk source frontier domain mismatch on '" + rel_name + "'");
+                }
+
+                DecimalCmpOp f_cmp_op = DecimalCmpOp::EQ;
+                if (!parse_cmp_op(f_op_str, f_cmp_op)) {
+                    throw std::runtime_error("PARSE_ERROR: unsupported node-filter op '" + f_op_str + "'");
+                }
+                AttrInfo ai = resolve_node_attr(tgt_dom, f_attr);
+
+                if (w_src_f.known_empty) {
+                    uint8_t dst_f = alloc_f();
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, tgt_dom);
+                    return TypedVal::empty_frontier(dst_f, tgt_dom);
+                }
+
+                const uint32_t base_pin_f = pinned_f_mask;
+                pin_f(w_src_f);
+                TypedVal rhs_val = eval_expr(f_rhs_expr);
+                pin_val(rhs_val);
+
+                bool can_fuse = !ai.is_decimal() &&
+                                !is_decimal_bank(rhs_val.bank) &&
+                                !is_vec_bank(rhs_val.bank) &&
+                                is_numeric_attr(ai);
+                if (can_fuse) {
+                    ValBank col_bank = attr_type_to_vec_bank(ai);
+                    can_fuse = (is_int_bank(col_bank) && is_int_bank(rhs_val.bank)) ||
+                               (is_float_bank(col_bank) && is_float_bank(rhs_val.bank));
+                }
+                if (can_fuse) {
+                    const bool dst_f_avail = has_opt(kOPT_REGISTER_REUSE)
+                        ? ((live_f_mask() & 0x00FFu) != 0x00FFu)
+                        : (next_f < 8u);
+                    can_fuse = (w_src_f.reg < 8u) && dst_f_avail && ((live_v_mask() & 0xFF00u) == 0u);
+                }
+
+                if (can_fuse) {
+                    const uint8_t dst_f = alloc_f();
+                    b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, dst_f, 0, 0, 0, 0, tgt_dom);
+
+                    const uint16_t outer_live_high_f = static_cast<uint16_t>(live_f_mask() & 0xFF00u);
+                    for (uint8_t f = 8u; f < 16u; ++f) {
+                        if ((outer_live_high_f & (1u << f)) != 0u) {
+                            b.emit_u16(Opcode::OP_SPILL, 1u, 0, 0, f, 0, 0, static_cast<uint16_t>(f - 8u), 0);
+                        }
+                    }
+
+                    const uint8_t w_sub = is_rev ? subop::kWALK_MORSEL_REV : subop::kWALK_MORSEL_FWD;
+                    // OP_WALK_MORSEL always populates V8=edge.src (rel.src_dom) and V9=edge.tgt (rel.tgt_dom).
+                    // For :fwd the walked-to node is V9; for :rev the walked-to node is V8.
+                    const uint8_t tgt_v = is_rev ? 8u : 9u;
+                    const uint16_t body_len = 5u;
+                    b.emit_u16(Opcode::OP_WALK_MORSEL, w_sub, 0, 0, w_src_f.reg, 0, 0, rel.rel_id, body_len);
+                    b.emit_u16(Opcode::OP_GATHER_NODE_ATTR, subop::kGATHER_NODE_ATTR_VEC, 0, 12, tgt_v, 0, 0, tgt_dom, ai.attr_id);
+                    b.emit(Opcode::OP_VEC_CMP, cmp_op_to_vec_cmp_subop(f_cmp_op), FLAG_SCALAR_RHS, 13, 12, rhs_val.reg, 0, 0);
+                    b.emit(Opcode::OP_SET_CONVERT, subop::kSET_CONVERT_B2F, 0, 9, 13, 0, 0, 0);
+                    b.emit_u16(Opcode::OP_MORSEL_COMMIT, subop::kMORSEL_COMMIT_YIELD_FRONTIER, FLAG_MASKED_S3, dst_f, tgt_v, 0, 9, tgt_dom, 0);
+                    b.emit_u16(Opcode::OP_MORSEL_END, 0, 0, 0, 0, 0, 0, rel.rel_id, body_len);
+
+                    for (uint8_t f = 8u; f < 16u; ++f) {
+                        if ((outer_live_high_f & (1u << f)) != 0u) {
+                            b.emit_u16(Opcode::OP_RELOAD, 1u, 0, f, 0, 0, 0, static_cast<uint16_t>(f - 8u), 0);
+                        }
+                    }
+                    return TypedVal::frontier(dst_f, tgt_dom);
+                }
+
+                // Fallback cleanly: emit unfused OP_WALK + emit_simple_node_filter_val without re-evaluating src/rhs.
+                const uint8_t wsub = is_rev ? subop::kWALK_REV : subop::kWALK_FWD;
+                const uint8_t f_mid = alloc_f();
+                b.emit_u16(Opcode::OP_WALK, wsub, 0, f_mid, w_src_f.reg, 0, 0, rel.rel_id, 0);
+                TypedVal mid_f = TypedVal::frontier(f_mid, tgt_dom);
+                pinned_f_mask = base_pin_f;
+                pin_val(rhs_val);
+                pin_f(mid_f);
+                auto get_mid_f = [&]() -> TypedVal& { return mid_f; };
+                return emit_simple_node_filter_val(
+                    tgt_dom, get_mid_f, ai, f_attr, f_op_str, f_cmp_op, rhs_val,
+                    /*allow_index_pushdown=*/false);
+            }
+        }
 
         // Detect inline (domain-all "Dom") so index-scan pushdown avoids emitting a dead OP_INIT_DOMAIN_SPAN.
         bool inline_domain_all =
@@ -2195,36 +2713,7 @@ struct CompilerCtx {
         bool fast_path = false;
 
         auto match_attr_cmp = [&](const SExprPtr& pred, std::string& out_attr, std::string& out_op, SExprPtr& out_rhs) -> bool {
-            if (!pred || pred->kind != SExprKind::List || pred->elems.size() != 3) return false;
-            DecimalCmpOp dummy = DecimalCmpOp::EQ;
-            if (!parse_cmp_op(pred->elems[0]->text, dummy)) return false;
-            const auto& lhs_form = pred->elems[1];
-            const auto& rhs_form = pred->elems[2];
-            if (lhs_form->kind == SExprKind::List && lhs_form->elems.size() == 3 &&
-                lhs_form->elems[0]->text == "attr" &&
-                (lam_var.empty() || lhs_form->elems[1]->text == lam_var) &&
-                lhs_form->elems[2]->kind == SExprKind::String) {
-                if (!lam_var.empty() && expr_uses_symbol(rhs_form, lam_var)) {
-                    return false;
-                }
-                out_attr = lhs_form->elems[2]->text;
-                out_op = pred->elems[0]->text;
-                out_rhs = rhs_form;
-                return true;
-            }
-            if (rhs_form->kind == SExprKind::List && rhs_form->elems.size() == 3 &&
-                rhs_form->elems[0]->text == "attr" &&
-                (lam_var.empty() || rhs_form->elems[1]->text == lam_var) &&
-                rhs_form->elems[2]->kind == SExprKind::String) {
-                if (!lam_var.empty() && expr_uses_symbol(lhs_form, lam_var)) {
-                    return false;
-                }
-                out_attr = rhs_form->elems[2]->text;
-                out_op = cmp_op_to_str(flip_cmp_op(dummy));
-                out_rhs = lhs_form;
-                return true;
-            }
-            return false;
+            return match_attr_cmp_with_var(pred, lam_var, out_attr, out_op, out_rhs);
         };
 
         if (e->elems.size() == 5 && e->elems[2]->kind == SExprKind::String) {
@@ -2242,7 +2731,7 @@ struct CompilerCtx {
 
             if (match_attr_cmp(lam_body, attr_name, op_str, rhs_expr)) {
                 fast_path = true;
-            } else if (opt && !(src_materialized && src_f.known_empty) &&
+            } else if (has_opt(kOPT_CONJUNCTIVE_SPLIT) && !(src_materialized && src_f.known_empty) &&
                        lam_body && lam_body->kind == SExprKind::List && lam_body->elems.size() >= 3 &&
                        lam_body->elems[0]->kind == SExprKind::Symbol && lam_body->elems[0]->text == "and") {
                 std::vector<SExprPtr> conjuncts;
@@ -2255,6 +2744,7 @@ struct CompilerCtx {
                         DecimalCmpOp cmp_op = DecimalCmpOp::EQ;
                         SExprPtr rhs_expr;
                         SExprPtr orig_expr;
+                        double sort_sel = kINDEX_SCAN_MAX_SELECTIVITY;
                     };
                     struct IndexPlan {
                         bool is_between = false;
@@ -2269,6 +2759,7 @@ struct CompilerCtx {
                         DecimalCmpOp cmp_op = DecimalCmpOp::EQ;
                         SExprPtr rhs_expr;
                         SExprPtr orig_expr;
+                        double sort_sel = kINDEX_SCAN_MAX_SELECTIVITY;
                     };
 
                     const size_t m = conjuncts.size();
@@ -2295,8 +2786,8 @@ struct CompilerCtx {
                         std::vector<uint8_t> consumed(m, 0u);
                         std::vector<IndexPlan> index_plans;
 
-                        // Step A — Identify indexed plans (only when is_domain_all is true)
-                        if (is_domain_all) {
+                        // Step A — Identify indexed plans (only when is_domain_all and kOPT_INDEX_PUSHDOWN)
+                        if (is_domain_all && has_opt(kOPT_INDEX_PUSHDOWN)) {
                             // A1: Pair indexed BETWEEN ranges
                             for (size_t i = 0; i < m; ++i) {
                                 if (consumed[i] || !simple[i].valid) continue;
@@ -2308,17 +2799,35 @@ struct CompilerCtx {
                                             simple[j].attr == simple[i].attr &&
                                             (simple[j].cmp_op == DecimalCmpOp::LE ||
                                              simple[j].cmp_op == DecimalCmpOp::LT)) {
+                                            const bool is_cc = (simple[j].cmp_op == DecimalCmpOp::LE);
+                                            double sort_sel = kINDEX_SCAN_MAX_SELECTIVITY;
+                                            if (has_opt(kOPT_COST_BASED_PLANNING)) {
+                                                double lo_num = 0.0, hi_num = 0.0;
+                                                if (extract_const_numeric(simple[i].rhs_expr, lo_num) &&
+                                                    extract_const_numeric(simple[j].rhs_expr, hi_num)) {
+                                                    if (auto st = load_attr_stats(dom_id, ai.attr_id)) {
+                                                        double sel = 0.0;
+                                                        if (estimate_between_selectivity(*st, lo_num, hi_num, is_cc, sel)) {
+                                                            if (sel > kINDEX_SCAN_MAX_SELECTIVITY) {
+                                                                continue;
+                                                            }
+                                                            sort_sel = sel;
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             consumed[i] = 1u;
                                             consumed[j] = 1u;
                                             IndexPlan plan{};
                                             plan.is_between = true;
                                             plan.attr = simple[i].attr;
                                             plan.ai = ai;
-                                            plan.is_cc = (simple[j].cmp_op == DecimalCmpOp::LE);
+                                            plan.is_cc = is_cc;
                                             plan.lo_expr = simple[i].rhs_expr;
                                             plan.hi_expr = simple[j].rhs_expr;
                                             plan.orig_i = simple[i].orig_expr;
                                             plan.orig_j = simple[j].orig_expr;
+                                            plan.sort_sel = sort_sel;
                                             index_plans.push_back(std::move(plan));
                                             break;
                                         }
@@ -2329,17 +2838,35 @@ struct CompilerCtx {
                                         if (!consumed[j] && simple[j].valid &&
                                             simple[j].attr == simple[i].attr &&
                                             simple[j].cmp_op == DecimalCmpOp::GE) {
+                                            const bool is_cc = (simple[i].cmp_op == DecimalCmpOp::LE);
+                                            double sort_sel = kINDEX_SCAN_MAX_SELECTIVITY;
+                                            if (has_opt(kOPT_COST_BASED_PLANNING)) {
+                                                double lo_num = 0.0, hi_num = 0.0;
+                                                if (extract_const_numeric(simple[j].rhs_expr, lo_num) &&
+                                                    extract_const_numeric(simple[i].rhs_expr, hi_num)) {
+                                                    if (auto st = load_attr_stats(dom_id, ai.attr_id)) {
+                                                        double sel = 0.0;
+                                                        if (estimate_between_selectivity(*st, lo_num, hi_num, is_cc, sel)) {
+                                                            if (sel > kINDEX_SCAN_MAX_SELECTIVITY) {
+                                                                continue;
+                                                            }
+                                                            sort_sel = sel;
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             consumed[i] = 1u;
                                             consumed[j] = 1u;
                                             IndexPlan plan{};
                                             plan.is_between = true;
                                             plan.attr = simple[i].attr;
                                             plan.ai = ai;
-                                            plan.is_cc = (simple[i].cmp_op == DecimalCmpOp::LE);
+                                            plan.is_cc = is_cc;
                                             plan.lo_expr = simple[j].rhs_expr;
                                             plan.hi_expr = simple[i].rhs_expr;
                                             plan.orig_i = simple[i].orig_expr;
                                             plan.orig_j = simple[j].orig_expr;
+                                            plan.sort_sel = sort_sel;
                                             index_plans.push_back(std::move(plan));
                                             break;
                                         }
@@ -2352,6 +2879,21 @@ struct CompilerCtx {
                                 if (consumed[i] || !simple[i].valid || simple[i].cmp_op == DecimalCmpOp::NE) continue;
                                 AttrInfo ai = resolve_node_attr(dom_id, simple[i].attr);
                                 if (is_numeric_attr(ai) && has_range_index(dom_id, ai.attr_id)) {
+                                    double sort_sel = kINDEX_SCAN_MAX_SELECTIVITY;
+                                    if (has_opt(kOPT_COST_BASED_PLANNING)) {
+                                        double rhs_num = 0.0;
+                                        if (extract_const_numeric(simple[i].rhs_expr, rhs_num)) {
+                                            if (auto st = load_attr_stats(dom_id, ai.attr_id)) {
+                                                double sel = 0.0;
+                                                if (estimate_scalar_selectivity(*st, simple[i].cmp_op, rhs_num, sel)) {
+                                                    if (sel > kINDEX_SCAN_MAX_SELECTIVITY) {
+                                                        continue;
+                                                    }
+                                                    sort_sel = sel;
+                                                }
+                                            }
+                                        }
+                                    }
                                     consumed[i] = 1u;
                                     IndexPlan plan{};
                                     plan.is_between = false;
@@ -2361,6 +2903,7 @@ struct CompilerCtx {
                                     plan.cmp_op = simple[i].cmp_op;
                                     plan.rhs_expr = simple[i].rhs_expr;
                                     plan.orig_expr = simple[i].orig_expr;
+                                    plan.sort_sel = sort_sel;
                                     index_plans.push_back(std::move(plan));
                                 }
                             }
@@ -2372,10 +2915,20 @@ struct CompilerCtx {
                         for (size_t i = 0; i < m; ++i) {
                             if (consumed[i]) continue;
                             if (simple[i].valid) {
-                                residual_simple.push_back(simple[i]);
+                                SimpleCmp sc = simple[i];
+                                sc.sort_sel = kINDEX_SCAN_MAX_SELECTIVITY;
+                                residual_simple.push_back(std::move(sc));
                             } else {
                                 residual_general.push_back(conjuncts[i]);
                             }
+                        }
+
+                        if (has_opt(kOPT_COST_BASED_PLANNING)) {
+                            std::stable_sort(
+                                index_plans.begin(), index_plans.end(),
+                                [](const IndexPlan& a, const IndexPlan& b) {
+                                    return a.sort_sel < b.sort_sel;
+                                });
                         }
 
                         // Step C — Emit frontiers & intersect
@@ -2442,6 +2995,25 @@ struct CompilerCtx {
                         }
 
                         // C3: Emit residual_simple sequentially via OP_NODE_FILTER
+                        if (has_opt(kOPT_COST_BASED_PLANNING) && residual_simple.size() > 1u && !cur_f.known_empty) {
+                            for (auto& sc : residual_simple) {
+                                double rhs_num = 0.0;
+                                if (extract_const_numeric(sc.rhs_expr, rhs_num)) {
+                                    AttrInfo ai = resolve_node_attr(dom_id, sc.attr);
+                                    if (auto st = load_attr_stats(dom_id, ai.attr_id)) {
+                                        double sel = 0.0;
+                                        if (estimate_scalar_selectivity(*st, sc.cmp_op, rhs_num, sel)) {
+                                            sc.sort_sel = sel;
+                                        }
+                                    }
+                                }
+                            }
+                            std::stable_sort(
+                                residual_simple.begin(), residual_simple.end(),
+                                [](const SimpleCmp& a, const SimpleCmp& b) {
+                                    return a.sort_sel < b.sort_sel;
+                                });
+                        }
                         for (const auto& sc : residual_simple) {
                             if (cur_f.known_empty) return cur_f;
                             PinGuard step_pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
@@ -2581,7 +3153,7 @@ struct CompilerCtx {
         return emit_simple_node_filter(
             dom_id, ensure_src_f, src_materialized && src_f.known_empty,
             attr_name, op_str, cmp_op, rhs_expr,
-            /*allow_index_pushdown=*/(opt && is_domain_all));
+            /*allow_index_pushdown=*/(has_opt(kOPT_INDEX_PUSHDOWN) && is_domain_all));
     }
 
     TypedVal eval_edge_stream(const SExprPtr& e) {
@@ -2707,8 +3279,8 @@ struct CompilerCtx {
                     uint8_t idx_reg = (idx_sym == tgt_var) ? 9u : 8u;
                     uint8_t flags = (morsel->pred_reg >= 0) ? FLAG_MASKED_S3 : 0u;
                     uint8_t pred_r = (morsel->pred_reg >= 0) ? static_cast<uint8_t>(morsel->pred_reg) : 0u;
-                    b.emit(Opcode::OP_MORSEL_COMMIT, subop::kMORSEL_COMMIT_YIELD_FRONTIER,
-                           flags, out_f.reg, idx_reg, 0, pred_r, 0);
+                    b.emit_u16(Opcode::OP_MORSEL_COMMIT, subop::kMORSEL_COMMIT_YIELD_FRONTIER,
+                               flags, out_f.reg, idx_reg, 0, pred_r, out_f.dom_id, 0);
                     result = TypedVal::frontier(out_f.reg, out_f.dom_id);
                 } else {
                     result = eval_expr(stmt);
@@ -2865,21 +3437,25 @@ struct CompilerCtx {
                     }
                     TypedVal v = eval_expr(bind->elems[1]);
                     const std::string& bname = bind->elems[0]->text;
-                    if (is_used_after_bind(bname, i)) {
-                        env[bname] = v;
-                        if (std::find(local_names.begin(), local_names.end(), bname) == local_names.end()) {
-                            local_names.push_back(bname);
+                    if (has_opt(kOPT_REGISTER_REUSE)) {
+                        if (is_used_after_bind(bname, i)) {
+                            env[bname] = v;
+                            if (std::find(local_names.begin(), local_names.end(), bname) == local_names.end()) {
+                                local_names.push_back(bname);
+                            }
+                        } else {
+                            env.erase(bname);
+                            auto it = std::find(local_names.begin(), local_names.end(), bname);
+                            if (it != local_names.end()) local_names.erase(it);
                         }
+                        prune_dead_locals([&](const std::string& s) { return is_used_after_bind(s, i); });
                     } else {
-                        env.erase(bname);
-                        auto it = std::find(local_names.begin(), local_names.end(), bname);
-                        if (it != local_names.end()) local_names.erase(it);
+                        env[bname] = v;
                     }
-                    prune_dead_locals([&](const std::string& s) { return is_used_after_bind(s, i); });
                 }
                 for (size_t i = 2; i < e->elems.size(); ++i) {
                     last = eval_expr(e->elems[i]);
-                    if (i + 1 < e->elems.size()) {
+                    if (has_opt(kOPT_REGISTER_REUSE) && i + 1 < e->elems.size()) {
                         prune_dead_locals([&](const std::string& s) { return is_used_after_body(s, i); });
                     }
                 }
@@ -5332,6 +5908,14 @@ ImpScmCompileResult ImpScmCompiler::compile(
     const impulse_snapshot_t* snapshot,
     bool enable_optimizations
 ) {
+    return compile_with_flags(source, snapshot, enable_optimizations ? kOPT_DEFAULT : kOPT_NONE);
+}
+
+ImpScmCompileResult ImpScmCompiler::compile_with_flags(
+    const std::string& source,
+    const impulse_snapshot_t* snapshot,
+    uint64_t opt_flags
+) {
     Parser p{source, 0};
     SExprPtr root = p.parse_one();
     if (!root || root->kind != SExprKind::List || root->elems.empty() || root->elems[0]->kind != SExprKind::Symbol) {
@@ -5344,7 +5928,7 @@ ImpScmCompileResult ImpScmCompiler::compile(
 
     CompilerCtx ctx;
     ctx.snap = snapshot;
-    ctx.opt = enable_optimizations;
+    ctx.opt_flags = opt_flags;
 
     for (size_t i = 1; i < root->elems.size(); ++i) {
         const auto& form = root->elems[i];
@@ -5417,15 +6001,19 @@ ImpScmCompileResult ImpScmCompiler::compile(
         }
     }
 
-    if (!enable_optimizations) {
+    if (opt_flags == kOPT_NONE) {
         ctx.b.emit(Opcode::OP_NOP, 0, 0, 0, 0, 0, 0, 0);
     }
     ctx.b.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
 
-    if (enable_optimizations) {
+    if (ctx.has_opt(kOPT_CSE_PEEPHOLE) || ctx.has_opt(kOPT_DCE)) {
         std::vector<uint64_t> pruned = ctx.b.words();
-        deduplicate_straight_line(pruned);
-        eliminate_dead_code(pruned);
+        if (ctx.has_opt(kOPT_CSE_PEEPHOLE)) {
+            deduplicate_straight_line(pruned);
+        }
+        if (ctx.has_opt(kOPT_DCE)) {
+            eliminate_dead_code(pruned);
+        }
         ctx.b.replace_words(std::move(pruned));
     }
 
@@ -5447,10 +6035,10 @@ ImpScmCompileResult ImpScmCompiler::compile(
 
 } // namespace impulse::compiler
 
-extern "C" IMPULSE_API int impulse_compile_impscm(
+extern "C" IMPULSE_API int impulse_compile_impscm_flags(
     const char* impscm_src,
     const impulse_snapshot_t* snapshot,
-    int opt_level,
+    uint64_t opt_flags,
     uint8_t** out_impb,
     size_t* out_len,
     char* err_buf,
@@ -5460,7 +6048,7 @@ extern "C" IMPULSE_API int impulse_compile_impscm(
     *out_impb = nullptr;
     *out_len = 0;
     try {
-        auto res = impulse::compiler::ImpScmCompiler::compile(impscm_src, snapshot, opt_level != 0);
+        auto res = impulse::compiler::ImpScmCompiler::compile_with_flags(impscm_src, snapshot, opt_flags);
         auto* buf = static_cast<uint8_t*>(std::malloc(res.impb_bytes.size()));
         if (!buf) return -2;
         std::memcpy(buf, res.impb_bytes.data(), res.impb_bytes.size());
@@ -5473,6 +6061,26 @@ extern "C" IMPULSE_API int impulse_compile_impscm(
         }
         return 1;
     }
+}
+
+extern "C" IMPULSE_API int impulse_compile_impscm(
+    const char* impscm_src,
+    const impulse_snapshot_t* snapshot,
+    int opt_level,
+    uint8_t** out_impb,
+    size_t* out_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    return impulse_compile_impscm_flags(
+        impscm_src,
+        snapshot,
+        opt_level != 0 ? IMPULSE_OPT_DEFAULT : IMPULSE_OPT_NONE,
+        out_impb,
+        out_len,
+        err_buf,
+        err_cap
+    );
 }
 
 extern "C" IMPULSE_API void impulse_vm_free_bytes(uint8_t* ptr) {

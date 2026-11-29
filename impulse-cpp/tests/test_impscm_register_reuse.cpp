@@ -164,8 +164,8 @@ void test_deep_frontier_chain(const impulse_snapshot_t* snap) {
     }
     oss << ") (collect :frontier-ids \"out\" f26)))";
 
-    for (bool opt : {false, true}) {
-        auto compiled = ImpScmCompiler::compile(oss.str(), snap, opt);
+    for (uint64_t flags : {kOPT_REGISTER_REUSE, kOPT_DEFAULT}) {
+        auto compiled = ImpScmCompiler::compile_with_flags(oss.str(), snap, flags);
         auto ids = exec_vec_i64(compiled, snap);
         CHECK(ids.size() == 1 && ids[0] == 2LL);
     }
@@ -233,8 +233,8 @@ void test_deep_vector_chain(const impulse_snapshot_t* snap) {
     }
     oss << ") (collect :vec \"vout\" v26)))";
 
-    for (bool opt : {false, true}) {
-        auto compiled = ImpScmCompiler::compile(oss.str(), snap, opt);
+    for (uint64_t flags : {kOPT_REGISTER_REUSE, kOPT_DEFAULT}) {
+        auto compiled = ImpScmCompiler::compile_with_flags(oss.str(), snap, flags);
         auto out = exec_vec_i64(compiled, snap);
         CHECK(out.size() == 4);
         CHECK(out[0] == 3600LL && out[1] == 4600LL && out[2] == 5600LL && out[3] == 6600LL);
@@ -440,8 +440,8 @@ void test_morsel_outer_f11_preservation(const impulse_snapshot_t* snap) {
         "                  (+ (+ (cardinality f7) (cardinality f9))\n"
         "                     (+ (cardinality f10) (cardinality f11))))))))))";
 
-    for (bool opt : {false, true}) {
-        auto compiled = ImpScmCompiler::compile(src, snap, opt);
+    for (uint64_t flags : {kOPT_REGISTER_REUSE, kOPT_DEFAULT}) {
+        auto compiled = ImpScmCompiler::compile_with_flags(src, snap, flags);
         // c8(1) + sum(acc)=4 + 9*1 + card(f11)=3 => 17
         CHECK(exec_scalar_i64(compiled, snap) == 17LL);
     }
