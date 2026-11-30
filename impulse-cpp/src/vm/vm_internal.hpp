@@ -253,7 +253,12 @@ struct VmFrontier {
     inline bool contains_1bit(uint32_t u) const noexcept {
         if (tier == kTierEmpty) return false;
         if (tier == kTierAllSpan) return static_cast<uint64_t>(u) < domain_card;
-        if (node_count == 0u || nodes == nullptr) return false;
+        if (node_count == 0u) return false;
+        if (nodes == nullptr && dense_bits != nullptr) {
+            uint32_t wi = u >> 6;
+            return wi < dense_words && ((dense_bits[wi] >> (u & 63u)) & 1ULL) != 0ULL;
+        }
+        if (nodes == nullptr) return false;
         return std::binary_search(nodes, nodes + node_count, u);
     }
 
@@ -271,6 +276,23 @@ struct VmFrontier {
             for (uint32_t i = 0; i < n; ++i) buf[i] = i;
             *out_ptr = buf;
             *out_len = n;
+            return true;
+        }
+        if (nodes == nullptr && dense_bits != nullptr && node_count > 0u) {
+            uint32_t* buf = arena.alloc_array<uint32_t>(node_count, 8);
+            if (!buf) return false;
+            uint32_t k = 0u;
+            for (uint32_t wi = 0u; wi < dense_words; ++wi) {
+                uint64_t word = dense_bits[wi];
+                uint32_t base = wi << 6;
+                while (word != 0ULL) {
+                    uint32_t b = static_cast<uint32_t>(std::countr_zero(word));
+                    buf[k++] = base + b;
+                    word &= (word - 1ULL);
+                }
+            }
+            *out_ptr = buf;
+            *out_len = k;
             return true;
         }
         *out_ptr = nodes;
@@ -354,6 +376,13 @@ struct VmFrontier {
                 if (!dst) return false;
                 std::memcpy(dst, src.nodes, static_cast<size_t>(src.node_count) * sizeof(uint32_t));
                 nodes = dst;
+            } else if (src.node_count > 0 && src.dense_bits != nullptr && src.dense_words > 0u) {
+                uint64_t* dst_b = arena.alloc_array<uint64_t>(src.dense_words, 64);
+                if (!dst_b) return false;
+                std::memcpy(dst_b, src.dense_bits, static_cast<size_t>(src.dense_words) * sizeof(uint64_t));
+                dense_bits = dst_b;
+                dense_words = src.dense_words;
+                nodes = nullptr;
             } else {
                 nodes = nullptr;
             }

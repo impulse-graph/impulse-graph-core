@@ -1041,6 +1041,18 @@ std::string run_fixture_json(const std::string& profile,
                         if (u > 0) oss << ',';
                         oss << u;
                     }
+                } else if (f.nodes == nullptr && f.dense_bits != nullptr) {
+                    bool first = true;
+                    for (uint32_t wi = 0u; wi < f.dense_words; ++wi) {
+                        uint64_t word = f.dense_bits[wi];
+                        uint64_t base = static_cast<uint64_t>(wi) << 6;
+                        while (word != 0ULL) {
+                            if (!first) oss << ',';
+                            first = false;
+                            oss << (base + static_cast<uint64_t>(std::countr_zero(word)));
+                            word &= (word - 1ULL);
+                        }
+                    }
                 } else {
                     for (uint32_t k = 0; k < f.node_count; ++k) {
                         if (k > 0) oss << ',';

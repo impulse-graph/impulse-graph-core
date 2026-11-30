@@ -176,7 +176,13 @@ IMPULSE_VM_NOINLINE inline void p1_load_frontier_ids(impulse_vm_workspace_t& ws,
             ws.state.pc += 1u;
             return;
         }
-        size_t max_merged = static_cast<size_t>(existing.node_count) + static_cast<size_t>(in_uniq);
+        const uint32_t* ex_nodes = nullptr;
+        uint32_t ex_count = 0u;
+        if (!existing.materialize_1bit(ws.arena, &ex_nodes, &ex_count)) {
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            return;
+        }
+        size_t max_merged = static_cast<size_t>(ex_count) + static_cast<size_t>(in_uniq);
         if (max_merged > UINT32_MAX) {
             ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
             return;
@@ -187,17 +193,17 @@ IMPULSE_VM_NOINLINE inline void p1_load_frontier_ids(impulse_vm_workspace_t& ws,
             return;
         }
         uint32_t i = 0, j = 0, k = 0;
-        while (i < existing.node_count && j < in_uniq) {
-            if (existing.nodes[i] < incoming[j]) {
-                merged[k++] = existing.nodes[i++];
-            } else if (incoming[j] < existing.nodes[i]) {
+        while (i < ex_count && j < in_uniq) {
+            if (ex_nodes[i] < incoming[j]) {
+                merged[k++] = ex_nodes[i++];
+            } else if (incoming[j] < ex_nodes[i]) {
                 merged[k++] = incoming[j++];
             } else {
-                merged[k++] = existing.nodes[i++];
+                merged[k++] = ex_nodes[i++];
                 ++j;
             }
         }
-        while (i < existing.node_count) merged[k++] = existing.nodes[i++];
+        while (i < ex_count) merged[k++] = ex_nodes[i++];
         while (j < in_uniq) merged[k++] = incoming[j++];
 
         if (!ws.f_regs[dst].init_from_sorted_ids(ws.arena, dom_id, dom_card, merged, k, ws.geometry, true)) {
