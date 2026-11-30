@@ -685,8 +685,10 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                     mask_cnt = 0u;
                 } else if (active_mask->tier != kTierAllSpan) {
                     use_sparse_mask = true;
-                    mask_ids = active_mask->nodes;
-                    mask_cnt = active_mask->node_count;
+                    if (!active_mask->materialize_1bit(ws.arena, &mask_ids, &mask_cnt)) {
+                        ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        break;
+                    }
                 }
             }
             auto for_each_lane = [&](auto&& fn) noexcept {

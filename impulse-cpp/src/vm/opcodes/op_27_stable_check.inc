@@ -17,15 +17,42 @@ VM_OP_CASE(STABLE_CHECK) {
             if (fa.tier == kTierAllSpan && fb.tier == kTierAllSpan) {
                 eq = (fa.domain_card == fb.domain_card);
             } else if (fa.tier == kTierAllSpan) {
-                eq = (static_cast<uint64_t>(fb.node_count) == fa.domain_card) &&
-                     (fb.node_count == 0u || static_cast<uint64_t>(fb.nodes[fb.node_count - 1u]) < fa.domain_card);
+                if (static_cast<uint64_t>(fb.node_count) != fa.domain_card) {
+                    eq = false;
+                } else if (fb.node_count == 0u) {
+                    eq = true;
+                } else if (fb.nodes != nullptr) {
+                    eq = static_cast<uint64_t>(fb.nodes[fb.node_count - 1u]) < fa.domain_card;
+                } else {
+                    const uint32_t* bp = nullptr; uint32_t bl = 0u;
+                    if (!fb.materialize_1bit(ws.arena, &bp, &bl)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+                    eq = (bl == 0u || static_cast<uint64_t>(bp[bl - 1u]) < fa.domain_card);
+                }
             } else if (fb.tier == kTierAllSpan) {
-                eq = (static_cast<uint64_t>(fa.node_count) == fb.domain_card) &&
-                     (fa.node_count == 0u || static_cast<uint64_t>(fa.nodes[fa.node_count - 1u]) < fb.domain_card);
+                if (static_cast<uint64_t>(fa.node_count) != fb.domain_card) {
+                    eq = false;
+                } else if (fa.node_count == 0u) {
+                    eq = true;
+                } else if (fa.nodes != nullptr) {
+                    eq = static_cast<uint64_t>(fa.nodes[fa.node_count - 1u]) < fb.domain_card;
+                } else {
+                    const uint32_t* ap = nullptr; uint32_t al = 0u;
+                    if (!fa.materialize_1bit(ws.arena, &ap, &al)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+                    eq = (al == 0u || static_cast<uint64_t>(ap[al - 1u]) < fb.domain_card);
+                }
+            } else if (fa.node_count != fb.node_count) {
+                eq = false;
+            } else if (fa.node_count == 0u) {
+                eq = true;
+            } else if (fa.nodes == nullptr && fb.nodes == nullptr && fa.dense_bits != nullptr && fb.dense_bits != nullptr && fa.dense_words == fb.dense_words) {
+                eq = (std::memcmp(fa.dense_bits, fb.dense_bits, static_cast<size_t>(fa.dense_words) * sizeof(uint64_t)) == 0);
             } else {
-                eq = (fa.node_count == fb.node_count) &&
-                     (fa.node_count == 0u ||
-                      std::memcmp(fa.nodes, fb.nodes, static_cast<size_t>(fa.node_count) * sizeof(uint32_t)) == 0);
+                const uint32_t* ap = nullptr; uint32_t al = 0u;
+                const uint32_t* bp = nullptr; uint32_t bl = 0u;
+                if (!fa.materialize_1bit(ws.arena, &ap, &al) || !fb.materialize_1bit(ws.arena, &bp, &bl)) {
+                    ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
+                }
+                eq = (al == bl) && (al == 0u || std::memcmp(ap, bp, static_cast<size_t>(al) * sizeof(uint32_t)) == 0);
             }
         } else {
             if (fa.alloc_width != fb.alloc_width) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }

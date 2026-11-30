@@ -153,7 +153,7 @@ VM_OP_CASE(WALK) {
         VM_DISPATCH();
     }
 
-    // Fast dense bitset + flat-queue BFS path for forward walks (subops 0, 3, 4, 7)
+    // Fast level-synchronous dense bitset BFS path for forward walks (subops 0, 3, 4, 7)
     // when target domain fits in <= 4M nodes; rewinds arena & falls back to sparse path on tight arena.
     if ((subop == 0u || subop == 3u || subop == 4u || subop == 7u) &&
         out_card > 0ULL && out_card <= (1ULL << 22)) {
@@ -161,9 +161,11 @@ VM_OP_CASE(WALK) {
         const size_t n_words = (static_cast<size_t>(n_out) + 63u) >> 6;
         const size_t saved_mark = ws.arena.pos;
         uint64_t* vis_bits = ws.arena.alloc_array<uint64_t>(n_words, 64);
+        const size_t after_vis_mark = ws.arena.pos;
         uint64_t* excl_bits = (s_excl_len > 0u) ? ws.arena.alloc_array<uint64_t>(n_words, 64) : nullptr;
-        uint32_t* queue = (subop != 0u) ? ws.arena.alloc_array<uint32_t>(n_out, 64) : nullptr;
-        if (vis_bits && (s_excl_len == 0u || excl_bits) && (subop == 0u || queue)) {
+        uint64_t* cur_bits = (subop != 0u) ? ws.arena.alloc_array<uint64_t>(n_words, 64) : nullptr;
+        uint64_t* next_bits = (subop != 0u) ? ws.arena.alloc_array<uint64_t>(n_words, 64) : nullptr;
+        if (vis_bits && (s_excl_len == 0u || excl_bits) && (subop == 0u || (cur_bits && next_bits))) {
             std::memset(vis_bits, 0, n_words * sizeof(uint64_t));
             if (excl_bits) {
                 std::memset(excl_bits, 0, n_words * sizeof(uint64_t));
@@ -180,6 +182,73 @@ VM_OP_CASE(WALK) {
             bool st_flag = ws.flag_st();
             uint32_t vis_cnt = 0u;
 
+            auto expand_bitset_level = [&](size_t min_w, size_t max_w) {
+                if (fast32_mmap) {
+                    for (size_t w = min_w; w <= max_w; ++w) {
+                        uint64_t word = cur_bits[w];
+                        if (!word) continue;
+                        const uint32_t base = static_cast<uint32_t>(w << 6);
+                        do {
+                            uint32_t u = base + static_cast<uint32_t>(std::countr_zero(word));
+                            word &= (word - 1ULL);
+                            if (u + 1u >= row_off_len) continue;
+                            uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
+                            for (uint32_t e = e0; e < e1; ++e) {
+                                uint32_t v = ct32[e];
+                                if (v < n_out) next_bits[v >> 6] |= (1ULL << (v & 63u));
+                            }
+                        } while (word != 0ULL);
+                    }
+                } else {
+                    for (size_t w = min_w; w <= max_w; ++w) {
+                        uint64_t word = cur_bits[w];
+                        if (!word) continue;
+                        const uint32_t base = static_cast<uint32_t>(w << 6);
+                        do {
+                            uint32_t u = base + static_cast<uint32_t>(std::countr_zero(word));
+                            word &= (word - 1ULL);
+                            if (u + 1u >= row_off_len) continue;
+                            uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                            for (uint32_t e = e0; e < e1; ++e) {
+                                uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
+                                if (v < n_out) next_bits[v >> 6] |= (1ULL << (v & 63u));
+                            }
+                        } while (word != 0ULL);
+                    }
+                }
+            };
+
+            auto merge_next_level = [&](size_t& out_min_w, size_t& out_max_w) {
+                size_t nmin = n_words, nmax = 0u;
+                if (!excl_bits) {
+                    for (size_t w = 0; w < n_words; ++w) {
+                        uint64_t nw = next_bits[w] & ~vis_bits[w];
+                        next_bits[w] = 0ULL;
+                        cur_bits[w] = nw;
+                        if (nw) {
+                            vis_bits[w] |= nw;
+                            if (nmin > w) nmin = w;
+                            nmax = w;
+                            vis_cnt += static_cast<uint32_t>(std::popcount(nw));
+                        }
+                    }
+                } else {
+                    for (size_t w = 0; w < n_words; ++w) {
+                        uint64_t nw = next_bits[w] & ~vis_bits[w] & ~excl_bits[w];
+                        next_bits[w] = 0ULL;
+                        cur_bits[w] = nw;
+                        if (nw) {
+                            vis_bits[w] |= nw;
+                            if (nmin > w) nmin = w;
+                            nmax = w;
+                            vis_cnt += static_cast<uint32_t>(std::popcount(nw));
+                        }
+                    }
+                }
+                out_min_w = nmin;
+                out_max_w = nmax;
+            };
+
             if (subop == 0u) {
                 if (fast32_mmap && !excl_bits) {
                     for (uint32_t i = 0; i < s_src_len; ++i) {
@@ -188,14 +257,11 @@ VM_OP_CASE(WALK) {
                         uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
                         for (uint32_t e = e0; e < e1; ++e) {
                             uint32_t v = ct32[e];
-                            if (v >= n_out) continue;
-                            uint64_t bit = 1ULL << (v & 63u);
-                            size_t wi = v >> 6;
-                            if ((vis_bits[wi] & bit) == 0ULL) {
-                                vis_bits[wi] |= bit;
-                                ++vis_cnt;
-                            }
+                            if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
                         }
+                    }
+                    for (size_t w = 0; w < n_words; ++w) {
+                        vis_cnt += static_cast<uint32_t>(std::popcount(vis_bits[w]));
                     }
                 } else {
                     for (uint32_t i = 0; i < s_src_len; ++i) {
@@ -204,73 +270,43 @@ VM_OP_CASE(WALK) {
                         uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                         for (uint32_t e = e0; e < e1; ++e) {
                             uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                            if (v >= n_out) continue;
-                            uint64_t bit = 1ULL << (v & 63u);
-                            size_t wi = v >> 6;
-                            if (excl_bits && (excl_bits[wi] & bit)) continue;
-                            if ((vis_bits[wi] & bit) == 0ULL) {
-                                vis_bits[wi] |= bit;
-                                ++vis_cnt;
-                            }
+                            if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
+                        }
+                    }
+                    if (excl_bits) {
+                        for (size_t w = 0; w < n_words; ++w) {
+                            vis_bits[w] &= ~excl_bits[w];
+                            vis_cnt += static_cast<uint32_t>(std::popcount(vis_bits[w]));
+                        }
+                    } else {
+                        for (size_t w = 0; w < n_words; ++w) {
+                            vis_cnt += static_cast<uint32_t>(std::popcount(vis_bits[w]));
                         }
                     }
                 }
             } else if (subop == 3u) { // fixpoint_plus
-                uint32_t q_head = 0u, q_tail = 0u;
+                std::memset(next_bits, 0, n_words * sizeof(uint64_t));
                 for (uint32_t i = 0; i < s_src_len; ++i) {
                     uint32_t u = s_src[i];
                     if (u + 1u >= row_off_len) continue;
-                    uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                    uint32_t e0 = fast32_mmap ? ro32[u] : rel->csr_row_off(u);
+                    uint32_t e1 = fast32_mmap ? ro32[u + 1u] : rel->csr_row_off(u + 1u);
                     for (uint32_t e = e0; e < e1; ++e) {
-                        uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                        if (v >= n_out) continue;
-                        uint64_t bit = 1ULL << (v & 63u);
-                        size_t wi = v >> 6;
-                        if (excl_bits && (excl_bits[wi] & bit)) continue;
-                        if ((vis_bits[wi] & bit) == 0ULL) {
-                            vis_bits[wi] |= bit;
-                            queue[q_tail++] = v;
-                        }
+                        uint32_t v = fast32_mmap ? ct32[e] : static_cast<uint32_t>(rel->csr_col_tgt(e));
+                        if (v < n_out) next_bits[v >> 6] |= (1ULL << (v & 63u));
                     }
                 }
-                if (fast32_mmap && !excl_bits) {
-                    while (q_head < q_tail) {
-                        uint32_t u = queue[q_head++];
-                        if (u + 1u >= row_off_len) continue;
-                        uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
-                        for (uint32_t e = e0; e < e1; ++e) {
-                            uint32_t v = ct32[e];
-                            if (v >= n_out) continue;
-                            uint64_t bit = 1ULL << (v & 63u);
-                            size_t wi = v >> 6;
-                            if ((vis_bits[wi] & bit) == 0ULL) {
-                                vis_bits[wi] |= bit;
-                                queue[q_tail++] = v;
-                            }
-                        }
-                    }
-                } else {
-                    while (q_head < q_tail) {
-                        uint32_t u = queue[q_head++];
-                        if (u + 1u >= row_off_len) continue;
-                        uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
-                        for (uint32_t e = e0; e < e1; ++e) {
-                            uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                            if (v >= n_out) continue;
-                            uint64_t bit = 1ULL << (v & 63u);
-                            size_t wi = v >> 6;
-                            if (excl_bits && (excl_bits[wi] & bit)) continue;
-                            if ((vis_bits[wi] & bit) == 0ULL) {
-                                vis_bits[wi] |= bit;
-                                queue[q_tail++] = v;
-                            }
-                        }
-                    }
+                size_t min_w = n_words, max_w = 0u;
+                merge_next_level(min_w, max_w);
+                while (min_w <= max_w) {
+                    expand_bitset_level(min_w, max_w);
+                    merge_next_level(min_w, max_w);
                 }
-                vis_cnt = q_tail;
                 st_flag = true;
             } else if (subop == 4u) { // fixpoint_star
-                uint32_t q_head = 0u, q_tail = 0u;
+                std::memset(cur_bits, 0, n_words * sizeof(uint64_t));
+                std::memset(next_bits, 0, n_words * sizeof(uint64_t));
+                size_t min_w = n_words, max_w = 0u;
                 for (uint32_t i = 0; i < s_src_len; ++i) {
                     uint32_t u = s_src[i];
                     if (u >= n_out) continue;
@@ -279,93 +315,44 @@ VM_OP_CASE(WALK) {
                     if (excl_bits && (excl_bits[wi] & bit)) continue;
                     if ((vis_bits[wi] & bit) == 0ULL) {
                         vis_bits[wi] |= bit;
-                        queue[q_tail++] = u;
+                        cur_bits[wi] |= bit;
+                        if (min_w > wi) min_w = wi;
+                        if (max_w < wi) max_w = wi;
+                        ++vis_cnt;
                     }
                 }
-                if (fast32_mmap && !excl_bits) {
-                    while (q_head < q_tail) {
-                        uint32_t u = queue[q_head++];
-                        if (u + 1u >= row_off_len) continue;
-                        uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
-                        for (uint32_t e = e0; e < e1; ++e) {
-                            uint32_t v = ct32[e];
-                            if (v >= n_out) continue;
-                            uint64_t bit = 1ULL << (v & 63u);
-                            size_t wi = v >> 6;
-                            if ((vis_bits[wi] & bit) == 0ULL) {
-                                vis_bits[wi] |= bit;
-                                queue[q_tail++] = v;
-                            }
-                        }
-                    }
-                } else {
-                    while (q_head < q_tail) {
-                        uint32_t u = queue[q_head++];
-                        if (u + 1u >= row_off_len) continue;
-                        uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
-                        for (uint32_t e = e0; e < e1; ++e) {
-                            uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                            if (v >= n_out) continue;
-                            uint64_t bit = 1ULL << (v & 63u);
-                            size_t wi = v >> 6;
-                            if (excl_bits && (excl_bits[wi] & bit)) continue;
-                            if ((vis_bits[wi] & bit) == 0ULL) {
-                                vis_bits[wi] |= bit;
-                                queue[q_tail++] = v;
-                            }
-                        }
-                    }
+                while (min_w <= max_w) {
+                    expand_bitset_level(min_w, max_w);
+                    merge_next_level(min_w, max_w);
                 }
-                vis_cnt = q_tail;
                 st_flag = true;
             } else { // subop == 7u: fwd_bounded k
-                uint32_t q_head = 0u, q_tail = 0u;
+                std::memset(next_bits, 0, n_words * sizeof(uint64_t));
                 bool converged = false;
-                // Hop 0 expands from s_src
                 for (uint32_t i = 0; i < s_src_len; ++i) {
                     uint32_t u = s_src[i];
                     if (u + 1u >= row_off_len) continue;
-                    uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                    uint32_t e0 = fast32_mmap ? ro32[u] : rel->csr_row_off(u);
+                    uint32_t e1 = fast32_mmap ? ro32[u + 1u] : rel->csr_row_off(u + 1u);
                     for (uint32_t e = e0; e < e1; ++e) {
-                        uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                        if (v >= n_out) continue;
-                        uint64_t bit = 1ULL << (v & 63u);
-                        size_t wi = v >> 6;
-                        if (excl_bits && (excl_bits[wi] & bit)) continue;
-                        if ((vis_bits[wi] & bit) == 0ULL) {
-                            vis_bits[wi] |= bit;
-                            queue[q_tail++] = v;
-                        }
+                        uint32_t v = fast32_mmap ? ct32[e] : static_cast<uint32_t>(rel->csr_col_tgt(e));
+                        if (v < n_out) next_bits[v >> 6] |= (1ULL << (v & 63u));
                     }
                 }
-                if (q_tail == 0u) {
+                size_t min_w = n_words, max_w = 0u;
+                merge_next_level(min_w, max_w);
+                if (min_w > max_w) {
                     converged = true;
                 } else {
                     for (uint16_t hop = 1u; hop < imm_hi; ++hop) {
-                        uint32_t level_end = q_tail;
-                        while (q_head < level_end) {
-                            uint32_t u = queue[q_head++];
-                            if (u + 1u >= row_off_len) continue;
-                            uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
-                            for (uint32_t e = e0; e < e1; ++e) {
-                                uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                                if (v >= n_out) continue;
-                                uint64_t bit = 1ULL << (v & 63u);
-                                size_t wi = v >> 6;
-                                if (excl_bits && (excl_bits[wi] & bit)) continue;
-                                if ((vis_bits[wi] & bit) == 0ULL) {
-                                    vis_bits[wi] |= bit;
-                                    queue[q_tail++] = v;
-                                }
-                            }
-                        }
-                        if (q_tail == level_end) {
+                        expand_bitset_level(min_w, max_w);
+                        merge_next_level(min_w, max_w);
+                        if (min_w > max_w) {
                             converged = true;
                             break;
                         }
                     }
                 }
-                vis_cnt = q_tail;
                 st_flag = converged;
             }
 
@@ -381,6 +368,25 @@ VM_OP_CASE(WALK) {
                         }
                     }
                 }
+            }
+
+            // Reclaim cur_bits / next_bits / excl_bits while keeping vis_bits intact
+            ws.arena.pos = after_vis_mark;
+
+            const uint8_t out_tier = (vis_cnt > 0u) ? compute_tier(ws.geometry, out_card, vis_cnt, false) : kTierEmpty;
+            if (vis_cnt > 0u && out_tier == kTier2Dense) {
+                ws.f_regs[dst].reset_empty(out_dom, out_card);
+                ws.f_regs[dst].dense_bits = vis_bits;
+                ws.f_regs[dst].dense_words = static_cast<uint32_t>(n_words);
+                ws.f_regs[dst].nodes = nullptr;
+                ws.f_regs[dst].node_count = vis_cnt;
+                ws.f_regs[dst].tier = kTier2Dense;
+                ws.f_regs[dst].cached_card = -1;
+                ws.set_f_init(dst, true);
+                ws.set_zf(false);
+                ws.set_st(st_flag);
+                ws.state.pc += 1u;
+                VM_DISPATCH();
             }
 
             uint32_t* final_s = (vis_cnt > 0u) ? ws.arena.alloc_array<uint32_t>(vis_cnt, 8) : nullptr;
@@ -402,8 +408,8 @@ VM_OP_CASE(WALK) {
                 if (k > 0u) {
                     ws.f_regs[dst].nodes = final_s;
                     ws.f_regs[dst].node_count = k;
-                    ws.f_regs[dst].tier = compute_tier(ws.geometry, out_card, k, false);
-                    ws.f_regs[dst].cached_card = (ws.f_regs[dst].tier == kTier0Inline || ws.f_regs[dst].tier == kTierAllSpan)
+                    ws.f_regs[dst].tier = out_tier;
+                    ws.f_regs[dst].cached_card = (out_tier == kTier0Inline || out_tier == kTierAllSpan)
                         ? static_cast<int64_t>(k) : -1;
                 }
                 ws.set_f_init(dst, true);

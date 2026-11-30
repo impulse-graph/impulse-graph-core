@@ -254,14 +254,27 @@ extern "C" IMPULSE_API impulse_vm_ictx_v2_t impulse_vm_compute_ictx_v2(
                 } else {
                     bl.add_u64_le(static_cast<uint64_t>(f.node_count));
                     bp.add_u64_le(static_cast<uint64_t>(f.node_count));
-                    for (uint32_t k = 0; k < f.node_count; ++k) {
-                        uint64_t u = static_cast<uint64_t>(f.nodes[k]);
-                        bl.add_u64_le(u);
-                        bp.add_u64_le(u);
+                    if (f.nodes == nullptr && f.dense_bits != nullptr) {
+                        for (uint32_t wi = 0u; wi < f.dense_words; ++wi) {
+                            uint64_t word = f.dense_bits[wi];
+                            uint64_t base = static_cast<uint64_t>(wi) << 6;
+                            while (word != 0ULL) {
+                                uint64_t u = base + static_cast<uint64_t>(std::countr_zero(word));
+                                bl.add_u64_le(u);
+                                bp.add_u64_le(u);
+                                word &= (word - 1ULL);
+                            }
+                        }
+                    } else {
+                        for (uint32_t k = 0; k < f.node_count; ++k) {
+                            uint64_t u = static_cast<uint64_t>(f.nodes[k]);
+                            bl.add_u64_le(u);
+                            bp.add_u64_le(u);
+                        }
                     }
                     bp.add_u8(f.tier);
                     bp.add_u8(1u);
-                    uint32_t dp = (f.tier == kTier1Paged)
+                    uint32_t dp = (f.tier == kTier1Paged && f.nodes != nullptr)
                         ? count_dirty_pages(f.nodes, f.node_count, ws->geometry.page_shift)
                         : 0u;
                     bp.add_u32_le(dp);
