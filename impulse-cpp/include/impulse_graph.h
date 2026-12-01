@@ -167,13 +167,31 @@ IMPULSE_API int impulse_fluent_project(impulse_query_t* query, const char* cel_e
 IMPULSE_API int impulse_execute_compiled_query(const impulse_snapshot_t* snapshot, impulse_compiled_query_t* query, void* state, uint64_t input_seed);
 
 
+/** Snapshot open flags for impulse_snapshot_open_with_flags() */
+#define IMPULSE_OPEN_DEFAULT    (0u)
+#define IMPULSE_OPEN_DEEP_AUDIT (1u << 0) /**< Perform O(|V|+|E|) interior CSR/CSC/COO & string-offset scans on open */
+
 /**
  * @brief Open a binary snapshot file via zero-copy OS memory-mapping (`mmap`).
+ *        Performs O(domains + relations + attrs) structural/bounds/endpoint validation.
  * @param file_path Absolute or relative filesystem path to `.imps` file.
  * @param out_status Pointer to status return code (`IMPULSE_OK` on success).
  * @return Handle to opened snapshot, or NULL on failure.
  */
 IMPULSE_API impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_t* out_status);
+
+/**
+ * @brief Open a binary snapshot file with explicit validation flags (e.g. IMPULSE_OPEN_DEEP_AUDIT).
+ * @param file_path Absolute or relative filesystem path to `.imps` file.
+ * @param open_flags Bitmask of IMPULSE_OPEN_* flags.
+ * @param out_status Pointer to status return code (`IMPULSE_OK` on success).
+ * @return Handle to opened snapshot, or NULL on failure.
+ */
+IMPULSE_API impulse_snapshot_t* impulse_snapshot_open_with_flags(
+    const char* file_path,
+    uint32_t open_flags,
+    impulse_status_t* out_status
+);
 
 /**
  * @brief Close an open snapshot handle and unmap physical memory.

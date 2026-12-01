@@ -34,6 +34,9 @@ void f64_pack_valid_words(const double* out, const uint64_t* a_valid, const uint
 void f64_cmp_words(uint8_t subop, const double* a, const double* b, bool scalar, double b_sc, bool b_sc_ok,
                    const uint64_t* a_valid, const uint64_t* b_valid, uint64_t* out_valid, uint64_t* out_data,
                    uint32_t n) noexcept;
+void i64_cmp_words(uint8_t subop, bool is_unsigned, const int64_t* a, const int64_t* b, bool scalar,
+                   int64_t b_sc, bool b_sc_ok, const uint64_t* a_valid, const uint64_t* b_valid,
+                   uint64_t* out_valid, uint64_t* out_data, uint32_t n) noexcept;
 void bitset_op_words(uint8_t subop, const uint64_t* a, const uint64_t* b, uint64_t* out, size_t nwords) noexcept;
 double f64_sim_metric(uint8_t metric, const double* a, const double* b, uint32_t d_len) noexcept;
 

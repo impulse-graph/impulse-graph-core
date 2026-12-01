@@ -503,16 +503,24 @@ void test_attribute_and_domain_reference_attacks() {
                      "Invalid node_id_width=3 rejected");
     }
 
-    // 4c. Non-monotonic VarString offsets (offsets[2] < offsets[1])
+    // 4c. Non-monotonic VarString offsets (offsets[2] < offsets[1]):
+    // Default open is O(metadata) (checks endpoints only); IMPULSE_OPEN_DEEP_AUDIT scans interior offsets.
     {
         auto bad = build_valid_v10_snapshot();
         // pk_offs is the 2nd allocated section in data_slab: 8192 + 128 = 8320
         uint32_t non_mono[5] = {0u, 6u, 3u, 9u, 12u};
         std::memcpy(bad.data() + 8320, non_mono, sizeof(non_mono));
         ScopedTempFile tf("non_mono_varstr", bad);
-        impulse_status_t st = IMPULSE_OK;
-        HARDEN_CHECK(impulse_snapshot_open(tf.path.c_str(), &st) == nullptr && st == IMPULSE_ERR_INVALID_ARGUMENT,
-                     "Non-monotonic VarString offsets rejected");
+        impulse_status_t st_fast = IMPULSE_OK;
+        impulse_snapshot_t* fast_snap = impulse_snapshot_open(tf.path.c_str(), &st_fast);
+        HARDEN_CHECK(fast_snap != nullptr && st_fast == IMPULSE_OK,
+                     "Default O(metadata) open skips interior VarString scan");
+        if (fast_snap) impulse_snapshot_close(fast_snap);
+
+        impulse_status_t st_deep = IMPULSE_OK;
+        HARDEN_CHECK(impulse_snapshot_open_with_flags(tf.path.c_str(), IMPULSE_OPEN_DEEP_AUDIT, &st_deep) == nullptr &&
+                     st_deep == IMPULSE_ERR_INVALID_ARGUMENT,
+                     "Non-monotonic VarString offsets rejected under IMPULSE_OPEN_DEEP_AUDIT");
     }
 
     // 4d. Nullable Float32 data_bytes truncated below 128B bitmap + 16B payload

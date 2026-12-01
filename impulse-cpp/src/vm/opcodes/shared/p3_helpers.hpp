@@ -1048,6 +1048,28 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 case Opcode::OP_VEC_CMP: {
                     const VmVector* lhs = ws.v_regs[s1];
                     if (lhs && (lhs->elem_tag == kVecTagI64 || lhs->elem_tag == kVecTagU64)) {
+                        const VmVector* rv = scalar ? nullptr : ws.v_regs[s2];
+                        if (!use_sparse_mask && subop <= 5u && lhs->length >= len &&
+                            (scalar || (rv && (rv->elem_tag == kVecTagI64 || rv->elem_tag == kVecTagU64) && rv->length >= len))) {
+                            size_t vwords = (static_cast<size_t>(len) + 63u) >> 6;
+                            if (vwords == 0u) vwords = 1u;
+                            uint64_t* valid = ws.arena.alloc_array<uint64_t>(vwords, 8);
+                            uint64_t* data  = ws.arena.alloc_array<uint64_t>(vwords, 8);
+                            auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+                            if (!valid || !data || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
+                            bool is_u = (lhs->elem_tag == kVecTagU64);
+                            bool r_sc_ok = scalar && ws.is_r_valid(s2);
+                            int64_t r_sc = static_cast<int64_t>(ws.read_r_raw(s2));
+                            simd::i64_cmp_words(subop, is_u, lhs->i64_data, rv ? rv->i64_data : nullptr,
+                                                scalar, r_sc, r_sc_ok,
+                                                lhs->valid_bits, rv ? rv->valid_bits : nullptr,
+                                                valid, data, len);
+                            new (ov) VmVector();
+                            ov->elem_tag = kVecTagBool3vl; ov->length = len; ov->valid_bits = valid; ov->bool_data_bits = data;
+                            ws.v_regs[dst] = ov;
+                            ws.state.pc += 1u;
+                            break;
+                        }
                         vm_exec_morsel_p4_op(ws, &view, bw);
                         break;
                     }
