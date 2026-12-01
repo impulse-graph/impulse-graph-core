@@ -54,6 +54,12 @@ enum {
 };
 
 /**
+ * @brief Convert an impulse_vm_status_t code to a static NUL-terminated ASCII string.
+ *        Never allocates, never throws, never returns NULL.
+ */
+IMPULSE_API const char* impulse_vm_status_string(impulse_vm_status_t status);
+
+/**
  * Hot Execution State Frame.
  * Exact 256 bytes, 64-byte aligned (4 cache lines).
  */
@@ -81,10 +87,14 @@ typedef struct IMPULSE_VM_ALIGN(64) impulse_vm_state {
     uint16_t v_handles[16];             /* [224..255] */
 } impulse_vm_state_t;
 
-#ifdef __cplusplus
-static_assert(sizeof(impulse_vm_state_t) == 256, "impulse_vm_state_t must be exactly 256 bytes");
-static_assert(alignof(impulse_vm_state_t) == 64, "impulse_vm_state_t must be 64-byte aligned");
-#endif
+IMPULSE_STATIC_ASSERT(sizeof(impulse_vm_state_t) == 256, "impulse_vm_state_t must be exactly 256 bytes");
+IMPULSE_STATIC_ASSERT(IMPULSE_ALIGNOF(impulse_vm_state_t) == 64, "impulse_vm_state_t must be 64-byte aligned");
+IMPULSE_STATIC_ASSERT(offsetof(impulse_vm_state_t, pc) == 0, "impulse_vm_state_t.pc offset");
+IMPULSE_STATIC_ASSERT(offsetof(impulse_vm_state_t, r_type_word) == 8, "impulse_vm_state_t.r_type_word offset");
+IMPULSE_STATIC_ASSERT(offsetof(impulse_vm_state_t, ws) == 24, "impulse_vm_state_t.ws offset");
+IMPULSE_STATIC_ASSERT(offsetof(impulse_vm_state_t, r_regs) == 32, "impulse_vm_state_t.r_regs offset");
+IMPULSE_STATIC_ASSERT(offsetof(impulse_vm_state_t, f_handles) == 160, "impulse_vm_state_t.f_handles offset");
+IMPULSE_STATIC_ASSERT(offsetof(impulse_vm_state_t, v_handles) == 224, "impulse_vm_state_t.v_handles offset");
 
 /** .impb Bytecode Container Header (32 bytes, little-endian). */
 typedef struct impulse_impb_header {
@@ -100,9 +110,7 @@ typedef struct impulse_impb_header {
     uint64_t program_xxh3_64;
 } impulse_impb_header_t;
 
-#ifdef __cplusplus
-static_assert(sizeof(impulse_impb_header_t) == 32, "impulse_impb_header_t must be 32 bytes");
-#endif
+IMPULSE_STATIC_ASSERT(sizeof(impulse_impb_header_t) == 32, "impulse_impb_header_t must be 32 bytes");
 
 /** Configurable metamorphic frontier & morsel geometry (P0..P4). */
 typedef struct impulse_vm_geometry {
@@ -112,6 +120,7 @@ typedef struct impulse_vm_geometry {
     uint32_t morsel_max;        /* P0: 2048, P3: 3, P4: 4 */
     uint32_t max_dop;           /* P0..P3: 1, P4: 4 */
 } impulse_vm_geometry_t;
+IMPULSE_STATIC_ASSERT(sizeof(impulse_vm_geometry_t) == 20, "impulse_vm_geometry_t must be 20 bytes");
 
 /** Static AOT memory planner output. */
 typedef struct impulse_vm_memory_plan {
@@ -119,18 +128,21 @@ typedef struct impulse_vm_memory_plan {
     size_t guaranteed_scratch_bytes;
     size_t max_result_bytes;
 } impulse_vm_memory_plan_t;
+IMPULSE_STATIC_ASSERT(sizeof(impulse_vm_memory_plan_t) == 3 * sizeof(size_t), "impulse_vm_memory_plan_t layout");
 
 /** Dual ICTX v2 canonical digest. */
 typedef struct impulse_vm_ictx_v2 {
     uint64_t logical_hash;
     uint64_t physical_hash;
 } impulse_vm_ictx_v2_t;
+IMPULSE_STATIC_ASSERT(sizeof(impulse_vm_ictx_v2_t) == 16, "impulse_vm_ictx_v2_t must be 16 bytes");
 
 /** Validation result detail. */
 typedef struct impulse_vm_validation {
     impulse_vm_status_t status;
     uint32_t bad_pc;
 } impulse_vm_validation_t;
+IMPULSE_STATIC_ASSERT(sizeof(impulse_vm_validation_t) == 8, "impulse_vm_validation_t must be 8 bytes");
 
 /** Public C-ABI query parameter kind (mirrors internal ParamKind / ScalarType). */
 #define IMPULSE_VM_PARAM_SCALAR_NULL  0u
@@ -155,6 +167,8 @@ typedef struct impulse_vm_param_binding {
     const void* data_ptr;       /* Pointer to uint64_t[] / int64_t[] / double[] / char* */
     const uint64_t* valid_bits; /* Optional validity bitmap for VEC_* (NULL => all valid) */
 } impulse_vm_param_binding_t;
+IMPULSE_STATIC_ASSERT(sizeof(void*) != 8 || sizeof(impulse_vm_param_binding_t) == 40,
+                      "impulse_vm_param_binding_t must be 40 bytes on 64-bit platforms");
 
 /** Optional query execution parameters & fuel override. */
 typedef struct impulse_vm_params {
@@ -163,6 +177,8 @@ typedef struct impulse_vm_params {
     const impulse_vm_param_binding_t* bindings;     /* NULL => no host-bound params */
     uint32_t binding_count;
 } impulse_vm_params_t;
+IMPULSE_STATIC_ASSERT(sizeof(void*) != 8 || sizeof(impulse_vm_params_t) == 32,
+                      "impulse_vm_params_t must be 32 bytes on 64-bit platforms");
 
 /** Read-only view over a terminal OP_COLLECT output slot in workspace memory. */
 typedef struct impulse_vm_output_view {
@@ -175,6 +191,8 @@ typedef struct impulse_vm_output_view {
     const uint64_t* valid_bits;     /* NULL => all valid */
     const uint64_t* bool_data_bits; /* Valid for BOOL_3VL */
 } impulse_vm_output_view_t;
+IMPULSE_STATIC_ASSERT(sizeof(void*) != 8 || sizeof(impulse_vm_output_view_t) == 40,
+                      "impulse_vm_output_view_t must be 40 bytes on 64-bit platforms");
 
 /**
  * 1. Placement-initialize a caller-owned 128-byte-aligned scratch buffer once per worker thread.
@@ -285,6 +303,7 @@ typedef struct {
     uint64_t min_ns;
     uint64_t max_ns;
 } impulse_vm_opcode_stat_t;
+IMPULSE_STATIC_ASSERT(sizeof(impulse_vm_opcode_stat_t) == 32, "impulse_vm_opcode_stat_t must be 32 bytes");
 
 IMPULSE_API void impulse_vm_reset_opcode_stats(
     impulse_vm_workspace_t* ws
@@ -393,6 +412,8 @@ typedef struct impulse_column_desc {
     const void* data_ptr;          /**< Direct pointer to contiguous array in caller buffer */
     const uint64_t* null_bitmap;   /**< Arrow validity bitmap: NULL if non-nullable, else bit i=1 is valid */
 } impulse_column_desc_t;
+IMPULSE_STATIC_ASSERT(sizeof(void*) != 8 || sizeof(impulse_column_desc_t) == 64,
+                      "impulse_column_desc_t must be 64 bytes on 64-bit platforms");
 
 /**
  * @struct impulse_execution_result_t
@@ -407,6 +428,8 @@ typedef struct impulse_execution_result {
     const void* data_ptr;          /**< Fast-path pointer to column 0 array */
     uint64_t scalar_value;         /**< Fast-path scalar integer/node value if row_count == 1 */
 } impulse_execution_result_t;
+IMPULSE_STATIC_ASSERT(sizeof(void*) != 8 || sizeof(impulse_execution_result_t) == 48,
+                      "impulse_execution_result_t must be 48 bytes on 64-bit platforms");
 
 /** Opaque Statement Handle */
 typedef struct impulse_stmt impulse_stmt_t;

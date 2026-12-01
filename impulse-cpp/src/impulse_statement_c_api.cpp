@@ -27,8 +27,6 @@ namespace {
 
 using namespace impulse::compiler;
 
-thread_local std::string g_stmt_last_error;
-
 static std::shared_ptr<ScmProgram> parse_script_to_ast(const char* script, impulse_language_t lang) {
     if (!script || script[0] == '\0') {
         throw std::invalid_argument("Empty script provided to compiler");
@@ -98,6 +96,7 @@ struct impulse_stmt {
     std::unordered_map<std::string, std::array<uint8_t, 16>> uuid_params;
     std::unordered_map<std::string, std::vector<float>> vector_params;
 
+    std::vector<impulse_vm_param_binding_t> exec_bindings;
     std::vector<impulse_column_desc_t> columns;
     size_t row_count{0};
     size_t total_bytes_written{0};
@@ -114,6 +113,7 @@ impulse_status_t impulse_compile_to_impas(
     size_t* out_bytes_written)
 {
     if (!script || !out_impas_buffer || out_capacity == 0) {
+        impulse_set_last_error("impulse_compile_to_impas: script, out_impas_buffer, and non-zero out_capacity are required");
         return IMPULSE_ERR_INVALID_ARGUMENT;
     }
     try {
@@ -121,20 +121,18 @@ impulse_status_t impulse_compile_to_impas(
         auto compiled = impulse::compiler::ImpulseBytecodeEmitter::emit(ast, snapshot, 0);
         std::string impas = impulse::compiler::ImpulseBytecodeEmitter::disassemble(compiled.code_words);
         if (impas.size() + 1 > out_capacity) {
+            impulse_set_last_error("impulse_compile_to_impas: output buffer too small (required " +
+                                   std::to_string(impas.size() + 1) + " bytes, provided " +
+                                   std::to_string(out_capacity) + " bytes)");
             return IMPULSE_ERR_BUFFER_OVERFLOW;
         }
         std::memcpy(out_impas_buffer, impas.c_str(), impas.size() + 1);
         if (out_bytes_written) {
             *out_bytes_written = impas.size() + 1;
         }
+        impulse_clear_last_error_fast();
         return IMPULSE_OK;
-    } catch (const std::exception& e) {
-        g_stmt_last_error = e.what() ? e.what() : "impulse_compile_to_impas error";
-        return IMPULSE_ERR_CORRUPT_CHECKSUM;
-    } catch (...) {
-        g_stmt_last_error = "impulse_compile_to_impas unknown exception";
-        return IMPULSE_ERR_CORRUPT_CHECKSUM;
-    }
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_CORRUPT_CHECKSUM)
 }
 
 impulse_status_t impulse_stmt_prepare(
@@ -143,6 +141,7 @@ impulse_status_t impulse_stmt_prepare(
     impulse_stmt_t** out_stmt)
 {
     if (!query_text || !out_stmt) {
+        impulse_set_last_error("impulse_stmt_prepare: query_text and out_stmt must not be NULL");
         return IMPULSE_ERR_INVALID_ARGUMENT;
     }
     try {
@@ -154,6 +153,7 @@ impulse_status_t impulse_stmt_prepare(
         auto ast = parse_script_to_ast(query_text, stmt->lang);
         stmt->v11_program = impulse::compiler::ImpulseBytecodeEmitter::emit(ast, snapshot, 0);
         if (stmt->v11_program.impb_bytes.empty()) {
+            impulse_set_last_error("impulse_stmt_prepare: compiler emitted empty bytecode program");
             return IMPULSE_ERR_INVALID_ARGUMENT;
         }
 
@@ -167,12 +167,15 @@ impulse_status_t impulse_stmt_prepare(
 
         if (snapshot != nullptr) {
             (void)impulse_vm_prepare_snapshot(snapshot);
-            if (impulse_vm_plan_memory(
+            impulse_vm_status_t plan_st = impulse_vm_plan_memory(
                     stmt->v11_program.impb_bytes.data(),
                     stmt->v11_program.impb_bytes.size(),
                     snapshot,
                     1,
-                    &stmt->v11_plan) != IMPULSE_VM_OK) {
+                    &stmt->v11_plan);
+            if (plan_st != IMPULSE_VM_OK) {
+                impulse_set_last_error(std::string("impulse_stmt_prepare: memory planning failed: ") +
+                                       impulse_vm_status_string(plan_st));
                 return IMPULSE_ERR_INVALID_ARGUMENT;
             }
             size_t planned_scratch = std::max<size_t>(stmt->v11_plan.guaranteed_scratch_bytes, 4096);
@@ -184,13 +187,13 @@ impulse_status_t impulse_stmt_prepare(
             stmt->return_bytes_needed = (min_ret_bytes + 127) & ~127ULL;
         }
         stmt->total_buffer_needed = stmt->scratch_bytes_needed + stmt->return_bytes_needed + 1024;
+        stmt->exec_bindings.reserve(16);
         stmt->columns.reserve(8);
 
         *out_stmt = stmt.release();
+        impulse_clear_last_error_fast();
         return IMPULSE_OK;
-    } catch (...) {
-        return IMPULSE_ERR_INVALID_ARGUMENT;
-    }
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 size_t impulse_stmt_buffer_size(const impulse_stmt_t* stmt) {
@@ -202,83 +205,150 @@ void impulse_stmt_finalize(impulse_stmt_t* stmt) {
 }
 
 impulse_status_t impulse_stmt_bind_node(impulse_stmt_t* stmt, const char* param, uint64_t node_id) {
-    if (!stmt || !param) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->bound_seed_node = node_id;
-    stmt->has_seed_node = true;
-    stmt->node_params[param] = node_id;
-    return IMPULSE_OK;
+    if (!stmt || !param) {
+        impulse_set_last_error("impulse_stmt_bind_node: stmt and param must not be NULL");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        stmt->bound_seed_node = node_id;
+        stmt->has_seed_node = true;
+        stmt->node_params[param] = node_id;
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_nodes(impulse_stmt_t* stmt, const char* param, const uint64_t* node_ids, size_t count) {
-    if (!stmt || !param || (!node_ids && count > 0)) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->nodes_params[param] = std::vector<uint64_t>(node_ids, node_ids + count);
-    if (count > 0 && !stmt->has_seed_node) {
-        stmt->bound_seed_node = node_ids[0];
-        stmt->has_seed_node = true;
+    if (!stmt || !param || (!node_ids && count > 0)) {
+        impulse_set_last_error("impulse_stmt_bind_nodes: invalid NULL argument");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
     }
-    return IMPULSE_OK;
+    try {
+        stmt->nodes_params[param] = std::vector<uint64_t>(node_ids, node_ids + count);
+        if (count > 0 && !stmt->has_seed_node) {
+            stmt->bound_seed_node = node_ids[0];
+            stmt->has_seed_node = true;
+        }
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_bitset(impulse_stmt_t* stmt, const char* param, const uint64_t* words, size_t word_count) {
-    if (!stmt || !param || (!words && word_count > 0)) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->bitset_params[param] = std::vector<uint64_t>(words, words + word_count);
-    return IMPULSE_OK;
+    if (!stmt || !param || (!words && word_count > 0)) {
+        impulse_set_last_error("impulse_stmt_bind_bitset: invalid NULL argument");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        stmt->bitset_params[param] = std::vector<uint64_t>(words, words + word_count);
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_roaring(impulse_stmt_t* stmt, const char* param, const uint8_t* bytes, size_t len) {
-    if (!stmt || !param || (!bytes && len > 0)) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->roaring_params[param] = std::vector<uint8_t>(bytes, bytes + len);
-    return IMPULSE_OK;
+    if (!stmt || !param || (!bytes && len > 0)) {
+        impulse_set_last_error("impulse_stmt_bind_roaring: invalid NULL argument");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        stmt->roaring_params[param] = std::vector<uint8_t>(bytes, bytes + len);
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_int(impulse_stmt_t* stmt, const char* param, int64_t val) {
-    if (!stmt || !param) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->int_params[param] = val;
-    if (!stmt->has_seed_node && val >= 0) {
-        stmt->bound_seed_node = static_cast<uint64_t>(val);
-        stmt->has_seed_node = true;
+    if (!stmt || !param) {
+        impulse_set_last_error("impulse_stmt_bind_int: stmt and param must not be NULL");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
     }
-    return IMPULSE_OK;
+    try {
+        stmt->int_params[param] = val;
+        if (!stmt->has_seed_node && val >= 0) {
+            stmt->bound_seed_node = static_cast<uint64_t>(val);
+            stmt->has_seed_node = true;
+        }
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_uint(impulse_stmt_t* stmt, const char* param, uint64_t val) {
-    if (!stmt || !param) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->uint_params[param] = val;
-    if (!stmt->has_seed_node) {
-        stmt->bound_seed_node = val;
-        stmt->has_seed_node = true;
+    if (!stmt || !param) {
+        impulse_set_last_error("impulse_stmt_bind_uint: stmt and param must not be NULL");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
     }
-    return IMPULSE_OK;
+    try {
+        stmt->uint_params[param] = val;
+        if (!stmt->has_seed_node) {
+            stmt->bound_seed_node = val;
+            stmt->has_seed_node = true;
+        }
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_float(impulse_stmt_t* stmt, const char* param, double val) {
-    if (!stmt || !param) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->float_params[param] = val;
-    return IMPULSE_OK;
+    if (!stmt || !param) {
+        impulse_set_last_error("impulse_stmt_bind_float: stmt and param must not be NULL");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        stmt->float_params[param] = val;
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_str(impulse_stmt_t* stmt, const char* param, const char* str) {
-    if (!stmt || !param || !str) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->str_params[param] = str;
-    return IMPULSE_OK;
+    if (!stmt || !param || !str) {
+        impulse_set_last_error("impulse_stmt_bind_str: stmt, param, and str must not be NULL");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        stmt->str_params[param] = str;
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_uuid(impulse_stmt_t* stmt, const char* param, const uint8_t uuid_bytes[16]) {
-    if (!stmt || !param || !uuid_bytes) return IMPULSE_ERR_INVALID_ARGUMENT;
-    std::array<uint8_t, 16> arr{};
-    std::memcpy(arr.data(), uuid_bytes, 16);
-    stmt->uuid_params[param] = arr;
-    return IMPULSE_OK;
+    if (!stmt || !param || !uuid_bytes) {
+        impulse_set_last_error("impulse_stmt_bind_uuid: stmt, param, and uuid_bytes must not be NULL");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        std::array<uint8_t, 16> arr{};
+        std::memcpy(arr.data(), uuid_bytes, 16);
+        stmt->uuid_params[param] = arr;
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_bind_vector(impulse_stmt_t* stmt, const char* param, const float* data, size_t dim) {
-    if (!stmt || !param || (!data && dim > 0)) return IMPULSE_ERR_INVALID_ARGUMENT;
-    stmt->vector_params[param] = std::vector<float>(data, data + dim);
-    return IMPULSE_OK;
+    if (!stmt || !param || (!data && dim > 0)) {
+        impulse_set_last_error("impulse_stmt_bind_vector: invalid NULL argument");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        stmt->vector_params[param] = std::vector<float>(data, data + dim);
+        impulse_clear_last_error_fast();
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_INVALID_ARGUMENT)
 }
 
 impulse_status_t impulse_stmt_execute(impulse_stmt_t* stmt, void* buffer, size_t buffer_size) {
-    if (!stmt || !buffer || buffer_size < stmt->total_buffer_needed || !stmt->snapshot) {
+    if (!stmt || !buffer || !stmt->snapshot) {
+        impulse_set_last_error("impulse_stmt_execute: stmt, buffer, and bound snapshot must not be NULL");
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    if (buffer_size < stmt->total_buffer_needed) {
+        impulse_set_last_error("impulse_stmt_execute: caller buffer too small (required " +
+                               std::to_string(stmt->total_buffer_needed) + " bytes, provided " +
+                               std::to_string(buffer_size) + " bytes)");
         return IMPULSE_ERR_INVALID_ARGUMENT;
     }
 
@@ -288,6 +358,7 @@ impulse_status_t impulse_stmt_execute(impulse_stmt_t* stmt, void* buffer, size_t
     uintptr_t aligned_addr = (raw_addr + 127u) & ~static_cast<uintptr_t>(127u);
     size_t pad = static_cast<size_t>(aligned_addr - raw_addr);
     if (pad >= scratch_size) {
+        impulse_set_last_error("impulse_stmt_execute: alignment padding exhausted scratch buffer");
         return IMPULSE_ERR_BUFFER_OVERFLOW;
     }
 
@@ -299,10 +370,12 @@ impulse_status_t impulse_stmt_execute(impulse_stmt_t* stmt, void* buffer, size_t
 
     impulse_vm_workspace_t* ws = nullptr;
     if (impulse_workspace_init(reinterpret_cast<void*>(aligned_addr), scratch_size - pad, &ws) != IMPULSE_VM_OK) {
+        impulse_set_last_error("impulse_stmt_execute: failed to initialize VM workspace in scratch buffer");
         return IMPULSE_ERR_BUFFER_OVERFLOW;
     }
 
-    std::vector<impulse_vm_param_binding_t> bindings;
+    auto& bindings = stmt->exec_bindings;
+    bindings.clear();
     uint64_t single_seed = stmt->has_seed_node ? stmt->bound_seed_node : 0ULL;
     {
         impulse_vm_param_binding_t seed_b{};
@@ -312,6 +385,7 @@ impulse_status_t impulse_stmt_execute(impulse_stmt_t* stmt, void* buffer, size_t
         if (!stmt->nodes_params.empty()) {
             const auto& vec = stmt->nodes_params.begin()->second;
             if (vec.size() > UINT32_MAX) {
+                impulse_set_last_error("impulse_stmt_execute: seed node array exceeds UINT32_MAX");
                 return IMPULSE_ERR_BUFFER_OVERFLOW;
             }
             seed_b.count = static_cast<uint32_t>(vec.size());
@@ -372,6 +446,10 @@ impulse_status_t impulse_stmt_execute(impulse_stmt_t* stmt, void* buffer, size_t
         &out_res_bytes
     );
     if (v11_rc != IMPULSE_VM_OK) {
+        if (g_last_error.empty()) {
+            impulse_set_last_error(std::string("impulse_stmt_execute: VM execution failed: ") +
+                                   impulse_vm_status_string(v11_rc));
+        }
         switch (v11_rc) {
             case IMPULSE_VM_ERR_BUFFER_OVERFLOW: return IMPULSE_ERR_BUFFER_OVERFLOW;
             case IMPULSE_VM_ERR_OUT_OF_BOUNDS:
@@ -452,6 +530,7 @@ impulse_status_t impulse_stmt_execute(impulse_stmt_t* stmt, void* buffer, size_t
         stmt->total_bytes_written = stmt->row_count * sizeof(uint64_t);
     }
 
+    impulse_clear_last_error_fast();
     return IMPULSE_OK;
 }
 
@@ -497,6 +576,7 @@ impulse_status_t impulse_exec(
     impulse_execution_result_t* out_result)
 {
     if (!snapshot || !query_text || !out_result) {
+        impulse_set_last_error("impulse_exec: snapshot, query_text, and out_result must not be NULL");
         return IMPULSE_ERR_INVALID_ARGUMENT;
     }
 

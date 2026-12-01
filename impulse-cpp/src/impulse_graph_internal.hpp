@@ -61,6 +61,27 @@
 
 extern thread_local std::string g_last_error;
 
+inline void impulse_set_last_error(const char* msg) noexcept {
+    try {
+        g_last_error.assign(msg ? msg : "Unknown error");
+    } catch (...) {
+        // Swallow OOM while recording diagnostics across extern "C" boundary.
+    }
+}
+
+inline void impulse_set_last_error(const std::string& msg) noexcept {
+    try {
+        g_last_error = msg;
+    } catch (...) {
+    }
+}
+
+inline void impulse_clear_last_error_fast() noexcept {
+    if (!g_last_error.empty()) {
+        g_last_error.clear();
+    }
+}
+
 // Standardized C-ABI exception barrier macros: prevent C++ exceptions from
 // unwinding across extern "C" boundaries (which is UB / std::terminate across FFI).
 #define IMPULSE_C_ABI_CATCH_STATUS(oom_status, err_status)                     \

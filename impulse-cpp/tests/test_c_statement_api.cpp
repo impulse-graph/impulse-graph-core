@@ -1,12 +1,33 @@
 #include "impulse_graph.h"
 #include "impulse_vm.h"
-#include "impulse_vm.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <new>
 #include <string>
 #include <vector>
+
+static thread_local bool g_count_allocs = false;
+static thread_local size_t g_alloc_count = 0;
+
+void* operator new(std::size_t sz) {
+    if (g_count_allocs) {
+        ++g_alloc_count;
+    }
+    void* p = std::malloc(sz ? sz : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
 
 #define TEST_ASSERT(cond) do { \
     if (!(cond)) { \
@@ -62,12 +83,18 @@ static void test_statement_lifecycle_cypher_and_reuse(const impulse_snapshot_t* 
 
     // Zero-alloc reuse with seed = 1 -> reaches node 3
     TEST_ASSERT(impulse_stmt_bind_node(stmt, "$seed", 1) == IMPULSE_OK);
-    TEST_ASSERT(impulse_stmt_execute(stmt, buffer.data(), buffer.size()) == IMPULSE_OK);
+    g_alloc_count = 0;
+    g_count_allocs = true;
+    for (int iter = 0; iter < 50; ++iter) {
+        TEST_ASSERT(impulse_stmt_execute(stmt, buffer.data(), buffer.size()) == IMPULSE_OK);
+    }
+    g_count_allocs = false;
+    TEST_ASSERT(g_alloc_count == 0);
     words = static_cast<const uint64_t*>(impulse_stmt_column_data(stmt, 0));
     TEST_ASSERT((words[0] & 0xFULL) == (1ULL << 3));
 
     impulse_stmt_finalize(stmt);
-    std::printf("  [PASS] openCypher statement lifecycle & zero-alloc reuse\n");
+    std::printf("  [PASS] openCypher statement lifecycle & zero-alloc reuse (0 allocs / 50 runs)\n");
 }
 
 static void test_statement_lifecycle_datalog_and_exec(const impulse_snapshot_t* snap) {
@@ -95,12 +122,16 @@ static void test_statement_null_and_boundaries(const impulse_snapshot_t* snap) {
     std::printf("Testing C Statement API null guards and boundaries...\n");
 
     impulse_stmt_t* stmt = nullptr;
+    impulse_clear_last_error();
+    TEST_ASSERT(std::strlen(impulse_get_last_error()) == 0);
     TEST_ASSERT(impulse_stmt_prepare(snap, nullptr, &stmt) == IMPULSE_ERR_INVALID_ARGUMENT);
+    TEST_ASSERT(std::strlen(impulse_get_last_error()) > 0);
     TEST_ASSERT(impulse_stmt_prepare(snap, "MATCH (a) RETURN a", nullptr) == IMPULSE_ERR_INVALID_ARGUMENT);
     TEST_ASSERT(impulse_stmt_buffer_size(nullptr) == 0);
     impulse_stmt_finalize(nullptr);
 
     TEST_ASSERT(impulse_stmt_prepare(snap, "MATCH (u:User)-[:rel_0]->(v:User) RETURN v", &stmt) == IMPULSE_OK);
+    TEST_ASSERT(std::strlen(impulse_get_last_error()) == 0);
     TEST_ASSERT(impulse_stmt_bind_node(nullptr, "$n", 1) == IMPULSE_ERR_INVALID_ARGUMENT);
     TEST_ASSERT(impulse_stmt_bind_node(stmt, nullptr, 1) == IMPULSE_ERR_INVALID_ARGUMENT);
     TEST_ASSERT(impulse_stmt_bind_nodes(stmt, "$n", nullptr, 5) == IMPULSE_ERR_INVALID_ARGUMENT);

@@ -25,8 +25,23 @@ extern "C" {
 #define IMPULSE_MAGIC 0x494D5053
 #define IMPULSE_VERSION_MAJOR 0
 #define IMPULSE_VERSION_MINOR 11
+#define IMPULSE_VERSION_PATCH 0
 #define IMPULSE_VERSION_PACKED 11
 #define IMPULSE_DEFAULT_DATA_OFFSET 4096
+
+/** Monotonic C-ABI compatibility version (incremented only on breaking C-ABI changes). */
+#define IMPULSE_ABI_VERSION 1u
+
+#if defined(__cplusplus)
+  #define IMPULSE_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+  #define IMPULSE_ALIGNOF(T) alignof(T)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+  #define IMPULSE_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+  #define IMPULSE_ALIGNOF(T) _Alignof(T)
+#else
+  #define IMPULSE_STATIC_ASSERT(cond, msg)
+  #define IMPULSE_ALIGNOF(T) sizeof(void*)
+#endif
 
 /** @brief Domain Catalog Key Type Definitions */
 typedef enum impulse_key_type {
@@ -107,11 +122,7 @@ typedef struct impulse_snapshot_header_info {
     uint8_t  snapshot_uuid[16];       // 128-bit Binary UUID
 } impulse_snapshot_header_info_t;
 
-#ifdef __cplusplus
-static_assert(sizeof(impulse_snapshot_header_info_t) == 80, "impulse_snapshot_header_info_t must be 80 bytes");
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(impulse_snapshot_header_info_t) == 80, "impulse_snapshot_header_info_t must be 80 bytes");
-#endif
+IMPULSE_STATIC_ASSERT(sizeof(impulse_snapshot_header_info_t) == 80, "impulse_snapshot_header_info_t must be 80 bytes");
 
 #if defined(_WIN32) || defined(__CYGWIN__)
   #if defined(IMPULSE_BUILDING_DLL)
@@ -141,6 +152,8 @@ typedef struct impulse_compiled_query {
     size_t bytecode_length;
     uint8_t* bytecode;
 } impulse_compiled_query_t;
+IMPULSE_STATIC_ASSERT(sizeof(impulse_compiled_query_t) == 2 * sizeof(size_t) + sizeof(uint8_t*),
+                      "impulse_compiled_query_t layout must remain tightly packed");
 /** Opaque handle to streaming snapshot writer */
 typedef struct impulse_writer impulse_writer_t;
 /** Opaque handle to live mutation delta layer */
@@ -292,9 +305,36 @@ IMPULSE_API bool impulse_snapshot_is_reachable(
 
 /**
  * @brief Retrieve human-readable error description for last failure on thread.
- * @return Thread-local error string.
+ * @return Thread-local NUL-terminated error string (empty string if no error).
  */
 IMPULSE_API const char* impulse_get_last_error(void);
+
+/**
+ * @brief Clear the thread-local last-error string on the calling thread.
+ */
+IMPULSE_API void impulse_clear_last_error(void);
+
+/**
+ * @brief Convert an impulse_status_t code to a static NUL-terminated ASCII string.
+ *        Never allocates, never throws, never returns NULL.
+ */
+IMPULSE_API const char* impulse_status_string(impulse_status_t status);
+
+/**
+ * @brief Return the runtime C-ABI version (matches IMPULSE_ABI_VERSION).
+ */
+IMPULSE_API uint32_t impulse_abi_version(void);
+
+/**
+ * @brief Return the packed library semantic version:
+ *        ((MAJOR << 16) | (MINOR << 8) | PATCH).
+ */
+IMPULSE_API uint32_t impulse_library_version_packed(void);
+
+/**
+ * @brief Return the static NUL-terminated library version string (e.g. "0.11.0").
+ */
+IMPULSE_API const char* impulse_library_version_string(void);
 
 // Snapshot Generator / Writer C-ABI API (For Third-Party Tooling)
 IMPULSE_API impulse_writer_t* impulse_writer_create(const char* output_file_path, uint64_t global_features);

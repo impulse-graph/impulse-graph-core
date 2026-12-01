@@ -14,6 +14,42 @@ const char* impulse_get_last_error(void) {
     return g_last_error.c_str();
 }
 
+void impulse_clear_last_error(void) {
+    impulse_clear_last_error_fast();
+}
+
+const char* impulse_status_string(impulse_status_t status) {
+    int raw = 0;
+    std::memcpy(&raw, &status, sizeof(raw));
+    switch (raw) {
+        case IMPULSE_OK:                              return "IMPULSE_OK";
+        case IMPULSE_ERR_INVALID_MAGIC:               return "IMPULSE_ERR_INVALID_MAGIC";
+        case IMPULSE_ERR_UNSUPPORTED_VERSION:         return "IMPULSE_ERR_UNSUPPORTED_VERSION";
+        case IMPULSE_ERR_UNSUPPORTED_GLOBAL_FEATURE:  return "IMPULSE_ERR_UNSUPPORTED_GLOBAL_FEATURE";
+        case IMPULSE_ERR_UNSUPPORTED_SECTION_FEATURE: return "IMPULSE_ERR_UNSUPPORTED_SECTION_FEATURE";
+        case IMPULSE_ERR_CORRUPT_CHECKSUM:            return "IMPULSE_ERR_CORRUPT_CHECKSUM";
+        case IMPULSE_ERR_IO_FAILURE:                  return "IMPULSE_ERR_IO_FAILURE";
+        case IMPULSE_ERR_INVALID_ARGUMENT:            return "IMPULSE_ERR_INVALID_ARGUMENT";
+        case IMPULSE_ERR_SIGNATURE_MISMATCH:          return "IMPULSE_ERR_SIGNATURE_MISMATCH";
+        case IMPULSE_ERR_BUFFER_OVERFLOW:             return "IMPULSE_ERR_BUFFER_OVERFLOW";
+        default:                                      return "UNKNOWN_STATUS";
+    }
+}
+
+uint32_t impulse_abi_version(void) {
+    return IMPULSE_ABI_VERSION;
+}
+
+uint32_t impulse_library_version_packed(void) {
+    return (static_cast<uint32_t>(IMPULSE_VERSION_MAJOR) << 16) |
+           (static_cast<uint32_t>(IMPULSE_VERSION_MINOR) << 8)  |
+            static_cast<uint32_t>(IMPULSE_VERSION_PATCH);
+}
+
+const char* impulse_library_version_string(void) {
+    return "0.11.0";
+}
+
 static inline bool check_alignment(uint64_t offset, uint64_t align) noexcept {
     if (offset == 0 || align <= 1) return true;
     return (offset & (align - 1)) == 0;
