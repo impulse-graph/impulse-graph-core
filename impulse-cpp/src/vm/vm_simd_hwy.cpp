@@ -522,6 +522,146 @@ void F64CmpWords(uint8_t subop,
     }
 }
 
+template <typename T>
+void Int64CmpWordsTyped(uint8_t subop,
+                        const T* HWY_RESTRICT a,
+                        const T* HWY_RESTRICT b,
+                        bool scalar,
+                        T b_sc,
+                        bool b_sc_ok,
+                        const uint64_t* a_valid,
+                        const uint64_t* b_valid,
+                        uint64_t* HWY_RESTRICT out_valid,
+                        uint64_t* HWY_RESTRICT out_data,
+                        uint32_t n) {
+    const hn::ScalableTag<T> d;
+    const size_t N = hn::Lanes(d);
+    const uint32_t vwords = (n + 63u) >> 6;
+    if (scalar && !b_sc_ok) {
+        std::memset(out_valid, 0, static_cast<size_t>(vwords) * sizeof(uint64_t));
+        std::memset(out_data, 0, static_cast<size_t>(vwords) * sizeof(uint64_t));
+        return;
+    }
+    const auto vbs = hn::Set(d, b_sc);
+    const uint64_t lane_mask = (N >= 64) ? ~0ULL : ((1ULL << N) - 1ULL);
+    for (uint32_t w = 0u; w < vwords; ++w) {
+        uint64_t in_m = a_valid ? a_valid[w] : ~0ULL;
+        if (!scalar) in_m &= b_valid ? b_valid[w] : ~0ULL;
+        uint32_t base = w << 6;
+        uint32_t rem = n - base;
+        uint32_t cnt = (rem < 64u) ? rem : 64u;
+        if (cnt < 64u) in_m &= ((1ULL << cnt) - 1ULL);
+        if (in_m == 0ULL) {
+            out_valid[w] = 0ULL;
+            out_data[w] = 0ULL;
+            continue;
+        }
+        if (cnt == 64u && (64u % N == 0u)) {
+            uint64_t dm = 0ULL;
+            uint8_t mbuf[8] = {};
+            switch (subop) {
+                case 0u:
+                    for (size_t j = 0; j < 64u; j += N) {
+                        const auto va = hn::LoadU(d, a + base + j);
+                        const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
+                        hn::StoreMaskBits(d, hn::Eq(va, vy), mbuf);
+                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                    }
+                    break;
+                case 1u:
+                    for (size_t j = 0; j < 64u; j += N) {
+                        const auto va = hn::LoadU(d, a + base + j);
+                        const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
+                        hn::StoreMaskBits(d, hn::Not(hn::Eq(va, vy)), mbuf);
+                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                    }
+                    break;
+                case 2u:
+                    for (size_t j = 0; j < 64u; j += N) {
+                        const auto va = hn::LoadU(d, a + base + j);
+                        const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
+                        hn::StoreMaskBits(d, hn::Lt(va, vy), mbuf);
+                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                    }
+                    break;
+                case 3u:
+                    for (size_t j = 0; j < 64u; j += N) {
+                        const auto va = hn::LoadU(d, a + base + j);
+                        const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
+                        hn::StoreMaskBits(d, hn::Le(va, vy), mbuf);
+                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                    }
+                    break;
+                case 4u:
+                    for (size_t j = 0; j < 64u; j += N) {
+                        const auto va = hn::LoadU(d, a + base + j);
+                        const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
+                        hn::StoreMaskBits(d, hn::Gt(va, vy), mbuf);
+                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                    }
+                    break;
+                case 5u:
+                    for (size_t j = 0; j < 64u; j += N) {
+                        const auto va = hn::LoadU(d, a + base + j);
+                        const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
+                        hn::StoreMaskBits(d, hn::Ge(va, vy), mbuf);
+                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                    }
+                    break;
+                default:
+                    break;
+            }
+            out_valid[w] = in_m;
+            out_data[w]  = in_m & dm;
+            continue;
+        }
+        uint64_t dm = 0ULL;
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            if (((in_m >> j) & 1ULL) == 0ULL) continue;
+            T x = a[base + j];
+            T y = scalar ? b_sc : b[base + j];
+            bool res = false;
+            if (subop == 0u) res = (x == y);
+            else if (subop == 1u) res = (x != y);
+            else if (subop == 2u) res = (x <  y);
+            else if (subop == 3u) res = (x <= y);
+            else if (subop == 4u) res = (x >  y);
+            else if (subop == 5u) res = (x >= y);
+            if (res) dm |= (1ULL << j);
+        }
+        out_valid[w] = in_m;
+        out_data[w]  = dm;
+    }
+}
+
+void I64CmpWords(uint8_t subop,
+                 bool is_unsigned,
+                 const int64_t* HWY_RESTRICT a,
+                 const int64_t* HWY_RESTRICT b,
+                 bool scalar,
+                 int64_t b_sc,
+                 bool b_sc_ok,
+                 const uint64_t* a_valid,
+                 const uint64_t* b_valid,
+                 uint64_t* HWY_RESTRICT out_valid,
+                 uint64_t* HWY_RESTRICT out_data,
+                 uint32_t n) {
+    if (is_unsigned) {
+        Int64CmpWordsTyped<uint64_t>(
+            subop,
+            reinterpret_cast<const uint64_t*>(a),
+            reinterpret_cast<const uint64_t*>(b),
+            scalar,
+            static_cast<uint64_t>(b_sc),
+            b_sc_ok,
+            a_valid, b_valid, out_valid, out_data, n);
+    } else {
+        Int64CmpWordsTyped<int64_t>(
+            subop, a, b, scalar, b_sc, b_sc_ok,
+            a_valid, b_valid, out_valid, out_data, n);
+    }
+}
+
 void BitsetOpWords(uint8_t subop,
                    const uint64_t* HWY_RESTRICT a,
                    const uint64_t* HWY_RESTRICT b,
@@ -616,6 +756,7 @@ HWY_EXPORT(F64ArithScalarValid);
 HWY_EXPORT(F64ArithUnaryValid);
 HWY_EXPORT(F64PackValidWords);
 HWY_EXPORT(F64CmpWords);
+HWY_EXPORT(I64CmpWords);
 HWY_EXPORT(BitsetOpWords);
 HWY_EXPORT(F64SimMetric);
 
@@ -655,6 +796,13 @@ void f64_cmp_words(uint8_t subop, const double* a, const double* b, bool scalar,
                    const uint64_t* a_valid, const uint64_t* b_valid, uint64_t* out_valid, uint64_t* out_data,
                    uint32_t n) noexcept {
     HWY_DYNAMIC_DISPATCH(F64CmpWords)(subop, a, b, scalar, b_sc, b_sc_ok, a_valid, b_valid, out_valid, out_data, n);
+}
+
+void i64_cmp_words(uint8_t subop, bool is_unsigned, const int64_t* a, const int64_t* b, bool scalar,
+                   int64_t b_sc, bool b_sc_ok, const uint64_t* a_valid, const uint64_t* b_valid,
+                   uint64_t* out_valid, uint64_t* out_data, uint32_t n) noexcept {
+    HWY_DYNAMIC_DISPATCH(I64CmpWords)(subop, is_unsigned, a, b, scalar, b_sc, b_sc_ok,
+                                      a_valid, b_valid, out_valid, out_data, n);
 }
 
 void bitset_op_words(uint8_t subop, const uint64_t* a, const uint64_t* b, uint64_t* out, size_t nwords) noexcept {
