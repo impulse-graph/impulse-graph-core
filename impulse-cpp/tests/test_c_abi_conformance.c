@@ -37,7 +37,8 @@
           char _msg[512]; \
           int _n = snprintf(_msg, sizeof(_msg), "C11 CONFORMANCE ASSERTION FAILED: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
           if (_n > 0) { \
-              (void)write(g_diag_fd, _msg, (size_t)_n); \
+              ssize_t _wr = write(g_diag_fd, _msg, (size_t)_n); \
+              (void)_wr; \
           } \
           abort(); \
       } \
