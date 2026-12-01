@@ -9,6 +9,16 @@
 #include <string>
 #include <vector>
 
+#if defined(__has_feature)
+  #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    #define IMPULSE_TEST_SANITIZER_ACTIVE 1
+  #endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  #define IMPULSE_TEST_SANITIZER_ACTIVE 1
+#endif
+
+#ifndef IMPULSE_TEST_SANITIZER_ACTIVE
 static thread_local bool g_count_allocs = false;
 static thread_local size_t g_alloc_count = 0;
 
@@ -28,6 +38,7 @@ void operator delete(void* p) noexcept {
 void operator delete(void* p, std::size_t) noexcept {
     std::free(p);
 }
+#endif
 
 #define TEST_ASSERT(cond) do { \
     if (!(cond)) { \
@@ -83,13 +94,17 @@ static void test_statement_lifecycle_cypher_and_reuse(const impulse_snapshot_t* 
 
     // Zero-alloc reuse with seed = 1 -> reaches node 3
     TEST_ASSERT(impulse_stmt_bind_node(stmt, "$seed", 1) == IMPULSE_OK);
+#ifndef IMPULSE_TEST_SANITIZER_ACTIVE
     g_alloc_count = 0;
     g_count_allocs = true;
+#endif
     for (int iter = 0; iter < 50; ++iter) {
         TEST_ASSERT(impulse_stmt_execute(stmt, buffer.data(), buffer.size()) == IMPULSE_OK);
     }
+#ifndef IMPULSE_TEST_SANITIZER_ACTIVE
     g_count_allocs = false;
     TEST_ASSERT(g_alloc_count == 0);
+#endif
     words = static_cast<const uint64_t*>(impulse_stmt_column_data(stmt, 0));
     TEST_ASSERT((words[0] & 0xFULL) == (1ULL << 3));
 
