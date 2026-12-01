@@ -102,6 +102,11 @@ set(IMPULSE_CORE_SOURCES
 # --- Shared Library (.dylib / .so / .dll) --------------------------------
 add_library(impulse_graph SHARED ${IMPULSE_CORE_SOURCES})
 target_compile_definitions(impulse_graph PRIVATE IMPULSE_BUILDING_DLL)
+set_target_properties(impulse_graph PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
 target_include_directories(impulse_graph PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
@@ -229,7 +234,28 @@ if(IMPULSE_BUILD_TESTS)
     add_executable(vm_fixture_batch_runner tests/vm_fixture_batch_runner.cpp)
     target_link_libraries(vm_fixture_batch_runner PRIVATE impulse_graph_static)
 
+    # Pure-C11 C-ABI conformance test linked against the SHARED library
+    add_executable(test_c_abi_conformance tests/test_c_abi_conformance.c)
+    set_target_properties(test_c_abi_conformance PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    if(MSVC)
+        target_compile_options(test_c_abi_conformance PRIVATE /W4 /WX)
+    else()
+        target_compile_options(test_c_abi_conformance PRIVATE -Wall -Wextra -Werror -pedantic)
+    endif()
+    target_link_libraries(test_c_abi_conformance PRIVATE impulse_graph)
+    add_test(NAME test_c_abi_conformance COMMAND test_c_abi_conformance)
+
     find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME test_c_abi_hygiene
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_c_abi_hygiene.py
+                         --src-dir ${CMAKE_CURRENT_SOURCE_DIR}/src
+                         --lib $<TARGET_FILE:impulse_graph>)
+    endif()
     set(_IMPULSE_VM_ASM_SUITE "")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../spec/tools/run_vm_asm_suite.py")
         set(_IMPULSE_VM_ASM_SUITE "${CMAKE_CURRENT_SOURCE_DIR}/../spec/tools/run_vm_asm_suite.py")

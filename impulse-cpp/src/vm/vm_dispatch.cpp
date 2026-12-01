@@ -318,6 +318,30 @@ impulse_vm_status_t execute_words_internal(
   #pragma GCC diagnostic pop
 #endif
 
+extern "C" IMPULSE_API const char* impulse_vm_status_string(impulse_vm_status_t status) {
+    switch (status) {
+        case IMPULSE_VM_OK:                      return "IMPULSE_VM_OK";
+        case IMPULSE_VM_ERR_INVALID_OPCODE:      return "IMPULSE_VM_ERR_INVALID_OPCODE";
+        case IMPULSE_VM_ERR_OUT_OF_BOUNDS:       return "IMPULSE_VM_ERR_OUT_OF_BOUNDS";
+        case IMPULSE_VM_ERR_NULL_SNAPSHOT:       return "IMPULSE_VM_ERR_NULL_SNAPSHOT";
+        case IMPULSE_VM_ERR_STACK_OVERFLOW:      return "IMPULSE_VM_ERR_STACK_OVERFLOW";
+        case IMPULSE_VM_ERR_STACK_UNDERFLOW:     return "IMPULSE_VM_ERR_STACK_UNDERFLOW";
+        case IMPULSE_VM_ERR_INVALID_OPERAND:     return "IMPULSE_VM_ERR_INVALID_OPERAND";
+        case IMPULSE_VM_ERR_USER_THROW:          return "IMPULSE_VM_ERR_USER_THROW";
+        case IMPULSE_VM_ERR_ASSERTION_FAILED:    return "IMPULSE_VM_ERR_ASSERTION_FAILED";
+        case IMPULSE_VM_ERR_TRAP:                return "IMPULSE_VM_ERR_TRAP";
+        case IMPULSE_VM_ERR_DOMAIN_MISMATCH:     return "IMPULSE_VM_ERR_DOMAIN_MISMATCH";
+        case IMPULSE_VM_ERR_BUFFER_OVERFLOW:     return "IMPULSE_VM_ERR_BUFFER_OVERFLOW";
+        case IMPULSE_VM_ERR_FLOATING_POINT:      return "IMPULSE_VM_ERR_FLOATING_POINT";
+        case IMPULSE_VM_ERR_GAS_EXHAUSTED:       return "IMPULSE_VM_ERR_GAS_EXHAUSTED";
+        case IMPULSE_VM_ERR_TYPE_MISMATCH:       return "IMPULSE_VM_ERR_TYPE_MISMATCH";
+        case IMPULSE_VM_ERR_VALIDATION_FAILED:   return "IMPULSE_VM_ERR_VALIDATION_FAILED";
+        case IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW: return "IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW";
+        case IMPULSE_VM_ERR_DIV_BY_ZERO:         return "IMPULSE_VM_ERR_DIV_BY_ZERO";
+        default:                                 return "UNKNOWN_VM_STATUS";
+    }
+}
+
 extern "C" IMPULSE_API impulse_vm_status_t impulse_workspace_init(
     void* scratch_buf,
     size_t scratch_bytes,
@@ -325,13 +349,18 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_workspace_init(
 ) {
     using namespace impulse::vm;
     if (!scratch_buf || !out_ws) {
+        impulse_set_last_error("impulse_workspace_init: scratch_buf and out_ws must not be NULL");
         return IMPULSE_VM_ERR_INVALID_OPERAND;
     }
     if ((reinterpret_cast<uintptr_t>(scratch_buf) & 127u) != 0u) {
+        impulse_set_last_error("impulse_workspace_init: scratch_buf must be 128-byte aligned");
         return IMPULSE_VM_ERR_INVALID_OPERAND;
     }
     size_t header_aligned = (sizeof(impulse_vm_workspace_t) + 127u) & ~size_t(127u);
     if (scratch_bytes < header_aligned + 1024u) {
+        impulse_set_last_error("impulse_workspace_init: scratch_bytes too small (required at least " +
+                               std::to_string(header_aligned + 1024u) + " bytes, provided " +
+                               std::to_string(scratch_bytes) + " bytes)");
         return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
     }
 
@@ -355,6 +384,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_workspace_init(
 
     ws->reset_execution_state();
     *out_ws = ws;
+    impulse_clear_last_error_fast();
     return IMPULSE_VM_OK;
 }
 
@@ -1042,8 +1072,14 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_prepare_snapshot(
     const impulse_snapshot_t* snapshot
 ) {
     using namespace impulse::vm;
-    if (!snapshot) return IMPULSE_VM_ERR_NULL_SNAPSHOT;
-    if (snapshot->vm_cached_view.load(std::memory_order_acquire) != nullptr) return IMPULSE_VM_OK;
+    if (!snapshot) {
+        impulse_set_last_error("impulse_vm_prepare_snapshot: snapshot must not be NULL");
+        return IMPULSE_VM_ERR_NULL_SNAPSHOT;
+    }
+    if (snapshot->vm_cached_view.load(std::memory_order_acquire) != nullptr) {
+        impulse_clear_last_error_fast();
+        return IMPULSE_VM_OK;
+    }
 
     std::lock_guard<std::mutex> lock(snapshot->vm_view_mutex);
     if (snapshot->vm_cached_view.load(std::memory_order_acquire) != nullptr) return IMPULSE_VM_OK;
@@ -1168,9 +1204,11 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
 ) {
     using namespace impulse::vm;
     if (!impb_bytes || !scratch_ws || scratch_ws->magic != kWorkspaceMagic) {
+        impulse_set_last_error("impulse_vm_execute: impb_bytes and initialized scratch_ws are required");
         return IMPULSE_VM_ERR_INVALID_OPERAND;
     }
     if (result_buf != nullptr && (reinterpret_cast<uintptr_t>(result_buf) & 63u) != 0u) {
+        impulse_set_last_error("impulse_vm_execute: result_buf must be 64-byte aligned");
         return IMPULSE_VM_ERR_INVALID_OPERAND;
     }
     if (out_result_bytes) {
@@ -1181,6 +1219,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
     // Acquire non-reentrancy CAS guard BEFORE mutating any workspace state!
     uint32_t expected = 0u;
     if (!scratch_ws->in_use.compare_exchange_strong(expected, 1u, std::memory_order_acquire)) {
+        impulse_set_last_error("impulse_vm_execute: workspace is already in use by another concurrent call");
         return IMPULSE_VM_ERR_INVALID_OPERAND;
     }
     struct InUseGuard {
@@ -1192,6 +1231,9 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
     if (vr.status != IMPULSE_VM_OK) {
         scratch_ws->state.pc = vr.bad_pc;
         scratch_ws->status = vr.status;
+        impulse_set_last_error(std::string("impulse_vm_execute: bytecode validation failed (") +
+                               impulse_vm_status_string(vr.status) + ") at PC=" +
+                               std::to_string(vr.bad_pc));
         return vr.status;
     }
 
@@ -1201,10 +1243,15 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
     if (hdr.required_domains > 0u) {
         if (!snapshot) {
             scratch_ws->status = IMPULSE_VM_ERR_NULL_SNAPSHOT;
+            impulse_set_last_error("impulse_vm_execute: program requires snapshot domains but snapshot is NULL");
             return IMPULSE_VM_ERR_NULL_SNAPSHOT;
         }
         if (snapshot->domains.size() < hdr.required_domains) {
             scratch_ws->status = IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+            impulse_set_last_error("impulse_vm_execute: snapshot has " +
+                                   std::to_string(snapshot->domains.size()) +
+                                   " domains, program requires " +
+                                   std::to_string(hdr.required_domains));
             return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
         }
     }
@@ -1223,6 +1270,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
     uint64_t* words = scratch_ws->arena.alloc_array<uint64_t>(hdr.code_word_count, 8);
     if (!words) {
         scratch_ws->status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+        impulse_set_last_error("impulse_vm_execute: scratch workspace exhausted allocating code words");
         return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
     }
     std::memcpy(words,
@@ -1235,12 +1283,14 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
                                 static_cast<size_t>(hdr.code_word_count) * sizeof(uint64_t);
         if (!decode_impb_const_pool(cp_ptr, hdr.const_pool_bytes, *scratch_ws)) {
             scratch_ws->status = IMPULSE_VM_ERR_VALIDATION_FAILED;
+            impulse_set_last_error("impulse_vm_execute: failed to decode .impb constant pool");
             return IMPULSE_VM_ERR_VALIDATION_FAILED;
         }
     }
 
     if (!bind_c_abi_params(params, *scratch_ws)) {
         scratch_ws->status = IMPULSE_VM_ERR_INVALID_OPERAND;
+        impulse_set_last_error("impulse_vm_execute: invalid host parameter binding");
         return IMPULSE_VM_ERR_INVALID_OPERAND;
     }
 
@@ -1253,6 +1303,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
         } else {
             if (!build_snapshot_view_from_imps(snapshot, scratch_ws->arena, view)) {
                 scratch_ws->status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                impulse_set_last_error("impulse_vm_execute: scratch workspace exhausted building snapshot view");
                 return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
             }
             view_ptr = &view;
@@ -1264,8 +1315,17 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
         impulse_vm_status_t ser_st = serialize_outputs_to_result_buf(*scratch_ws, result_buf, result_cap, out_result_bytes);
         if (ser_st != IMPULSE_VM_OK) {
             scratch_ws->status = ser_st;
+            impulse_set_last_error(std::string("impulse_vm_execute: output serialization failed: ") +
+                                   impulse_vm_status_string(ser_st));
             return ser_st;
         }
+    }
+    if (st != IMPULSE_VM_OK) {
+        impulse_set_last_error(std::string("impulse_vm_execute: VM trapped with ") +
+                               impulse_vm_status_string(st) + " at PC=" +
+                               std::to_string(scratch_ws->state.pc));
+    } else {
+        impulse_clear_last_error_fast();
     }
     return st;
 }

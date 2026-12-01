@@ -20,11 +20,15 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
 ) {
     using namespace impulse::vm;
     if (!impb_bytes || !out_plan || impb_len < sizeof(impulse_impb_header_t)) {
+        impulse_set_last_error("impulse_vm_plan_memory: invalid impb_bytes, impb_len, or NULL out_plan");
         return IMPULSE_VM_ERR_INVALID_OPERAND;
     }
 
     impulse_vm_validation_t vr = impulse_vm_validate(impb_bytes, impb_len);
     if (vr.status != IMPULSE_VM_OK) {
+        impulse_set_last_error(std::string("impulse_vm_plan_memory: bytecode validation failed (") +
+                               impulse_vm_status_string(vr.status) + ") at PC=" +
+                               std::to_string(vr.bad_pc));
         return vr.status;
     }
 
@@ -119,11 +123,13 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
         min_scratch > (std::numeric_limits<size_t>::max)() - 127u ||
         guaranteed > (std::numeric_limits<size_t>::max)() - 127u ||
         max_result > (std::numeric_limits<size_t>::max)() - 63u) {
+        impulse_set_last_error("impulse_vm_plan_memory: memory plan size overflow");
         return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
     }
 
     out_plan->min_scratch_bytes        = (min_scratch + 127u) & ~size_t(127u);
     out_plan->guaranteed_scratch_bytes = (guaranteed + 127u) & ~size_t(127u);
     out_plan->max_result_bytes         = (max_result + 63u) & ~size_t(63u);
+    impulse_clear_last_error_fast();
     return IMPULSE_VM_OK;
 }
