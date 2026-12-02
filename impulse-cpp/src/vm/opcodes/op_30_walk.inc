@@ -176,9 +176,14 @@ VM_OP_CASE(WALK) {
             }
             const uint32_t row_off_len = rel->row_off_len;
             const uint8_t tgt_w = (rel->tgt_node_width != 0u) ? rel->tgt_node_width : rel->node_id_width;
-            const bool fast32_mmap = (rel->csr_row_off_raw != nullptr && rel->edge_idx_width == 4u && tgt_w == 4u);
-            const uint32_t* __restrict ro32 = fast32_mmap ? reinterpret_cast<const uint32_t*>(rel->csr_row_off_raw) : nullptr;
+            const bool has_ro32 = (rel->csr_row_off_raw != nullptr && rel->edge_idx_width == 4u);
+            const bool fast32_mmap = (has_ro32 && tgt_w == 4u);
+            const bool fast16_mmap = (has_ro32 && tgt_w == 2u);
+            const bool fast64_mmap = (has_ro32 && tgt_w == 8u);
+            const uint32_t* __restrict ro32 = has_ro32 ? reinterpret_cast<const uint32_t*>(rel->csr_row_off_raw) : nullptr;
+            const uint16_t* __restrict ct16 = fast16_mmap ? reinterpret_cast<const uint16_t*>(rel->csr_col_idx_raw) : nullptr;
             const uint32_t* __restrict ct32 = fast32_mmap ? reinterpret_cast<const uint32_t*>(rel->csr_col_idx_raw) : nullptr;
+            const uint64_t* __restrict ct64 = fast64_mmap ? reinterpret_cast<const uint64_t*>(rel->csr_col_idx_raw) : nullptr;
             bool st_flag = ws.flag_st();
             uint32_t vis_cnt = 0u;
 
@@ -196,6 +201,41 @@ VM_OP_CASE(WALK) {
                             for (uint32_t e = e0; e < e1; ++e) {
                                 uint32_t v = ct32[e];
                                 if (v < n_out) next_bits[v >> 6] |= (1ULL << (v & 63u));
+                            }
+                        } while (word != 0ULL);
+                    }
+                } else if (fast16_mmap) {
+                    for (size_t w = min_w; w <= max_w; ++w) {
+                        uint64_t word = cur_bits[w];
+                        if (!word) continue;
+                        const uint32_t base = static_cast<uint32_t>(w << 6);
+                        do {
+                            uint32_t u = base + static_cast<uint32_t>(std::countr_zero(word));
+                            word &= (word - 1ULL);
+                            if (u + 1u >= row_off_len) continue;
+                            uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
+                            for (uint32_t e = e0; e < e1; ++e) {
+                                uint32_t v = static_cast<uint32_t>(ct16[e]);
+                                if (v < n_out) next_bits[v >> 6] |= (1ULL << (v & 63u));
+                            }
+                        } while (word != 0ULL);
+                    }
+                } else if (fast64_mmap) {
+                    for (size_t w = min_w; w <= max_w; ++w) {
+                        uint64_t word = cur_bits[w];
+                        if (!word) continue;
+                        const uint32_t base = static_cast<uint32_t>(w << 6);
+                        do {
+                            uint32_t u = base + static_cast<uint32_t>(std::countr_zero(word));
+                            word &= (word - 1ULL);
+                            if (u + 1u >= row_off_len) continue;
+                            uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
+                            for (uint32_t e = e0; e < e1; ++e) {
+                                uint64_t v64 = ct64[e];
+                                if (v64 < static_cast<uint64_t>(n_out)) {
+                                    uint32_t v = static_cast<uint32_t>(v64);
+                                    next_bits[v >> 6] |= (1ULL << (v & 63u));
+                                }
                             }
                         } while (word != 0ULL);
                     }
@@ -258,6 +298,35 @@ VM_OP_CASE(WALK) {
                         for (uint32_t e = e0; e < e1; ++e) {
                             uint32_t v = ct32[e];
                             if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
+                        }
+                    }
+                    for (size_t w = 0; w < n_words; ++w) {
+                        vis_cnt += static_cast<uint32_t>(std::popcount(vis_bits[w]));
+                    }
+                } else if (fast16_mmap && !excl_bits) {
+                    for (uint32_t i = 0; i < s_src_len; ++i) {
+                        uint32_t u = s_src[i];
+                        if (row_off_len == 0u || u >= row_off_len - 1u) continue;
+                        uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
+                        for (uint32_t e = e0; e < e1; ++e) {
+                            uint32_t v = static_cast<uint32_t>(ct16[e]);
+                            if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
+                        }
+                    }
+                    for (size_t w = 0; w < n_words; ++w) {
+                        vis_cnt += static_cast<uint32_t>(std::popcount(vis_bits[w]));
+                    }
+                } else if (fast64_mmap && !excl_bits) {
+                    for (uint32_t i = 0; i < s_src_len; ++i) {
+                        uint32_t u = s_src[i];
+                        if (row_off_len == 0u || u >= row_off_len - 1u) continue;
+                        uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
+                        for (uint32_t e = e0; e < e1; ++e) {
+                            uint64_t v64 = ct64[e];
+                            if (v64 < static_cast<uint64_t>(n_out)) {
+                                uint32_t v = static_cast<uint32_t>(v64);
+                                vis_bits[v >> 6] |= (1ULL << (v & 63u));
+                            }
                         }
                     }
                     for (size_t w = 0; w < n_words; ++w) {
@@ -441,8 +510,56 @@ VM_OP_CASE(WALK) {
                 }
             }
             const uint32_t csc_rows = rel->csc_row_off_len;
+            const uint8_t src_w = (rel->src_node_width != 0u) ? rel->src_node_width : rel->node_id_width;
+            const bool csc_ro32 = (rel->edge_idx_width == 4u);
+            const uint32_t* __restrict cro32 = csc_ro32 ? reinterpret_cast<const uint32_t*>(rel->csc_row_off_raw) : nullptr;
             uint32_t vis_cnt = 0u;
-            for (uint32_t i = 0; i < s_src_len; ++i) {
+            if (csc_ro32 && src_w == 4u && !excl_bits) {
+                const uint32_t* __restrict cs32 = reinterpret_cast<const uint32_t*>(rel->csc_col_idx_raw);
+                for (uint32_t i = 0; i < s_src_len; ++i) {
+                    uint32_t u = s_src[i];
+                    if (u + 1u >= csc_rows) continue;
+                    uint32_t e0 = cro32[u], e1 = cro32[u + 1u];
+                    for (uint32_t e = e0; e < e1; ++e) {
+                        uint32_t v = cs32[e];
+                        if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
+                    }
+                }
+                for (size_t w = 0; w < n_words; ++w) {
+                    vis_cnt += static_cast<uint32_t>(std::popcount(vis_bits[w]));
+                }
+            } else if (csc_ro32 && src_w == 2u && !excl_bits) {
+                const uint16_t* __restrict cs16 = reinterpret_cast<const uint16_t*>(rel->csc_col_idx_raw);
+                for (uint32_t i = 0; i < s_src_len; ++i) {
+                    uint32_t u = s_src[i];
+                    if (u + 1u >= csc_rows) continue;
+                    uint32_t e0 = cro32[u], e1 = cro32[u + 1u];
+                    for (uint32_t e = e0; e < e1; ++e) {
+                        uint32_t v = static_cast<uint32_t>(cs16[e]);
+                        if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
+                    }
+                }
+                for (size_t w = 0; w < n_words; ++w) {
+                    vis_cnt += static_cast<uint32_t>(std::popcount(vis_bits[w]));
+                }
+            } else if (csc_ro32 && src_w == 8u && !excl_bits) {
+                const uint64_t* __restrict cs64 = reinterpret_cast<const uint64_t*>(rel->csc_col_idx_raw);
+                for (uint32_t i = 0; i < s_src_len; ++i) {
+                    uint32_t u = s_src[i];
+                    if (u + 1u >= csc_rows) continue;
+                    uint32_t e0 = cro32[u], e1 = cro32[u + 1u];
+                    for (uint32_t e = e0; e < e1; ++e) {
+                        uint64_t v64 = cs64[e];
+                        if (v64 < static_cast<uint64_t>(n_out)) {
+                            uint32_t v = static_cast<uint32_t>(v64);
+                            vis_bits[v >> 6] |= (1ULL << (v & 63u));
+                        }
+                    }
+                }
+                for (size_t w = 0; w < n_words; ++w) {
+                    vis_cnt += static_cast<uint32_t>(std::popcount(vis_bits[w]));
+                }
+            } else for (uint32_t i = 0; i < s_src_len; ++i) {
                 uint32_t u = s_src[i];
                 if (u + 1u >= csc_rows) continue;
                 uint32_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);

@@ -132,7 +132,12 @@ VM_OP_CASE(VEC_CMP) {
         bool sc_valid = scalar_rhs && subop == 6u && ws.is_r_valid(s3);
         int64_t sc_val = static_cast<int64_t>(ws.read_r_raw(s3));
 
-        for (uint32_t i = 0; i < n; ++i) {
+        if (!mask && subop <= 5u && n > 0u) {
+            simd::i64_cmp_words(subop, is_u, va->i64_data, vb ? vb->i64_data : nullptr,
+                                scalar_rhs, sb_val, sb_valid,
+                                va->valid_bits, vb ? vb->valid_bits : nullptr,
+                                out_valid, out_data, n);
+        } else for (uint32_t i = 0; i < n; ++i) {
             if (!p4_lane_active(mask, i) || !va->is_valid_at(i)) continue;
             int64_t x = va->i64_data[i];
             if (scalar_rhs ? !sb_valid : !vb->is_valid_at(i)) continue;
