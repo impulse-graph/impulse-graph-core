@@ -44,7 +44,7 @@
   X(OP_WALK, 0x30, WALK, 3, 0x5, 0x03FF, Forbidden) \
   X(OP_WALK_FILTERED, 0x31, WALK_FILTERED, 3, 0x5, 0xFFFF, Forbidden) \
   X(OP_DEGREE, 0x33, DEGREE, 3, 0x1, 0x003F, Forbidden) \
-  X(OP_SPMV, 0x34, SPMV, 3, 0x7, 0x01FF, Forbidden) \
+  X(OP_SPMV, 0x34, SPMV, 3, 0x7, 0xFFFF, Forbidden) \
   X(OP_WALK_MORSEL, 0x35, WALK_MORSEL, 3, 0x1, 0x000F, Header) \
   X(OP_FILTER_MORSEL, 0x36, FILTER_MORSEL, 3, 0x0, 0x0001, Header) \
   X(OP_MORSEL_COMMIT, 0x37, MORSEL_COMMIT, 3, 0x7, 0x03FF, CommitOnly) \
@@ -367,6 +367,13 @@ inline constexpr uint8_t kSPMV_FWD_MAX_TIMES = 5u;
 inline constexpr uint8_t kSPMV_FWD_MIN_MAX = 6u;
 inline constexpr uint8_t kSPMV_FWD_FIRST_SRC = 7u;
 inline constexpr uint8_t kSPMV_FWD_ARGMIN_PLUS = 8u;
+inline constexpr uint8_t kSPMV_FWD_MIN_PLUS_FIXPOINT = 9u;
+inline constexpr uint8_t kSPMV_REV_MIN_PLUS_FIXPOINT = 10u;
+inline constexpr uint8_t kSPMV_FWD_MAX_PLUS_FIXPOINT = 11u;
+inline constexpr uint8_t kSPMV_REV_MAX_PLUS_FIXPOINT = 12u;
+inline constexpr uint8_t kSPMV_FWD_MIN_PLUS_DAG = 13u;
+inline constexpr uint8_t kSPMV_REV_MIN_PLUS_DAG = 14u;
+inline constexpr uint8_t kSPMV_FWD_MAX_PLUS_DAG = 15u;
 inline constexpr uint8_t kWALK_MORSEL_FWD = 0u;
 inline constexpr uint8_t kWALK_MORSEL_REV = 1u;
 inline constexpr uint8_t kWALK_MORSEL_COO_FWD = 2u;

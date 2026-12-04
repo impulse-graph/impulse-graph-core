@@ -41,6 +41,10 @@ VM_OP_CASE(LANE_WALK) {
         if (edge_mask->length < rel->col_tgt_len) {
             ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
         }
+        if (needs_rev && rel->csc_edge_id_raw == nullptr &&
+            rel->csc_row_off_len > 0u && rel->csc_row_off(rel->csc_row_off_len - 1u) > 0u) {
+            ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH();
+        }
     }
 
     if (subop == 0u && (flags & (FLAG_MASKED_S3 | FLAG_ACCUM)) == 0u) {

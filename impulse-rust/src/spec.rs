@@ -206,6 +206,7 @@ pub const IMP_REL_FEATURE_WEIGHTED: u64 = 1 << 1;
 pub const IMP_REL_FEATURE_VIRTUAL: u64 = 1 << 2;
 pub const IMPULSE_SECTION_FEAT_HAS_COO: u64 = 1 << 8;
 pub const IMPULSE_SECTION_FEAT_COO_EXPLICIT_EDGE_IDS: u64 = 1 << 9;
+pub const IMPULSE_SECTION_FEAT_CSC_EDGE_IDS: u64 = 1 << 10;
 
 pub const IMP_REL_CARDINALITY_SHIFT: u64 = 3;
 pub const IMP_REL_CARDINALITY_MASK: u64 = 3 << 3;
@@ -610,7 +611,8 @@ pub struct RelationDirectoryEntryV011 {
     pub coo_edge_id_offset: u64,      // 0xA0..0xA7
     pub coo_edge_id_bytes: u64,       // 0xA8..0xAF
     pub coo_order: u8,                // 0xB0 (0=UNSORTED, 1=SRC, 2=SRC_TGT, 3=TGT, 4=TGT_SRC)
-    pub reserved3: [u8; 15],          // 0xB1..0xBF
+    pub reserved3: [u8; 7],           // 0xB1..0xB7
+    pub csc_edge_id_offset: u64,      // 0xB8..0xBF (optional 128B-aligned CSC->CSR edge IDs)
 }
 
 const_assert_eq!(std::mem::size_of::<RelationDirectoryEntryV011>(), 192);

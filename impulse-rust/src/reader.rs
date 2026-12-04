@@ -35,6 +35,7 @@ pub struct RelationInfo {
     pub csc_row_off_bytes: u64,
     pub csc_col_idx_offset: u64,
     pub csc_col_idx_bytes: u64,
+    pub csc_edge_id_offset: u64,
     pub coo_src_offset: u64,
     pub coo_src_bytes: u64,
     pub coo_tgt_offset: u64,
@@ -491,6 +492,7 @@ impl SnapshotReader {
                     coo_edge_id_offset,
                     coo_edge_id_bytes,
                     coo_order,
+                    csc_edge_id_offset,
                 ) = if is_v11 {
                     if cur + std::mem::size_of::<RelationDirectoryEntryV011>() > slice.len() {
                         return Err(ImpulseError::BufferOverflow);
@@ -513,6 +515,7 @@ impl SnapshotReader {
                         v11.coo_edge_id_offset,
                         v11.coo_edge_id_bytes,
                         v11.coo_order,
+                        v11.csc_edge_id_offset,
                     )
                 } else {
                     if cur + std::mem::size_of::<RelationDirectoryEntry>() > slice.len() {
@@ -524,7 +527,7 @@ impl SnapshotReader {
                         )
                     };
                     cur += std::mem::size_of::<RelationDirectoryEntry>();
-                    (v10, 0, 0, 0, 0, 0, 0, 0)
+                    (v10, 0, 0, 0, 0, 0, 0, 0, 0)
                 };
 
                 let attr_count = rel_entry.attr_count as usize;
@@ -671,6 +674,7 @@ impl SnapshotReader {
                     csc_row_off_bytes: rel_entry.csc_row_off_bytes,
                     csc_col_idx_offset: rel_entry.csc_col_idx_offset,
                     csc_col_idx_bytes: rel_entry.csc_col_idx_bytes,
+                    csc_edge_id_offset,
                     coo_src_offset,
                     coo_src_bytes,
                     coo_tgt_offset,
@@ -815,6 +819,7 @@ impl SnapshotReader {
                     csc_row_off_bytes: 0,
                     csc_col_idx_offset: 0,
                     csc_col_idx_bytes: 0,
+                    csc_edge_id_offset: 0,
                     coo_src_offset: 0,
                     coo_src_bytes: 0,
                     coo_tgt_offset: 0,

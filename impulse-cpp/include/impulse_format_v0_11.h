@@ -48,6 +48,9 @@ extern "C" {
 #ifndef IMPULSE_SECTION_FEAT_COO_EXPLICIT_EDGE_IDS
 #define IMPULSE_SECTION_FEAT_COO_EXPLICIT_EDGE_IDS 0x0000000000000200ULL
 #endif
+#ifndef IMPULSE_SECTION_FEAT_CSC_EDGE_IDS
+#define IMPULSE_SECTION_FEAT_CSC_EDGE_IDS 0x0000000000000400ULL
+#endif
 
 // Relation Directory SectionFeatures Bitmask (Spec v0.11.0 §2.4 / §3.3.4)
 #ifndef IMP_REL_FEATURE_INCLUDE_CSC
@@ -132,7 +135,8 @@ typedef struct impulse_relation_directory_entry_v0_11_t {
     uint64_t coo_edge_id_offset;      // Optional 128B-aligned file offset to COO canonical edge IDs (0 = identity e = i)
     uint64_t coo_edge_id_bytes;       // Byte size of COO canonical edge IDs (0 when identity)
     uint8_t coo_order;                // COO physical ordering enum (0=UNSORTED, 1=SRC, 2=SRC_TGT, 3=TGT, 4=TGT_SRC)
-    uint8_t reserved3[15];            // Reserved v0.11 expansion padding (0x00)
+    uint8_t reserved3[7];             // Reserved v0.11 expansion padding (0x00)
+    uint64_t csc_edge_id_offset;      // Optional 128B-aligned offset to CSC->CSR canonical edge IDs (0 if absent; bytes = edge_count * edge_index_width)
 } impulse_relation_directory_entry_v0_11_t;
 
 // Section 2.4 Node Domain & Edge Relation Attribute Descriptor Entry (44 Bytes, Spec v0.11.0)
@@ -178,6 +182,7 @@ static_assert(sizeof(impulse_domain_catalog_entry_v0_11_t) == 32, "v0.11.0 Domai
 static_assert(offsetof(impulse_domain_catalog_entry_v0_11_t, dense_id_width) == 3, "v0.11.0 dense_id_width must be at offset 3");
 static_assert(sizeof(impulse_relation_directory_entry_v0_11_t) == 192, "v0.11.0 RelationDirectoryEntry must be 192 bytes");
 static_assert(offsetof(impulse_relation_directory_entry_v0_11_t, coo_src_offset) == 128, "v0.11.0 coo_src_offset must be at offset 128");
+static_assert(offsetof(impulse_relation_directory_entry_v0_11_t, csc_edge_id_offset) == 184, "v0.11.0 csc_edge_id_offset must be at offset 184");
 static_assert(offsetof(impulse_relation_directory_entry_v0_11_t, coo_order) == 176, "v0.11.0 coo_order must be at offset 176");
 static_assert(sizeof(impulse_attribute_descriptor_v0_11_t) == 44, "v0.11.0 AttributeDescriptor must be 44 bytes");
 static_assert(sizeof(impulse_index_directory_entry_v0_11_t) == 64, "v0.11.0 IndexDirectoryEntry must be 64 bytes");
