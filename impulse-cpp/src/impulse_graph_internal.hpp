@@ -292,6 +292,7 @@ struct impulse_writer_relation {
     std::vector<uint8_t> col_indices;
     std::vector<uint8_t> csc_row_offsets;
     std::vector<uint8_t> csc_col_indices;
+    std::vector<uint8_t> csc_edge_ids;
     std::vector<uint8_t> coo_src;
     std::vector<uint8_t> coo_tgt;
     std::vector<uint8_t> coo_edge_ids;

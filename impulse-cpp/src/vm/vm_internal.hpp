@@ -713,6 +713,68 @@ struct impulse_vm_workspace {
     // Caller-owned bump arena (starts right after this struct, 128B aligned)
     impulse::vm::VmArena arena;
 
+    // Fixed-size pool of arena-allocated f64 vectors for OP_SPMV buffer reuse
+    static constexpr uint32_t kSpmvF64PoolCap = 4u;
+    impulse::vm::VmVector*    spmv_f64_pool[kSpmvF64PoolCap];
+    uint32_t                  spmv_f64_pool_count;
+
+    inline bool is_vec_referenced(const impulse::vm::VmVector* v) const noexcept {
+        if (!v) return false;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            if (v_regs[i] == v) return true;
+        }
+        const uint32_t depth = state.call_depth;
+        for (uint32_t d = 0; d < depth && d < impulse::vm::kMaxCallDepth; ++d) {
+            for (uint32_t i = 0; i < 16u; ++i) {
+                if (call_frames[d].saved_v[i] == v) return true;
+            }
+        }
+        const uint32_t max_spills = (depth + 1u) * impulse::vm::kSpillPerFrame;
+        const uint32_t spill_lim = (max_spills < impulse::vm::kTotalSpillSlots) ? max_spills : impulse::vm::kTotalSpillSlots;
+        for (uint32_t i = 0; i < spill_lim; ++i) {
+            if (spill_slots[i].kind == impulse::vm::kSpillV && spill_slots[i].v_val == v) return true;
+        }
+        for (uint32_t i = 0; i < output_count && i < impulse::vm::kMaxOutputs; ++i) {
+            if (outputs[i].vec == v) return true;
+        }
+        for (uint32_t i = 0; i < param_count && i < impulse::vm::kMaxParams; ++i) {
+            if (params[i].kind == impulse::vm::ParamKind::Vec && params[i].vec == v) return true;
+        }
+        return false;
+    }
+
+    inline impulse::vm::VmVector* acquire_spmv_f64_vec(uint32_t n_out, size_t vwords) noexcept {
+        for (uint32_t i = 0; i < spmv_f64_pool_count; ++i) {
+            impulse::vm::VmVector* cand = spmv_f64_pool[i];
+            if (cand && cand->elem_tag == impulse::vm::kVecTagF64 &&
+                cand->length == n_out && cand->valid_bits != nullptr &&
+                (n_out == 0u || cand->f64_data != nullptr) &&
+                !is_vec_referenced(cand)) {
+                return cand;
+            }
+        }
+        double* out = (n_out > 0u) ? arena.alloc_array<double>(n_out, 8) : nullptr;
+        uint64_t* out_valid = arena.alloc_array<uint64_t>(vwords, 8);
+        auto* ov = static_cast<impulse::vm::VmVector*>(arena.alloc(sizeof(impulse::vm::VmVector), alignof(impulse::vm::VmVector)));
+        if ((n_out > 0u && !out) || !out_valid || !ov) return nullptr;
+        new (ov) impulse::vm::VmVector();
+        ov->elem_tag = impulse::vm::kVecTagF64;
+        ov->length = n_out;
+        ov->f64_data = out;
+        ov->valid_bits = out_valid;
+        if (spmv_f64_pool_count < kSpmvF64PoolCap) {
+            spmv_f64_pool[spmv_f64_pool_count++] = ov;
+        } else {
+            for (uint32_t i = 0; i < kSpmvF64PoolCap; ++i) {
+                if (!is_vec_referenced(spmv_f64_pool[i])) {
+                    spmv_f64_pool[i] = ov;
+                    break;
+                }
+            }
+        }
+        return ov;
+    }
+
     // UB-free accessors for R0..R15 across the 3 cache-line sub-arrays
     inline uint64_t read_r_raw(uint8_t reg) const noexcept {
         if (reg < 4u)  return state.r_regs[reg];
@@ -864,6 +926,10 @@ struct impulse_vm_workspace {
         str_count = 0u;
         str_cap = impulse::vm::kMaxScalarStrings;
         frontier_epoch++;
+        for (uint32_t i = 0; i < kSpmvF64PoolCap; ++i) {
+            spmv_f64_pool[i] = nullptr;
+        }
+        spmv_f64_pool_count = 0u;
         arena.reset_to_mark();
     }
 

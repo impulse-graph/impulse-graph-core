@@ -69,6 +69,7 @@ pub struct WriterRelation {
     pub csc_row_off_bytes: u64,
     pub csc_col_idx_offset: u64,
     pub csc_col_idx_bytes: u64,
+    pub csc_edge_id_offset: u64,
     pub coo_src_offset: u64,
     pub coo_src_bytes: u64,
     pub coo_tgt_offset: u64,
@@ -177,6 +178,7 @@ impl SnapshotWriter {
             csc_row_off_bytes: 0,
             csc_col_idx_offset: 0,
             csc_col_idx_bytes: 0,
+            csc_edge_id_offset: 0,
             coo_src_offset: 0,
             coo_src_bytes: 0,
             coo_tgt_offset: 0,
@@ -723,8 +725,13 @@ impl SnapshotWriter {
             .collect();
 
         // Compute exact Section 2 Directory Table byte length prior to 4KB page padding
-        let emit_vm = self.relations.iter().any(|r| r.include_coo)
-            || self.domains.iter().any(|d| d.dense_id_width != 0);
+        let emit_vm = self.relations.iter().any(|r| {
+            r.include_coo
+                || (r.include_csc
+                    && r.csc_override.is_none()
+                    && r.edge_count > 0
+                    && !r.attributes.is_empty())
+        }) || self.domains.iter().any(|d| d.dense_id_width != 0);
         let target_version = if emit_vm {
             IMPULSE_VERSION_V011
         } else {
@@ -958,78 +965,80 @@ impl SnapshotWriter {
                             .unwrap_or(rel.node_count)
                     }) as usize;
 
-                let (csc_row_offsets, csc_col_indices) = if let Some((ref c_rows, ref c_cols)) =
-                    rel.csc_override
-                {
-                    (c_rows.clone(), c_cols.clone())
-                } else {
-                    // Collect directed pairs (u, v) from forward representation
-                    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(rel.edge_count as usize);
-                    if let Some(ref srcs) = rel.coo_src_indices {
-                        for (&u, &v) in srcs.iter().zip(rel.col_indices.iter()) {
-                            pairs.push((u, v));
-                        }
-                    } else if rel.row_offsets.is_empty() {
-                        for (u, &v) in rel.col_indices.iter().enumerate() {
-                            if v != sentinel {
-                                pairs.push((u as u32, v));
-                            }
-                        }
+                let (csc_row_offsets, csc_col_indices, csc_edge_ids) =
+                    if let Some((ref c_rows, ref c_cols)) = rel.csc_override {
+                        (c_rows.clone(), c_cols.clone(), Vec::new())
                     } else {
-                        let src_n = if rel.node_count > 0 {
-                            rel.node_count as usize
-                        } else {
-                            rel.row_offsets.len().saturating_sub(1)
-                        };
-                        let max_u = src_n.min(rel.row_offsets.len().saturating_sub(1));
-                        let num_edges = rel.col_indices.len();
-                        for u in 0..max_u {
-                            let start = rel.row_offsets[u] as usize;
-                            let end = rel.row_offsets[u + 1] as usize;
-                            if start > end || end > num_edges {
-                                return Err(ImpulseError::InvalidArgument);
+                        // Collect directed pairs (u, v) from forward representation
+                        let mut pairs: Vec<(u32, u32)> =
+                            Vec::with_capacity(rel.edge_count as usize);
+                        if let Some(ref srcs) = rel.coo_src_indices {
+                            for (&u, &v) in srcs.iter().zip(rel.col_indices.iter()) {
+                                pairs.push((u, v));
                             }
-                            for &v in &rel.col_indices[start..end] {
-                                pairs.push((u as u32, v));
-                            }
-                        }
-                    }
-
-                    if want_flat_rev {
-                        let mut flat_rev = vec![sentinel; tgt_node_count];
-                        for &(u, v) in &pairs {
-                            let v_idx = v as usize;
-                            if v_idx < tgt_node_count && flat_rev[v_idx] == sentinel {
-                                flat_rev[v_idx] = u;
-                            }
-                        }
-                        (Vec::new(), flat_rev)
-                    } else {
-                        let mut c_row = vec![0u32; tgt_node_count + 1];
-                        for &(_u, v) in &pairs {
-                            let v_idx = v as usize;
-                            if v_idx < tgt_node_count {
-                                c_row[v_idx + 1] += 1;
-                            }
-                        }
-                        for v in 0..tgt_node_count {
-                            c_row[v + 1] += c_row[v];
-                        }
-                        let mut write_heads = c_row.clone();
-                        let mut c_col = vec![0u32; pairs.len()];
-                        for &(u, v) in &pairs {
-                            let v_idx = v as usize;
-                            if v_idx < tgt_node_count {
-                                let pos = write_heads[v_idx] as usize;
-                                if pos < c_col.len() {
-                                    c_col[pos] = u;
+                        } else if rel.row_offsets.is_empty() {
+                            for (u, &v) in rel.col_indices.iter().enumerate() {
+                                if v != sentinel {
+                                    pairs.push((u as u32, v));
                                 }
-                                write_heads[v_idx] += 1;
+                            }
+                        } else {
+                            let src_n = if rel.node_count > 0 {
+                                rel.node_count as usize
+                            } else {
+                                rel.row_offsets.len().saturating_sub(1)
+                            };
+                            let max_u = src_n.min(rel.row_offsets.len().saturating_sub(1));
+                            let num_edges = rel.col_indices.len();
+                            for u in 0..max_u {
+                                let start = rel.row_offsets[u] as usize;
+                                let end = rel.row_offsets[u + 1] as usize;
+                                if start > end || end > num_edges {
+                                    return Err(ImpulseError::InvalidArgument);
+                                }
+                                for &v in &rel.col_indices[start..end] {
+                                    pairs.push((u as u32, v));
+                                }
                             }
                         }
-                        (c_row, c_col)
-                    }
-                };
+
+                        if want_flat_rev {
+                            let mut flat_rev = vec![sentinel; tgt_node_count];
+                            for &(u, v) in &pairs {
+                                let v_idx = v as usize;
+                                if v_idx < tgt_node_count && flat_rev[v_idx] == sentinel {
+                                    flat_rev[v_idx] = u;
+                                }
+                            }
+                            (Vec::new(), flat_rev, Vec::new())
+                        } else {
+                            let mut c_row = vec![0u32; tgt_node_count + 1];
+                            for &(_u, v) in &pairs {
+                                let v_idx = v as usize;
+                                if v_idx < tgt_node_count {
+                                    c_row[v_idx + 1] += 1;
+                                }
+                            }
+                            for v in 0..tgt_node_count {
+                                c_row[v + 1] += c_row[v];
+                            }
+                            let mut write_heads = c_row.clone();
+                            let mut c_col = vec![0u32; pairs.len()];
+                            let mut c_eid = vec![0u32; pairs.len()];
+                            for (e_idx, &(u, v)) in pairs.iter().enumerate() {
+                                let v_idx = v as usize;
+                                if v_idx < tgt_node_count {
+                                    let pos = write_heads[v_idx] as usize;
+                                    if pos < c_col.len() {
+                                        c_col[pos] = u;
+                                        c_eid[pos] = e_idx as u32;
+                                    }
+                                    write_heads[v_idx] += 1;
+                                }
+                            }
+                            (c_row, c_col, c_eid)
+                        }
+                    };
 
                 if csc_row_offsets.is_empty() {
                     rel.csc_row_off_offset = 0;
@@ -1079,11 +1088,28 @@ impl SnapshotWriter {
                 rel.csc_col_idx_offset = payload_base_offset + payload.len() as u64;
                 rel.csc_col_idx_bytes = csc_col_bytes.len() as u64;
                 payload.extend_from_slice(&csc_col_bytes);
+
+                if emit_vm && !csc_edge_ids.is_empty() {
+                    let csc_eid_bytes: Vec<u8> = if rel.edge_index_width == 8 {
+                        csc_edge_ids
+                            .iter()
+                            .flat_map(|&v| (v as u64).to_le_bytes())
+                            .collect()
+                    } else {
+                        csc_edge_ids.iter().flat_map(|v| v.to_le_bytes()).collect()
+                    };
+                    Self::align_buffer(&mut payload, 128);
+                    rel.csc_edge_id_offset = payload_base_offset + payload.len() as u64;
+                    payload.extend_from_slice(&csc_eid_bytes);
+                } else {
+                    rel.csc_edge_id_offset = 0;
+                }
             } else {
                 rel.csc_row_off_offset = 0;
                 rel.csc_row_off_bytes = 0;
                 rel.csc_col_idx_offset = 0;
                 rel.csc_col_idx_bytes = 0;
+                rel.csc_edge_id_offset = 0;
             }
 
             // Serialize v0.11 dedicated COO arrays if requested
@@ -1251,6 +1277,9 @@ impl SnapshotWriter {
             {
                 sec_features |= IMPULSE_SECTION_FEAT_INCLUDE_CSC;
             }
+            if !is_virtual && rel.csc_edge_id_offset > 0 {
+                sec_features |= IMPULSE_SECTION_FEAT_CSC_EDGE_IDS;
+            }
             if !is_virtual && (rel.include_coo || (rel.coo_src_bytes > 0 && rel.coo_tgt_bytes > 0))
             {
                 sec_features |= IMPULSE_SECTION_FEAT_HAS_COO;
@@ -1311,6 +1340,7 @@ impl SnapshotWriter {
                 ext64[32..40].copy_from_slice(&rel.coo_edge_id_offset.to_le_bytes());
                 ext64[40..48].copy_from_slice(&rel.coo_edge_id_bytes.to_le_bytes());
                 ext64[48] = rel.coo_order;
+                ext64[56..64].copy_from_slice(&rel.csc_edge_id_offset.to_le_bytes());
                 dir_table_bytes.extend_from_slice(&ext64);
             }
 

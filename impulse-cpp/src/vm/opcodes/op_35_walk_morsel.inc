@@ -21,6 +21,11 @@ VM_OP_CASE(WALK_MORSEL) {
     if (is_coo && !rel->has_coo) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
     if (!is_coo && !is_rev && !rel->has_csr && (rel->has_csc || rel->has_coo)) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
     if (!is_coo && is_rev && rel->csc_row_off_raw == nullptr) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
+    if (!is_coo && is_rev && rel->edge_attr_count > 0u && rel->csc_edge_id_raw == nullptr &&
+        rel->csc_row_off_len > 0u && rel->csc_row_off(rel->csc_row_off_len - 1u) > 0u) {
+        ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+        VM_DISPATCH();
+    }
     if (f_src->domain_id != in_dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; VM_DISPATCH(); }
 
     const uint32_t* s_excl = nullptr; uint32_t s_excl_len = 0u;

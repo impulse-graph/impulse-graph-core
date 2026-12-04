@@ -653,6 +653,14 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
                 rels[r].csc_row_off_raw = raw + rd.csc_row_off_offset;
                 rels[r].csc_col_idx_raw = (n_edges > 0u) ? (raw + rd.csc_col_idx_offset) : nullptr;
                 rels[r].csc_row_off_len = csc_rows;
+                if (((rd.section_features & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0ULL || rd.csc_edge_id_offset > 0u) &&
+                    n_edges > 0u) {
+                    const size_t need_eid = static_cast<size_t>(n_edges) * rels[r].edge_idx_width;
+                    if (rd.csc_edge_id_offset == 0u || rd.csc_edge_id_offset > fsz || need_eid > fsz - rd.csc_edge_id_offset) {
+                        return false;
+                    }
+                    rels[r].csc_edge_id_raw = raw + rd.csc_edge_id_offset;
+                }
             }
             if (rels[r].has_coo) {
                 const uint32_t n_edges = static_cast<uint32_t>(rd.edge_count);
