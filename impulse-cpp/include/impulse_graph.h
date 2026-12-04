@@ -410,6 +410,11 @@ IMPULSE_API impulse_status_t impulse_writer_add_relation_ex(
     const void* coo_edge_id_data, uint64_t coo_edge_id_bytes,
     uint8_t coo_order
 );
+IMPULSE_API impulse_status_t impulse_writer_set_relation_csc_edge_ids(
+    impulse_writer_t* writer,
+    uint16_t relation_index,
+    const void* csc_edge_id_data, uint64_t csc_edge_id_bytes
+);
 IMPULSE_API impulse_status_t impulse_writer_add_attribute(
     impulse_writer_t* writer,
     uint16_t relation_index,

@@ -790,7 +790,8 @@ impulse_snapshot_t* impulse_snapshot_open_with_flags(
                 !check_alignment(rel_entry.csc_col_idx_offset, 128) ||
                 (is_v11 && (!check_alignment(rel_entry.coo_src_offset, 128) ||
                             !check_alignment(rel_entry.coo_tgt_offset, 128) ||
-                            !check_alignment(rel_entry.coo_edge_id_offset, 128)))) {
+                            !check_alignment(rel_entry.coo_edge_id_offset, 128) ||
+                            !check_alignment(rel_entry.csc_edge_id_offset, 128)))) {
                 g_last_error = "Unaligned section offset (must be 128B aligned)";
                 if (out_status) *out_status = IMPULSE_ERR_UNSUPPORTED_SECTION_FEATURE;
                 return nullptr;
@@ -1231,6 +1232,34 @@ impulse_snapshot_t* impulse_snapshot_open_with_flags(
                             g_last_error = "CSC source node ID exceeds source domain node_count";
                             if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
                             return nullptr;
+                        }
+                    }
+                }
+
+                if (is_v11 && ((rel.section_features & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0ULL || rel.csc_edge_id_offset > 0)) {
+                    uint64_t req_csc_eid_bytes = 0;
+                    if (!safe_mul(rel.edge_count, edge_width_bytes, &req_csc_eid_bytes)) {
+                        g_last_error = "CSC edge ID byte size overflow";
+                        if (out_status) *out_status = IMPULSE_ERR_BUFFER_OVERFLOW;
+                        return nullptr;
+                    }
+                    if (req_csc_eid_bytes > 0 &&
+                        (rel.csc_edge_id_offset == 0 ||
+                         !check_section_bounds(rel.csc_edge_id_offset, req_csc_eid_bytes, file_size, req_align))) {
+                        g_last_error = "CSC edge IDs section bounds or alignment check failed";
+                        if (out_status) *out_status = IMPULSE_ERR_BUFFER_OVERFLOW;
+                        return nullptr;
+                    }
+                    if (deep_audit && rel.csc_edge_id_offset > 0 && rel.edge_count > 0) {
+                        for (uint64_t p = 0; p < rel.edge_count; ++p) {
+                            uint64_t eid = is_edge64
+                                ? reinterpret_cast<const uint64_t*>(raw + rel.csc_edge_id_offset)[p]
+                                : reinterpret_cast<const uint32_t*>(raw + rel.csc_edge_id_offset)[p];
+                            if (eid >= rel.edge_count) {
+                                g_last_error = "CSC edge ID exceeds relation edge_count";
+                                if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
+                                return nullptr;
+                            }
                         }
                     }
                 }

@@ -1439,6 +1439,169 @@ static void test_imps_string_node_and_edge_attrs() {
     std::printf("test_imps_string_node_and_edge_attrs: PASS\n");
 }
 
+static void test_csc_edge_id_perm_and_spmv_pool_reuse() {
+    using namespace impulse::compiler;
+
+    // 1) .imps v0.11 with non-identity CSC edge-ID permutation (csc_edge_id(p) != p for every edge):
+    //    CSR: e0: 0->2 (w=10), e1: 0->3 (w=100), e2: 1->0 (w=7), e3: 2->1 (w=3), e4: 3->1 (w=50)
+    //    CSC: v=0: {1 (e2)}, v=1: {2 (e3), 3 (e4)}, v=2: {0 (e0)}, v=3: {0 (e1)}
+    const std::string ok_path = v11_tmp_path("v11_csc_edge_id_perm.imps");
+    {
+        impulse_writer_t* w = impulse_writer_create(ok_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Node") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 4) == IMPULSE_OK);
+        const double init_v[4] = {1.0, 2.0, 4.0, 8.0};
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "x", 7, 1, init_v, sizeof(init_v), nullptr, 0) == IMPULSE_OK);
+
+        const uint32_t csr_ro[5] = {0, 2, 3, 4, 5};
+        const uint32_t csr_ct[5] = {2, 3, 0, 1, 1};
+        const uint32_t csc_ro[5] = {0, 1, 3, 4, 5};
+        const uint32_t csc_cs[5] = {1, 2, 3, 0, 0};
+        const uint32_t csc_eid[5] = {2, 3, 4, 0, 1};
+        const double weights[5] = {10.0, 100.0, 7.0, 3.0, 50.0};
+
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, 4, 5, 0,
+            csr_ro, sizeof(csr_ro), csr_ct, sizeof(csr_ct),
+            csc_ro, sizeof(csc_ro), csc_cs, sizeof(csc_cs),
+            nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_set_relation_csc_edge_ids(w, 0, csc_eid, sizeof(csc_eid)) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 0, "w", 7, 1, weights, sizeof(weights), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    }
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap = impulse_snapshot_open(ok_path.c_str(), &st);
+    CHECK(snap != nullptr && st == IMPULSE_OK);
+    CHECK(impulse_vm_prepare_snapshot(snap) == IMPULSE_VM_OK);
+
+    alignas(128) static uint8_t scratch[2 * 1024 * 1024];
+    impulse_vm_workspace_t* ws = nullptr;
+    CHECK(impulse_workspace_init(scratch, sizeof(scratch), &ws) == IMPULSE_VM_OK);
+
+    VmProgramBuilder pb;
+    pb.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, 0, 0, 0, 0, 0, 0, 0, 0);                 // F0 = all(dom 0)
+    pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0 = x
+    pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_REV_MIN_PLUS, 0, 1, 0, 0, 0, 0, 0);     // V1 = rev_min_plus
+    pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_REV_PLUS_TIMES, 0, 2, 0, 0, 0, 0, 0);   // V2 = rev_plus_times
+    pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 1, 0, 0, 0, 0);        // slot 0: V1
+    pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 2, 0, 0, 1, 0);        // slot 1: V2
+    pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+    auto impb = pb.build_impb(0, 0, 1);
+
+    CHECK(impulse_vm_execute(impb.data(), impb.size(), snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK);
+    impulse_vm_output_view_t out_min{}, out_sum{};
+    CHECK(impulse_vm_get_output(ws, 0, &out_min) == 1 && out_min.length == 4u);
+    CHECK(impulse_vm_get_output(ws, 1, &out_sum) == 1 && out_sum.length == 4u);
+    CHECK(std::abs(out_min.f64_data[0] - 14.0) < 1e-9);
+    CHECK(std::abs(out_min.f64_data[1] - 8.0) < 1e-9);
+    CHECK(std::abs(out_min.f64_data[2] - 5.0) < 1e-9);
+    CHECK(std::abs(out_min.f64_data[3] - 52.0) < 1e-9);
+    CHECK(std::abs(out_sum.f64_data[0] - 840.0) < 1e-9);
+    CHECK(std::abs(out_sum.f64_data[1] - 7.0) < 1e-9);
+    CHECK(std::abs(out_sum.f64_data[2] - 6.0) < 1e-9);
+    CHECK(std::abs(out_sum.f64_data[3] - 100.0) < 1e-9);
+    impulse_snapshot_close(snap);
+    std::remove(ok_path.c_str());
+
+    // 2) Legacy .imps without csc_edge_id_offset MUST fail fast on OP_SPMV.rev_* with edge attr
+    const std::string legacy_path = v11_tmp_path("v11_csc_no_edge_id.imps");
+    {
+        impulse_writer_t* w = impulse_writer_create(legacy_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Node") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 4) == IMPULSE_OK);
+        const double init_v[4] = {1.0, 2.0, 4.0, 8.0};
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "x", 7, 1, init_v, sizeof(init_v), nullptr, 0) == IMPULSE_OK);
+        const uint32_t csr_ro[5] = {0, 2, 3, 4, 5};
+        const uint32_t csr_ct[5] = {2, 3, 0, 1, 1};
+        const uint32_t csc_ro[5] = {0, 1, 3, 4, 5};
+        const uint32_t csc_cs[5] = {1, 2, 3, 0, 0};
+        const double weights[5] = {10.0, 100.0, 7.0, 3.0, 50.0};
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, 4, 5, 0,
+            csr_ro, sizeof(csr_ro), csr_ct, sizeof(csr_ct),
+            csc_ro, sizeof(csc_ro), csc_cs, sizeof(csc_cs),
+            nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 0, "w", 7, 1, weights, sizeof(weights), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    }
+    impulse_snapshot_t* legacy_snap = impulse_snapshot_open(legacy_path.c_str(), &st);
+    CHECK(legacy_snap != nullptr && st == IMPULSE_OK);
+    CHECK(impulse_vm_prepare_snapshot(legacy_snap) == IMPULSE_VM_OK);
+    CHECK(impulse_vm_execute(impb.data(), impb.size(), legacy_snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_ERR_INVALID_OPERAND);
+    impulse_snapshot_close(legacy_snap);
+    std::remove(legacy_path.c_str());
+
+    // 3) Iterative OP_SPMV.fwd_max_plus.accum pool reuse: 100 iterations over 4096 nodes (~32KB/vec = 3.2MB without reuse)
+    //    executed inside a 512 KB scratch workspace -> MUST succeed with bounded arena pos.
+    const std::string loop_path = v11_tmp_path("v11_spmv_pool_reuse.imps");
+    constexpr uint32_t kN = 4096u;
+    {
+        impulse_writer_t* w = impulse_writer_create(loop_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Node") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, kN) == IMPULSE_OK);
+        std::vector<double> init_x(kN, 0.0);
+        init_x[0] = 1.0;
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "x", 7, 1, init_x.data(), init_x.size() * sizeof(double), nullptr, 0) == IMPULSE_OK);
+        std::vector<uint32_t> ro(kN + 1u, 0u);
+        std::vector<uint32_t> ct;
+        std::vector<double> wt;
+        for (uint32_t u = 0; u < kN; ++u) {
+            ro[u] = static_cast<uint32_t>(ct.size());
+            if (u + 1u < kN) { ct.push_back(u + 1u); wt.push_back(1.0); }
+        }
+        ro[kN] = static_cast<uint32_t>(ct.size());
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, kN, ct.size(), 0,
+            ro.data(), ro.size() * sizeof(uint32_t), ct.data(), ct.size() * sizeof(uint32_t),
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 0, "w", 7, 1, wt.data(), wt.size() * sizeof(double), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    }
+    impulse_snapshot_t* loop_snap = impulse_snapshot_open(loop_path.c_str(), &st);
+    CHECK(loop_snap != nullptr && st == IMPULSE_OK);
+    CHECK(impulse_vm_prepare_snapshot(loop_snap) == IMPULSE_VM_OK);
+
+    alignas(128) static uint8_t tight_scratch[512 * 1024];
+    impulse_vm_workspace_t* tight_ws = nullptr;
+    CHECK(impulse_workspace_init(tight_scratch, sizeof(tight_scratch), &tight_ws) == IMPULSE_VM_OK);
+
+    VmProgramBuilder lb;
+    lb.emit_load_const_i64(0, 100); // R0 = 100 iters
+    lb.emit_load_const_i64(1, 1);   // R1 = 1
+    lb.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, 0, 0, 0, 0, 0, 0, 0, 0);
+    lb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0 = x
+    size_t lpc = lb.pc();
+    lb.emit(Opcode::OP_MOV, subop::kMOV_V, 0, 3, 0, 0, 0, 0);                                 // V3 = V0 (aliased)
+    lb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MAX_PLUS, FLAG_ACCUM, 3, 0, 0, 0, 0, 0);    // V3 = max_plus(V0)
+    lb.emit(Opcode::OP_MOV, subop::kMOV_V, 0, 0, 3, 0, 0, 0);                                 // V0 = V3
+    lb.emit(Opcode::OP_SCALAR_INT_ALU, subop::kSCALAR_INT_ALU_SUB, 0, 0, 0, 1, 0, 0);         // R0 -= 1
+    size_t jpc = lb.pc();
+    lb.emit(Opcode::OP_JCC, subop::kJCC_JNZ, 0, 0, 0, 0, 0,
+            static_cast<uint32_t>(static_cast<int32_t>(lpc) - static_cast<int32_t>(jpc)));
+    lb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 0, 0, 0, 0, 0);
+    lb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+    auto loop_impb = lb.build_impb(0, 0, 1);
+
+    impulse_vm_params_t lp{};
+    lp.gas_limit = UINT64_MAX;
+    CHECK(impulse_vm_execute(loop_impb.data(), loop_impb.size(), loop_snap, &lp, tight_ws, nullptr, 0, nullptr) == IMPULSE_VM_OK);
+    impulse_vm_output_view_t lout{};
+    CHECK(impulse_vm_get_output(tight_ws, 0, &lout) == 1 && lout.length == kN);
+    CHECK(std::abs(lout.f64_data[100] - 101.0) < 1e-9);
+    impulse_snapshot_close(loop_snap);
+    std::remove(loop_path.c_str());
+
+    std::printf("test_csc_edge_id_perm_and_spmv_pool_reuse: PASS (tight_arena_used=%zuB / %zuB)\n",
+                tight_ws->arena.pos, tight_ws->arena.cap);
+}
+
 int main() {
     test_xxh3_known_answers();
     test_workspace_guards_and_zero_malloc();
@@ -1455,6 +1618,7 @@ int main() {
     test_v11_imps_coo_roundtrip_and_hardening();
     test_v11_imps_decimal64_morsel_and_load_column();
     test_imps_string_node_and_edge_attrs();
+    test_csc_edge_id_perm_and_spmv_pool_reuse();
     std::printf("test_vm: ALL PASSED\n");
     return 0;
 }

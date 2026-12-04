@@ -85,8 +85,26 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
         uint8_t subop = IMP_SUBOP(w);
         bool ext = (IMP_FLAGS(w) & FLAG_EXTENDED) != 0u;
 
-        if (op == static_cast<uint8_t>(Opcode::OP_SPMV) ||
-            op == static_cast<uint8_t>(Opcode::OP_MORSEL_COMMIT)) {
+        if (op == static_cast<uint8_t>(Opcode::OP_SPMV)) {
+            transient_max = (std::max)(transient_max, static_cast<size_t>(dop) * 32768u);
+            if (subop >= 9u && subop <= 12u) {
+                // Fixpoint scratch: F_cur(4B) + F_next(4B) + src_ids(4B) + delta_val(8B) + in_next(1b)
+                size_t fp_a = 0u, fp_tot = 0u;
+                if (!safe_mul(card_sz, 20u, &fp_a) ||
+                    !safe_add(fp_a, dense_bytes_per_f, &fp_tot) ||
+                    !safe_add(fp_tot, 256u, &fp_tot)) {
+                    return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                }
+                transient_max = (std::max)(transient_max, fp_tot);
+            } else if (subop >= 13u && subop <= 15u) {
+                // 1-pass DAG sweep scratch: active(1b) bitset only
+                size_t dag_tot = 0u;
+                if (!safe_add(dense_bytes_per_f, 256u, &dag_tot)) {
+                    return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                }
+                transient_max = (std::max)(transient_max, dag_tot);
+            }
+        } else if (op == static_cast<uint8_t>(Opcode::OP_MORSEL_COMMIT)) {
             transient_max = (std::max)(transient_max, static_cast<size_t>(dop) * 32768u);
         } else if (op == static_cast<uint8_t>(Opcode::OP_GRAPH_KERNEL)) {
             if (subop == 1u || subop == 2u) {
