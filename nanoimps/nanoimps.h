@@ -47,6 +47,7 @@ extern "C" {
 #define NANOIMPS_REL_CARDINALITY_1_1           0x0000000000000018ULL
 #define NANOIMPS_REL_FEAT_HAS_COO              0x0000000000000100ULL
 #define NANOIMPS_REL_FEAT_COO_EXPLICIT_EIDS    0x0000000000000200ULL
+#define NANOIMPS_REL_FEAT_CSC_EDGE_IDS         0x0000000000000400ULL
 
 /* Open Option Flags */
 #define NANOIMPS_OPEN_DEFAULT           0x00000000U /* O(metadata) open; zero payload touches */
@@ -217,6 +218,8 @@ typedef struct nanoimps_csc_view {
     uint64_t    col_offsets_bytes;
     const void* row_indices;       /* Element width = row_idx_width */
     uint64_t    row_indices_bytes;
+    const void* edge_ids;          /* NULL if absent; element width = col_ptr_width */
+    uint64_t    edge_ids_bytes;
     uint64_t    num_rows;          /* Source node count */
     uint64_t    num_cols;          /* Target node count */
     uint64_t    nnz;               /* Edge count */

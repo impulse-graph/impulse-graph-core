@@ -263,7 +263,14 @@ impulse_status_t impulse_writer_set_relation_csc_edge_ids(
     }
     try {
         auto& rel = writer->relations[relation_index];
-        if (csc_edge_id_data && csc_edge_id_bytes > 0) {
+        if (csc_edge_id_bytes > 0) {
+            if (!csc_edge_id_data) {
+                return IMPULSE_ERR_INVALID_ARGUMENT;
+            }
+            const uint64_t ew = (rel.edge_index_width == 8u || rel.edge_index_width == 64u) ? 8ULL : 4ULL;
+            if (rel.edge_count > UINT64_MAX / ew || csc_edge_id_bytes != rel.edge_count * ew) {
+                return IMPULSE_ERR_INVALID_ARGUMENT;
+            }
             rel.csc_edge_ids.resize(csc_edge_id_bytes);
             std::memcpy(rel.csc_edge_ids.data(), csc_edge_id_data, csc_edge_id_bytes);
             rel.section_features |= IMPULSE_SECTION_FEAT_CSC_EDGE_IDS;

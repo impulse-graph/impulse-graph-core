@@ -1012,6 +1012,9 @@ impl SnapshotWriter {
                             }
                             (Vec::new(), flat_rev, Vec::new())
                         } else {
+                            if pairs.len() > u32::MAX as usize {
+                                return Err(ImpulseError::BufferOverflow);
+                            }
                             let mut c_row = vec![0u32; tgt_node_count + 1];
                             for &(_u, v) in &pairs {
                                 let v_idx = v as usize;

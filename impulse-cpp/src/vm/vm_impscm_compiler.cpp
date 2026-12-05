@@ -454,6 +454,13 @@ struct PinGuard {
     }
 };
 
+struct SpillPinGuard {
+    uint16_t& mask_ref;
+    uint16_t saved;
+    explicit SpillPinGuard(uint16_t& m) noexcept : mask_ref(m), saved(m) {}
+    ~SpillPinGuard() { mask_ref = saved; }
+};
+
 bool expr_uses_symbol(const SExprPtr& node, const std::string& sym) noexcept {
     if (!node) return false;
     if (node->kind == SExprKind::Symbol || node->kind == SExprKind::Param) {
@@ -962,6 +969,7 @@ struct CompilerCtx {
     }
 
     uint16_t used_spill_mask = 0u;
+    uint16_t pinned_spill_mask = 0u;
 
     int alloc_spill_slot() noexcept {
         for (uint8_t s = 0; s < 16u; ++s) {
@@ -974,7 +982,7 @@ struct CompilerCtx {
     }
 
     void free_spill_slot(uint8_t s) noexcept {
-        if (s < 16u) {
+        if (s < 16u && (pinned_spill_mask & static_cast<uint16_t>(1u << s)) == 0u) {
             used_spill_mask = static_cast<uint16_t>(used_spill_mask & ~(1u << s));
         }
     }
@@ -3598,11 +3606,17 @@ struct CompilerCtx {
             const size_t n_binds = bindings.size();
             const bool is_tail_let = cur_tail;
 
-            // Only pin outer env registers when NOT in tail position (if non-tail, sibling
-            // expressions after this let may still read shadowed outer bindings).
+            // Only pin outer env registers and spill slots when NOT in tail position (if non-tail,
+            // sibling expressions after this let may still read shadowed or reloaded outer bindings).
             PinGuard outer_pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            SpillPinGuard outer_spg(pinned_spill_mask);
             if (!is_tail_let) {
                 pin_env(env);
+                for (const auto& kv : env) {
+                    if (kv.second.is_spilled && kv.second.spill_slot < 16u) {
+                        pinned_spill_mask |= static_cast<uint16_t>(1u << kv.second.spill_slot);
+                    }
+                }
             }
             auto saved_env = env;
 
@@ -3703,6 +3717,11 @@ struct CompilerCtx {
             }
             in_tail_pos = is_tail_let;
             if (!is_tail_let) {
+                for (const auto& kv : env) {
+                    if (kv.second.is_spilled && kv.second.spill_slot < 16u) {
+                        free_spill_slot(kv.second.spill_slot);
+                    }
+                }
                 env = std::move(saved_env);
             } else {
                 // In tail position, release any remaining local spill slots before returning

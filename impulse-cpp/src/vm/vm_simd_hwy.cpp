@@ -558,14 +558,19 @@ void Int64CmpWordsTyped(uint8_t subop,
         }
         if (cnt == 64u && (64u % N == 0u)) {
             uint64_t dm = 0ULL;
-            uint8_t mbuf[8] = {};
+            uint8_t mbuf[64] = {};
+            auto read_mask_bits = [&]() noexcept -> uint64_t {
+                uint64_t m = 0ULL;
+                std::memcpy(&m, mbuf, sizeof(uint64_t));
+                return m & lane_mask;
+            };
             switch (subop) {
                 case 0u:
                     for (size_t j = 0; j < 64u; j += N) {
                         const auto va = hn::LoadU(d, a + base + j);
                         const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
                         hn::StoreMaskBits(d, hn::Eq(va, vy), mbuf);
-                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                        dm |= (read_mask_bits() << j);
                     }
                     break;
                 case 1u:
@@ -573,7 +578,7 @@ void Int64CmpWordsTyped(uint8_t subop,
                         const auto va = hn::LoadU(d, a + base + j);
                         const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
                         hn::StoreMaskBits(d, hn::Not(hn::Eq(va, vy)), mbuf);
-                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                        dm |= (read_mask_bits() << j);
                     }
                     break;
                 case 2u:
@@ -581,7 +586,7 @@ void Int64CmpWordsTyped(uint8_t subop,
                         const auto va = hn::LoadU(d, a + base + j);
                         const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
                         hn::StoreMaskBits(d, hn::Lt(va, vy), mbuf);
-                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                        dm |= (read_mask_bits() << j);
                     }
                     break;
                 case 3u:
@@ -589,7 +594,7 @@ void Int64CmpWordsTyped(uint8_t subop,
                         const auto va = hn::LoadU(d, a + base + j);
                         const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
                         hn::StoreMaskBits(d, hn::Le(va, vy), mbuf);
-                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                        dm |= (read_mask_bits() << j);
                     }
                     break;
                 case 4u:
@@ -597,7 +602,7 @@ void Int64CmpWordsTyped(uint8_t subop,
                         const auto va = hn::LoadU(d, a + base + j);
                         const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
                         hn::StoreMaskBits(d, hn::Gt(va, vy), mbuf);
-                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                        dm |= (read_mask_bits() << j);
                     }
                     break;
                 case 5u:
@@ -605,7 +610,7 @@ void Int64CmpWordsTyped(uint8_t subop,
                         const auto va = hn::LoadU(d, a + base + j);
                         const auto vy = scalar ? vbs : hn::LoadU(d, b + base + j);
                         hn::StoreMaskBits(d, hn::Ge(va, vy), mbuf);
-                        dm |= ((static_cast<uint64_t>(mbuf[0]) & lane_mask) << j);
+                        dm |= (read_mask_bits() << j);
                     }
                     break;
                 default:

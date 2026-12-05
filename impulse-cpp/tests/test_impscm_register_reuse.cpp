@@ -381,17 +381,17 @@ void test_true_register_exhaustion(const impulse_snapshot_t* snap) {
         assert_register_exhaustion(oss.str(), snap);
     }
 
-    // 6d. 9 simultaneously live V-bank vector variables (outer V capped at V0..V7) -> must throw REGISTER_EXHAUSTION: V0..V7
+    // 6d. 17 simultaneously live V-bank vector variables (V0..V15 all pinned during nested +) -> must throw REGISTER_EXHAUSTION: V0..V15
     {
         std::ostringstream oss;
         oss << "(query (let (";
-        for (int i = 0; i < 9; ++i) {
+        for (int i = 0; i < 17; ++i) {
             oss << " (v" << i << " (load-node-attr \"Account\" \"balance\"))";
         }
         oss << ") (collect :vec \"vs\" ";
-        for (int i = 0; i < 8; ++i) oss << "(+ v" << i << " ";
-        oss << "v8";
-        for (int i = 0; i < 8; ++i) oss << ")";
+        for (int i = 0; i < 16; ++i) oss << "(+ v" << i << " ";
+        oss << "v16";
+        for (int i = 0; i < 16; ++i) oss << ")";
         oss << ")))";
         bool threw = false;
         try {
@@ -399,12 +399,12 @@ void test_true_register_exhaustion(const impulse_snapshot_t* snap) {
         } catch (const std::exception& ex) {
             threw = true;
             std::string msg = ex.what();
-            CHECK(msg.find("REGISTER_EXHAUSTION: V0..V7") != std::string::npos);
+            CHECK(msg.find("REGISTER_EXHAUSTION: V0..V15") != std::string::npos);
         }
         CHECK(threw);
     }
 
-    std::cout << "  [PASS] true register exhaustion (17 live R/F, 9 live V throw REGISTER_EXHAUSTION)\n";
+    std::cout << "  [PASS] true register exhaustion (17 live R/F/V throw REGISTER_EXHAUSTION)\n";
 }
 
 // 7. Outer live F11 across edge-stream with (where ...): dynamic predicate frontier allocation
