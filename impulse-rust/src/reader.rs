@@ -627,6 +627,33 @@ impl SnapshotReader {
 
                 let rel_name = validate_and_get_string(rel_entry.name_offset() as usize)?;
                 let sec_feats = rel_entry.section_features();
+                if is_v11
+                    && ((sec_feats & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0
+                        || csc_edge_id_offset > 0)
+                {
+                    if csc_edge_id_offset % 128 != 0 {
+                        return Err(ImpulseError::UnsupportedSectionFeature);
+                    }
+                    let edge_w: u64 = if rel_entry.edge_index_width() == 8
+                        || rel_entry.edge_index_width() == 64
+                    {
+                        8
+                    } else {
+                        4
+                    };
+                    let req_bytes = rel_entry
+                        .edge_count()
+                        .checked_mul(edge_w)
+                        .ok_or(ImpulseError::BufferOverflow)?;
+                    if req_bytes > 0
+                        && (csc_edge_id_offset == 0
+                            || csc_edge_id_offset
+                                .checked_add(req_bytes)
+                                .is_none_or(|end| end > slice.len() as u64))
+                    {
+                        return Err(ImpulseError::BufferOverflow);
+                    }
+                }
                 let mut virtual_component_ids = Vec::new();
                 if (sec_feats & IMP_REL_FEATURE_VIRTUAL) != 0 {
                     let comp_count =

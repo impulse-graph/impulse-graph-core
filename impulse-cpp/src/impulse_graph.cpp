@@ -1141,6 +1141,13 @@ impulse_snapshot_t* impulse_snapshot_open_with_flags(
             }
         }
 
+        if (is_v11 && (!has_csc_fields || flat_reverse) &&
+            ((rel.section_features & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0ULL || rel.csc_edge_id_offset != 0)) {
+            g_last_error = "CSC edge IDs require non-flat CSC topology";
+            if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
+            return nullptr;
+        }
+
         // CSC section bounds and monotonicity (if present)
         if (has_csc_fields) {
             if (!check_section_bounds(rel.csc_row_off_offset, rel.csc_row_off_bytes, file_size, req_align) ||
