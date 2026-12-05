@@ -77,6 +77,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
     size_t n = hdr.code_word_count;
     size_t transient_max = 0u;
     size_t max_result = 0u;
+    uint32_t max_spill_slots = 0u;
 
     for (size_t pc = 0; pc < n; ) {
         uint64_t w = 0;
@@ -120,6 +121,11 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 }
                 transient_max = (std::max)(transient_max, tri);
             }
+        } else if (op == static_cast<uint8_t>(Opcode::OP_SPILL)) {
+            uint32_t slot = IMP_IMM16_LO(w);
+            if (slot + 1u > max_spill_slots) {
+                max_spill_slots = slot + 1u;
+            }
         } else if (op == static_cast<uint8_t>(Opcode::OP_COLLECT)) {
             if (!safe_add(max_result, v_slot_bound, &max_result)) {
                 return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
@@ -128,14 +134,22 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
         pc += ext ? 2u : 1u;
     }
 
-    size_t min_scratch = 0u, f16 = 0u, v16 = 0u, guaranteed = 0u;
-    if (!safe_add(ws_header, morsel_tls, &min_scratch) ||
+    size_t min_scratch = 0u, f16 = 0u, v16 = 0u, spill_bound = 0u, code_bytes = 0u, prog_bytes = 0u, guaranteed = 0u;
+    size_t max_slot_bound = (std::max)(f_slot_bound, v_slot_bound);
+    if (!safe_mul(n, sizeof(uint64_t), &code_bytes) ||
+        !safe_add(code_bytes, static_cast<size_t>(hdr.const_pool_bytes), &prog_bytes) ||
+        !safe_add(prog_bytes, 128u, &prog_bytes) ||
+        !safe_add(ws_header, morsel_tls, &min_scratch) ||
+        !safe_add(min_scratch, prog_bytes, &min_scratch) ||
         !safe_add(min_scratch, 65536u, &min_scratch) ||
         !safe_mul(16u, f_slot_bound, &f16) ||
         !safe_mul(16u, v_slot_bound, &v16) ||
+        !safe_mul(static_cast<size_t>(max_spill_slots), max_slot_bound, &spill_bound) ||
         !safe_add(ws_header, morsel_tls, &guaranteed) ||
+        !safe_add(guaranteed, prog_bytes, &guaranteed) ||
         !safe_add(guaranteed, f16, &guaranteed) ||
         !safe_add(guaranteed, v16, &guaranteed) ||
+        !safe_add(guaranteed, spill_bound, &guaranteed) ||
         !safe_add(guaranteed, f_slot_bound / 4u, &guaranteed) ||
         !safe_add(guaranteed, transient_max, &guaranteed) ||
         min_scratch > (std::numeric_limits<size_t>::max)() - 127u ||

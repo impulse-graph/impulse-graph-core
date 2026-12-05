@@ -92,6 +92,7 @@ struct VmArena {
     size_t   cap  = 0;
     size_t   pos  = 0;
     size_t   mark = 0; // post-bindings reset watermark
+    size_t   compact_threshold = 0; // trigger sliding compaction when pos > compact_threshold
 
     void* alloc(size_t bytes, size_t align = 64) noexcept {
         if (bytes == 0) {
@@ -717,6 +718,302 @@ struct impulse_vm_workspace {
     static constexpr uint32_t kSpmvF64PoolCap = 4u;
     impulse::vm::VmVector*    spmv_f64_pool[kSpmvF64PoolCap];
     uint32_t                  spmv_f64_pool_count;
+
+    inline void reset_arena_compact_threshold() noexcept {
+        size_t half = arena.mark + ((arena.cap > arena.mark) ? ((arena.cap - arena.mark) / 2u) : 0u);
+        size_t next = arena.pos + ((arena.cap > arena.pos) ? ((arena.cap - arena.pos) / 2u) : 0u);
+        arena.compact_threshold = (next > half) ? next : half;
+    }
+
+    /**
+     * Deterministic, zero-malloc in-place sliding compaction of live arena allocations
+     * above arena.mark. Called ONLY at instruction boundaries in vm_dispatch.cpp when
+     * arena.pos > arena.compact_threshold, so no opcode holds transient stack pointers.
+     */
+    inline void compact_arena() noexcept {
+        if (!arena.base || arena.pos <= arena.mark || arena.cap <= arena.mark) {
+            reset_arena_compact_threshold();
+            return;
+        }
+        uint8_t* const mark_ptr = arena.base + arena.mark;
+        uint8_t* const end_ptr  = arena.base + arena.pos;
+
+        auto in_movable = [&](const void* p) noexcept -> bool {
+            const auto* b = static_cast<const uint8_t*>(p);
+            return b >= mark_ptr && b < end_ptr;
+        };
+
+        struct Slice {
+            uint8_t* old_ptr;
+            uint8_t* new_ptr;
+            size_t   bytes;
+            size_t   align;
+        };
+        constexpr size_t kMaxSlices = 1024u;
+        Slice slices[kMaxSlices];
+        size_t n_slices = 0u;
+        bool overflowed = false;
+
+        auto add_slice = [&](const void* p, size_t bytes, size_t align) noexcept {
+            if (!p || bytes == 0u || !in_movable(p)) return;
+            if (n_slices >= kMaxSlices) {
+                overflowed = true;
+                return;
+            }
+            slices[n_slices++] = {
+                const_cast<uint8_t*>(static_cast<const uint8_t*>(p)),
+                nullptr,
+                bytes,
+                align < 1u ? 1u : align
+            };
+        };
+
+        auto scan_frontier = [&](const impulse::vm::VmFrontier& f) noexcept {
+            if (f.nodes && f.node_count > 0u)
+                add_slice(f.nodes, static_cast<size_t>(f.node_count) * sizeof(uint32_t), 8u);
+            if (f.dense_bits && f.dense_words > 0u)
+                add_slice(f.dense_bits, static_cast<size_t>(f.dense_words) * sizeof(uint64_t), 8u);
+            if (f.ml_nodes && f.ml_count > 0u)
+                add_slice(f.ml_nodes, static_cast<size_t>(f.ml_count) * sizeof(uint64_t), 8u);
+            if (f.ml_masks && f.ml_count > 0u)
+                add_slice(f.ml_masks, static_cast<size_t>(f.ml_count) * sizeof(uint64_t), 8u);
+        };
+
+        // Track unique VmVector* roots so inner arrays are scanned & remapped once
+        constexpr size_t kMaxVecs = 256u;
+        impulse::vm::VmVector* uniq_vecs[kMaxVecs];
+        size_t n_vecs = 0u;
+
+        auto scan_vec = [&](impulse::vm::VmVector* v) noexcept {
+            if (!v) return;
+            for (size_t i = 0; i < n_vecs; ++i) {
+                if (uniq_vecs[i] == v) return;
+            }
+            if (n_vecs >= kMaxVecs) {
+                overflowed = true;
+                return;
+            }
+            uniq_vecs[n_vecs++] = v;
+            add_slice(v, sizeof(impulse::vm::VmVector), alignof(impulse::vm::VmVector));
+            const size_t len = static_cast<size_t>(v->length);
+            const size_t vwords = (len + 63u) / 64u;
+            if (v->i64_data && len > 0u) add_slice(v->i64_data, len * sizeof(int64_t), 8u);
+            if (v->f64_data && len > 0u) add_slice(v->f64_data, len * sizeof(double), 8u);
+            if (v->valid_bits && vwords > 0u) add_slice(v->valid_bits, vwords * sizeof(uint64_t), 8u);
+            if (v->bool_data_bits && vwords > 0u) add_slice(v->bool_data_bits, vwords * sizeof(uint64_t), 8u);
+            if (v->str_data && len > 0u) {
+                add_slice(v->str_data, len * sizeof(impulse::vm::VmStrSlice), alignof(impulse::vm::VmStrSlice));
+                for (size_t i = 0; i < len && !overflowed; ++i) {
+                    if (v->str_data[i].valid && v->str_data[i].ptr && v->str_data[i].len > 0u) {
+                        add_slice(v->str_data[i].ptr, v->str_data[i].len, 1u);
+                    }
+                }
+            }
+            if (v->emb_rows && len > 0u) {
+                add_slice(v->emb_rows, len * sizeof(double*), 8u);
+                if (v->emb_dim > 0u) {
+                    const size_t rbytes = static_cast<size_t>(v->emb_dim) * sizeof(double);
+                    for (size_t i = 0; i < len && !overflowed; ++i) {
+                        if (v->emb_rows[i]) add_slice(v->emb_rows[i], rbytes, 8u);
+                    }
+                }
+            }
+            if (v->elem_tag == impulse::vm::kVecTagLaneState && len > 0u && v->ls_k > 0u) {
+                const size_t cells = len * static_cast<size_t>(v->ls_k);
+                if (v->ls_vals) add_slice(v->ls_vals, cells * sizeof(double), 8u);
+                if (v->ls_valid) add_slice(v->ls_valid, cells * sizeof(uint8_t), 8u);
+                if (v->ls_witness) add_slice(v->ls_witness, cells * sizeof(int64_t), 8u);
+                if (v->ls_witness_valid) add_slice(v->ls_witness_valid, cells * sizeof(uint8_t), 8u);
+            }
+        };
+
+        // 1. Scan all live roots
+        for (uint32_t i = 0; i < 16u; ++i) {
+            scan_frontier(f_regs[i]);
+            scan_vec(v_regs[i]);
+        }
+        const uint32_t depth = state.call_depth;
+        for (uint32_t d = 0; d < depth && d < impulse::vm::kMaxCallDepth; ++d) {
+            for (uint32_t i = 0; i < 16u; ++i) {
+                scan_frontier(call_frames[d].saved_f[i]);
+                scan_vec(call_frames[d].saved_v[i]);
+            }
+        }
+        const uint32_t max_spills = (depth + 1u) * impulse::vm::kSpillPerFrame;
+        const uint32_t spill_lim = (max_spills < impulse::vm::kTotalSpillSlots) ? max_spills : impulse::vm::kTotalSpillSlots;
+        for (uint32_t i = 0; i < spill_lim; ++i) {
+            if (spill_slots[i].kind == impulse::vm::kSpillF) scan_frontier(spill_slots[i].f_val);
+            else if (spill_slots[i].kind == impulse::vm::kSpillV) scan_vec(spill_slots[i].v_val);
+        }
+        for (uint32_t i = 0; i < output_count && i < impulse::vm::kMaxOutputs; ++i) {
+            scan_vec(outputs[i].vec);
+        }
+        if (str_table_ptr && str_cap > 0u) {
+            add_slice(str_table_ptr, static_cast<size_t>(str_cap) * sizeof(impulse::vm::VmStrSlice), alignof(impulse::vm::VmStrSlice));
+            for (uint32_t i = 0; i < str_count && i < str_cap && !overflowed; ++i) {
+                if (str_table_ptr[i].valid && str_table_ptr[i].ptr && str_table_ptr[i].len > 0u) {
+                    add_slice(str_table_ptr[i].ptr, str_table_ptr[i].len, 1u);
+                }
+            }
+        }
+        if (overflowed) {
+            reset_arena_compact_threshold();
+            return;
+        }
+        if (n_slices == 0u) {
+            arena.pos = arena.mark;
+            spmv_f64_pool_count = 0u;
+            reset_arena_compact_threshold();
+            return;
+        }
+
+        // 2. Sort slices by ascending old_ptr (larger block first on ties)
+        std::sort(slices, slices + n_slices, [](const Slice& a, const Slice& b) {
+            if (a.old_ptr != b.old_ptr) return a.old_ptr < b.old_ptr;
+            return a.bytes > b.bytes;
+        });
+
+        // 3. Dry-run layout to compute new_ptr and verify monotonicity (new_ptr <= old_ptr)
+        size_t write_pos = arena.mark;
+        size_t top_idx = 0u;
+        bool has_top = false;
+        for (size_t i = 0; i < n_slices; ++i) {
+            if (has_top) {
+                const Slice& prev = slices[top_idx];
+                if (slices[i].old_ptr == prev.old_ptr) {
+                    slices[i].new_ptr = prev.new_ptr;
+                    continue;
+                }
+                if (slices[i].old_ptr > prev.old_ptr &&
+                    slices[i].old_ptr + slices[i].bytes <= prev.old_ptr + prev.bytes) {
+                    slices[i].new_ptr = prev.new_ptr + (slices[i].old_ptr - prev.old_ptr);
+                    continue;
+                }
+                if (slices[i].old_ptr < prev.old_ptr + prev.bytes) {
+                    // Partial overlap: bail safely without mutating memory
+                    reset_arena_compact_threshold();
+                    return;
+                }
+            }
+            size_t mask = slices[i].align - 1u;
+            size_t aligned = (write_pos + mask) & ~mask;
+            uint8_t* dst_p = arena.base + aligned;
+            if (dst_p > slices[i].old_ptr) {
+                // Alignment rounding would move rightward; bail safely
+                reset_arena_compact_threshold();
+                return;
+            }
+            slices[i].new_ptr = dst_p;
+            write_pos = aligned + slices[i].bytes;
+            top_idx = i;
+            has_top = true;
+        }
+
+        // 4. Slide non-duplicate, non-interior blocks leftwards
+        top_idx = 0u;
+        has_top = false;
+        for (size_t i = 0; i < n_slices; ++i) {
+            if (has_top) {
+                const Slice& prev = slices[top_idx];
+                if (slices[i].old_ptr >= prev.old_ptr &&
+                    slices[i].old_ptr + slices[i].bytes <= prev.old_ptr + prev.bytes) {
+                    continue;
+                }
+            }
+            if (slices[i].new_ptr != slices[i].old_ptr) {
+                std::memmove(slices[i].new_ptr, slices[i].old_ptr, slices[i].bytes);
+            }
+            top_idx = i;
+            has_top = true;
+        }
+
+        // 5. Remap all pointers using binary search over sorted slices
+        auto lookup_new = [&](const void* p) noexcept -> void* {
+            if (!p || !in_movable(p)) return const_cast<void*>(p);
+            const auto* target = static_cast<const uint8_t*>(p);
+            size_t lo = 0u, hi = n_slices;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2u;
+                if (slices[mid].old_ptr < target) lo = mid + 1u;
+                else hi = mid;
+            }
+            if (lo < n_slices && slices[lo].old_ptr == target) {
+                return slices[lo].new_ptr;
+            }
+            return const_cast<void*>(p);
+        };
+
+        auto remap_frontier = [&](impulse::vm::VmFrontier& f) noexcept {
+            if (f.nodes) f.nodes = static_cast<uint32_t*>(lookup_new(f.nodes));
+            if (f.dense_bits) f.dense_bits = static_cast<uint64_t*>(lookup_new(f.dense_bits));
+            if (f.ml_nodes) f.ml_nodes = static_cast<uint64_t*>(lookup_new(f.ml_nodes));
+            if (f.ml_masks) f.ml_masks = static_cast<uint64_t*>(lookup_new(f.ml_masks));
+        };
+
+        for (uint32_t i = 0; i < 16u; ++i) {
+            remap_frontier(f_regs[i]);
+            if (v_regs[i]) v_regs[i] = static_cast<impulse::vm::VmVector*>(lookup_new(v_regs[i]));
+        }
+        for (uint32_t d = 0; d < depth && d < impulse::vm::kMaxCallDepth; ++d) {
+            for (uint32_t i = 0; i < 16u; ++i) {
+                remap_frontier(call_frames[d].saved_f[i]);
+                if (call_frames[d].saved_v[i]) {
+                    call_frames[d].saved_v[i] = static_cast<impulse::vm::VmVector*>(lookup_new(call_frames[d].saved_v[i]));
+                }
+            }
+        }
+        for (uint32_t i = 0; i < spill_lim; ++i) {
+            if (spill_slots[i].kind == impulse::vm::kSpillF) remap_frontier(spill_slots[i].f_val);
+            else if (spill_slots[i].kind == impulse::vm::kSpillV && spill_slots[i].v_val) {
+                spill_slots[i].v_val = static_cast<impulse::vm::VmVector*>(lookup_new(spill_slots[i].v_val));
+            }
+        }
+        for (uint32_t i = 0; i < output_count && i < impulse::vm::kMaxOutputs; ++i) {
+            if (outputs[i].vec) outputs[i].vec = static_cast<impulse::vm::VmVector*>(lookup_new(outputs[i].vec));
+        }
+
+        // Remap inner pointers of each unique VmVector (using its new address)
+        for (size_t vi = 0; vi < n_vecs; ++vi) {
+            auto* v = static_cast<impulse::vm::VmVector*>(lookup_new(uniq_vecs[vi]));
+            if (!v) continue;
+            if (v->i64_data) v->i64_data = static_cast<int64_t*>(lookup_new(v->i64_data));
+            if (v->f64_data) v->f64_data = static_cast<double*>(lookup_new(v->f64_data));
+            if (v->valid_bits) v->valid_bits = static_cast<uint64_t*>(lookup_new(v->valid_bits));
+            if (v->bool_data_bits) v->bool_data_bits = static_cast<uint64_t*>(lookup_new(v->bool_data_bits));
+            if (v->str_data) {
+                v->str_data = static_cast<impulse::vm::VmStrSlice*>(lookup_new(v->str_data));
+                for (uint32_t i = 0; i < v->length; ++i) {
+                    if (v->str_data[i].valid && v->str_data[i].ptr) {
+                        v->str_data[i].ptr = static_cast<const char*>(lookup_new(v->str_data[i].ptr));
+                    }
+                }
+            }
+            if (v->emb_rows) {
+                v->emb_rows = static_cast<double**>(lookup_new(v->emb_rows));
+                for (uint32_t i = 0; i < v->length; ++i) {
+                    if (v->emb_rows[i]) v->emb_rows[i] = static_cast<double*>(lookup_new(v->emb_rows[i]));
+                }
+            }
+            if (v->elem_tag == impulse::vm::kVecTagLaneState) {
+                if (v->ls_vals) v->ls_vals = static_cast<double*>(lookup_new(v->ls_vals));
+                if (v->ls_valid) v->ls_valid = static_cast<uint8_t*>(lookup_new(v->ls_valid));
+                if (v->ls_witness) v->ls_witness = static_cast<int64_t*>(lookup_new(v->ls_witness));
+                if (v->ls_witness_valid) v->ls_witness_valid = static_cast<uint8_t*>(lookup_new(v->ls_witness_valid));
+            }
+        }
+        if (str_table_ptr) {
+            str_table_ptr = static_cast<impulse::vm::VmStrSlice*>(lookup_new(str_table_ptr));
+            for (uint32_t i = 0; i < str_count && i < str_cap; ++i) {
+                if (str_table_ptr[i].valid && str_table_ptr[i].ptr) {
+                    str_table_ptr[i].ptr = static_cast<const char*>(lookup_new(str_table_ptr[i].ptr));
+                }
+            }
+        }
+
+        arena.pos = write_pos;
+        spmv_f64_pool_count = 0u;
+        reset_arena_compact_threshold();
+    }
 
     inline bool is_vec_referenced(const impulse::vm::VmVector* v) const noexcept {
         if (!v) return false;
