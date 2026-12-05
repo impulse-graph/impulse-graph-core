@@ -274,7 +274,14 @@ static QueryResult run_one_query(const std::vector<uint8_t>& impb,
     size_t out_bytes = 0;
     impulse_vm_status_t st = impulse_vm_execute(
         impb.data(), impb.size(), snap, nullptr, ws, result_buf, result_cap, &out_bytes);
+    if (st != IMPULSE_VM_OK) {
+        std::fprintf(stderr,
+            "impulse_vm_execute failed: st=%d (%s) pc=%u arena_pos=%zu arena_mark=%zu arena_cap=%zu\n",
+            static_cast<int>(st), impulse_vm_status_string(st),
+            ws->state.pc, ws->arena.pos, ws->arena.mark, ws->arena.cap);
+    }
     CHECK(st == IMPULSE_VM_OK);
+    CHECK(ws->arena.mark == 0u);
     impulse_vm_ictx_v2_t digest = impulse_vm_compute_ictx_v2(ws);
     const impulse_vm_state_t* state = impulse_vm_get_state(ws);
     CHECK(state != nullptr);
