@@ -253,6 +253,35 @@ impulse_status_t impulse_writer_add_relation_ex(
     } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_IO_FAILURE)
 }
 
+impulse_status_t impulse_writer_set_relation_csc_edge_ids(
+    impulse_writer_t* writer,
+    uint16_t relation_index,
+    const void* csc_edge_id_data, uint64_t csc_edge_id_bytes
+) {
+    if (!writer || relation_index >= writer->relations.size()) {
+        return IMPULSE_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        auto& rel = writer->relations[relation_index];
+        if (csc_edge_id_bytes > 0) {
+            if (!csc_edge_id_data) {
+                return IMPULSE_ERR_INVALID_ARGUMENT;
+            }
+            const uint64_t ew = (rel.edge_index_width == 8u || rel.edge_index_width == 64u) ? 8ULL : 4ULL;
+            if (rel.edge_count > UINT64_MAX / ew || csc_edge_id_bytes != rel.edge_count * ew) {
+                return IMPULSE_ERR_INVALID_ARGUMENT;
+            }
+            rel.csc_edge_ids.resize(csc_edge_id_bytes);
+            std::memcpy(rel.csc_edge_ids.data(), csc_edge_id_data, csc_edge_id_bytes);
+            rel.section_features |= IMPULSE_SECTION_FEAT_CSC_EDGE_IDS;
+        } else {
+            rel.csc_edge_ids.clear();
+            rel.section_features &= ~IMPULSE_SECTION_FEAT_CSC_EDGE_IDS;
+        }
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_IO_FAILURE)
+}
+
 impulse_status_t impulse_writer_add_attribute(
     impulse_writer_t* writer,
     uint16_t relation_index,
@@ -604,6 +633,14 @@ impulse_status_t impulse_writer_finalize(impulse_writer_t* writer) {
             payload.insert(payload.end(), rel.csc_col_indices.begin(), rel.csc_col_indices.end());
         }
 
+        uint64_t csc_edge_id_offset = 0;
+        uint64_t csc_edge_id_bytes = rel.csc_edge_ids.size();
+        if (csc_edge_id_bytes > 0) {
+            align128(payload);
+            csc_edge_id_offset = rel_blocks_base_offset + payload.size();
+            payload.insert(payload.end(), rel.csc_edge_ids.begin(), rel.csc_edge_ids.end());
+        }
+
         uint64_t coo_src_offset = 0;
         uint64_t coo_src_bytes = rel.coo_src.size();
         if (coo_src_bytes > 0) {
@@ -667,6 +704,7 @@ impulse_status_t impulse_writer_finalize(impulse_writer_t* writer) {
         if (csc_row_off_bytes > 0 || csc_col_idx_bytes > 0) sec_feats |= IMP_REL_FEATURE_INCLUDE_CSC;
         if (coo_src_bytes > 0 || coo_tgt_bytes > 0) sec_feats |= IMPULSE_SECTION_FEAT_HAS_COO;
         if (coo_edge_id_bytes > 0) sec_feats |= IMPULSE_SECTION_FEAT_COO_EXPLICIT_EDGE_IDS;
+        if (csc_edge_id_bytes > 0) sec_feats |= IMPULSE_SECTION_FEAT_CSC_EDGE_IDS;
         entry.section_features = sec_feats;
         entry.csr_row_off_offset = csr_row_off_offset;
         entry.csr_row_off_bytes = csr_row_off_bytes;
@@ -685,6 +723,7 @@ impulse_status_t impulse_writer_finalize(impulse_writer_t* writer) {
         entry.coo_edge_id_offset = coo_edge_id_offset;
         entry.coo_edge_id_bytes = coo_edge_id_bytes;
         entry.coo_order = rel.coo_order;
+        entry.csc_edge_id_offset = csc_edge_id_offset;
 
         dir_table.resize(dir_table.size() + sizeof(entry));
         std::memcpy(dir_table.data() + dir_table.size() - sizeof(entry), &entry, sizeof(entry));
@@ -1017,6 +1056,14 @@ static impulse_status_t populate_writer_from_snapshot(
                 coo_eid_ptr, is_virtual ? 0 : rel.coo_edge_id_bytes,
                 is_virtual ? 0 : rel.coo_order
             );
+            if (rel_st == IMPULSE_OK && !is_virtual &&
+                (rel.section_features & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0ULL &&
+                rel.csc_edge_id_offset > 0 && rel.edge_count > 0) {
+                rel_st = impulse_writer_set_relation_csc_edge_ids(
+                    writer, static_cast<uint16_t>(r),
+                    raw + rel.csc_edge_id_offset,
+                    rel.edge_count * static_cast<uint64_t>(ew));
+            }
         } else {
             // Merge base CSR or flat M:1/1:1 topology with matching delta tombstones and additions
             edges_mutated = true;

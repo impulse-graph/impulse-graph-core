@@ -310,6 +310,8 @@ struct TypedVal {
     bool known_empty = false;
     bool is_domain_all = false;
     bool is_null_lit = false;
+    bool is_spilled = false;
+    uint8_t spill_slot = 0;
 
     static TypedVal scalar(ValBank bank, uint8_t reg) noexcept {
         return {bank, reg, 0xFFFFu, 0, 0, false, 0, false, false, false};
@@ -450,6 +452,13 @@ struct PinGuard {
         f_ref = saved_f;
         v_ref = saved_v;
     }
+};
+
+struct SpillPinGuard {
+    uint16_t& mask_ref;
+    uint16_t saved;
+    explicit SpillPinGuard(uint16_t& m) noexcept : mask_ref(m), saved(m) {}
+    ~SpillPinGuard() { mask_ref = saved; }
 };
 
 bool expr_uses_symbol(const SExprPtr& node, const std::string& sym) noexcept {
@@ -959,6 +968,63 @@ struct CompilerCtx {
         return mask;
     }
 
+    uint16_t used_spill_mask = 0u;
+    uint16_t pinned_spill_mask = 0u;
+
+    int alloc_spill_slot() noexcept {
+        for (uint8_t s = 0; s < 16u; ++s) {
+            if ((used_spill_mask & (1u << s)) == 0u) {
+                used_spill_mask |= static_cast<uint16_t>(1u << s);
+                return static_cast<int>(s);
+            }
+        }
+        return -1;
+    }
+
+    void free_spill_slot(uint8_t s) noexcept {
+        if (s < 16u && (pinned_spill_mask & static_cast<uint16_t>(1u << s)) == 0u) {
+            used_spill_mask = static_cast<uint16_t>(used_spill_mask & ~(1u << s));
+        }
+    }
+
+    // Spill one unpinned live env variable of bank_kind (0=R, 1=F, 2=V) to a frame spill slot (0..15).
+    // Returns freed register index (0..15), or -1 if none can be spilled.
+    int spill_one_env_var(uint8_t bank_kind) {
+        if (morsel) return -1;
+        uint32_t pinned = (bank_kind == 0u) ? pinned_r_mask
+                        : (bank_kind == 1u) ? pinned_f_mask
+                                            : pinned_v_mask;
+        for (auto& kv : env) {
+            TypedVal& tv = kv.second;
+            if (tv.is_spilled || tv.reg >= 16u) continue;
+            bool match = (bank_kind == 0u) ? is_scalar_bank(tv.bank)
+                       : (bank_kind == 1u) ? (tv.bank == ValBank::Frontier)
+                                           : is_vec_bank(tv.bank);
+            if (!match) continue;
+            if ((pinned & (1u << tv.reg)) != 0u) continue;
+            int slot = alloc_spill_slot();
+            if (slot < 0) return -1;
+            uint8_t freed_reg = tv.reg;
+            b.emit_u16(Opcode::OP_SPILL, bank_kind, 0, 0, freed_reg, 0, 0, static_cast<uint16_t>(slot), 0);
+            // Spill all env aliases pointing to the same physical register in this bank
+            for (auto& kv2 : env) {
+                TypedVal& tv2 = kv2.second;
+                if (!tv2.is_spilled && tv2.reg == freed_reg) {
+                    bool m2 = (bank_kind == 0u) ? is_scalar_bank(tv2.bank)
+                            : (bank_kind == 1u) ? (tv2.bank == ValBank::Frontier)
+                                                : is_vec_bank(tv2.bank);
+                    if (m2) {
+                        tv2.is_spilled = true;
+                        tv2.spill_slot = static_cast<uint8_t>(slot);
+                        tv2.reg = 0xFFu;
+                    }
+                }
+            }
+            return static_cast<int>(freed_reg);
+        }
+        return -1;
+    }
+
     uint8_t alloc_r() {
         if (!has_opt(kOPT_REGISTER_REUSE)) {
             if (next_r >= 16u) throw std::runtime_error("REGISTER_EXHAUSTION: R0..R15");
@@ -968,6 +1034,8 @@ struct CompilerCtx {
         for (uint8_t r = 0; r < 16u; ++r) {
             if ((live & (1u << r)) == 0u) return r;
         }
+        int spilled = spill_one_env_var(0u);
+        if (spilled >= 0) return static_cast<uint8_t>(spilled);
         throw std::runtime_error("REGISTER_EXHAUSTION: R0..R15");
     }
 
@@ -1012,20 +1080,28 @@ struct CompilerCtx {
                 return f;
             }
         }
+        int spilled = spill_one_env_var(1u);
+        if (spilled >= 0) {
+            uint8_t f = static_cast<uint8_t>(spilled);
+            mutated_f_mask = static_cast<uint16_t>(mutated_f_mask & ~(1u << f));
+            return f;
+        }
         throw std::runtime_error("REGISTER_EXHAUSTION: F0..F15");
     }
 
     uint8_t alloc_v() {
         if (morsel) return morsel->alloc_temp_v(live_v_mask(), has_opt(kOPT_REGISTER_REUSE));
         if (!has_opt(kOPT_REGISTER_REUSE)) {
-            if (next_v >= 8u) throw std::runtime_error("REGISTER_EXHAUSTION: V0..V7");
+            if (next_v >= 16u) throw std::runtime_error("REGISTER_EXHAUSTION: V0..V15");
             return next_v++;
         }
         uint32_t live = live_v_mask();
-        for (uint8_t v = 0; v < 8u; ++v) {
+        for (uint8_t v = 0; v < 16u; ++v) {
             if ((live & (1u << v)) == 0u) return v;
         }
-        throw std::runtime_error("REGISTER_EXHAUSTION: V0..V7");
+        int spilled = spill_one_env_var(2u);
+        if (spilled >= 0) return static_cast<uint8_t>(spilled);
+        throw std::runtime_error("REGISTER_EXHAUSTION: V0..V15");
     }
 
     void pin_r(const TypedVal& v) noexcept {
@@ -1134,18 +1210,20 @@ struct CompilerCtx {
             }
             throw std::runtime_error("REGISTER_EXHAUSTION: morsel V12..V15");
         }
-        for (uint8_t v = 0; v < 8u; ++v) {
+        for (uint8_t v = 0; v < 16u; ++v) {
             if ((live & (1u << v)) == 0u) return v;
         }
-        if (t1 && is_vec_bank(t1->bank) && t1->reg < 8u &&
+        if (t1 && is_vec_bank(t1->bank) && t1->reg < 16u &&
             (outer_saved_v & (1u << t1->reg)) == 0u && !is_vec_in_env(t1->reg)) {
             return t1->reg;
         }
-        if (t2 && is_vec_bank(t2->bank) && t2->reg < 8u &&
+        if (t2 && is_vec_bank(t2->bank) && t2->reg < 16u &&
             (outer_saved_v & (1u << t2->reg)) == 0u && !is_vec_in_env(t2->reg)) {
             return t2->reg;
         }
-        throw std::runtime_error("REGISTER_EXHAUSTION: V0..V7");
+        int spilled = spill_one_env_var(2u);
+        if (spilled >= 0) return static_cast<uint8_t>(spilled);
+        throw std::runtime_error("REGISTER_EXHAUSTION: V0..V15");
     }
 
     uint16_t resolve_domain(const std::string& name) const {
@@ -2618,7 +2696,7 @@ struct CompilerCtx {
                     const bool dst_f_avail = has_opt(kOPT_REGISTER_REUSE)
                         ? ((live_f_mask() & 0x00FFu) != 0x00FFu)
                         : (next_f < 8u);
-                    can_fuse = (w_src_f.reg < 8u) && dst_f_avail && ((live_v_mask() & 0xFF00u) == 0u);
+                    can_fuse = (w_src_f.reg < 8u) && dst_f_avail && ((live_v_mask() & 0xFF00u) == 0u) && (used_spill_mask == 0u);
                 }
 
                 if (can_fuse) {
@@ -3170,8 +3248,9 @@ struct CompilerCtx {
             throw std::runtime_error("REGISTER_EXHAUSTION: edge-stream source frontier must be in F0..F7");
         }
         pin_f(src_f);
-        // OP_WALK_MORSEL clears morsel-private F8..F15 at morsel exit, so spill/reload any live outer F8..F15.
+        // OP_WALK_MORSEL clears morsel-private F8..F15 and V8..V15 at morsel exit, so spill/reload live outer high regs.
         const uint32_t outer_live_high_f = live_f_mask() & 0xFF00u;
+        const uint32_t outer_live_high_v = live_v_mask() & 0xFF00u;
         uint16_t expected_src = (dir == ":rev") ? rel.tgt_dom : rel.src_dom;
         if (src_f.dom_id != expected_src) {
             throw std::runtime_error("DOMAIN_MISMATCH: edge-stream source frontier domain mismatch on '" + rel_name + "'");
@@ -3296,23 +3375,147 @@ struct CompilerCtx {
         morsel = std::move(prev_morsel);
 
         uint16_t body_len = static_cast<uint16_t>(1u + body_words.size());
+        int f_spill_slots[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        int v_spill_slots[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
         for (uint8_t f = 8u; f < 16u; ++f) {
             if ((outer_live_high_f & (1u << f)) != 0u) {
-                b.emit_u16(Opcode::OP_SPILL, 1u, 0, 0, f, 0, 0, static_cast<uint16_t>(f - 8u), 0);
+                int sl = alloc_spill_slot();
+                if (sl < 0) throw std::runtime_error("REGISTER_EXHAUSTION: morsel F8..F15 spill slots");
+                f_spill_slots[f - 8u] = sl;
+                b.emit_u16(Opcode::OP_SPILL, 1u, 0, 0, f, 0, 0, static_cast<uint16_t>(sl), 0);
+            }
+        }
+        for (uint8_t v = 8u; v < 16u; ++v) {
+            if ((outer_live_high_v & (1u << v)) != 0u) {
+                int sl = alloc_spill_slot();
+                if (sl < 0) throw std::runtime_error("REGISTER_EXHAUSTION: morsel V8..V15 spill slots");
+                v_spill_slots[v - 8u] = sl;
+                b.emit_u16(Opcode::OP_SPILL, 2u, 0, 0, v, 0, 0, static_cast<uint16_t>(sl), 0);
             }
         }
         b.emit_u16(Opcode::OP_WALK_MORSEL, w_sub, 0, 0, src_f.reg, 0, 0, rel.rel_id, body_len);
         b.append_words(body_words);
         b.emit_u16(Opcode::OP_MORSEL_END, 0, 0, 0, 0, 0, 0, rel.rel_id, body_len);
+        for (uint8_t v = 8u; v < 16u; ++v) {
+            if (v_spill_slots[v - 8u] >= 0) {
+                b.emit_u16(Opcode::OP_RELOAD, 2u, 0, v, 0, 0, 0, static_cast<uint16_t>(v_spill_slots[v - 8u]), 0);
+                free_spill_slot(static_cast<uint8_t>(v_spill_slots[v - 8u]));
+            }
+        }
         for (uint8_t f = 8u; f < 16u; ++f) {
-            if ((outer_live_high_f & (1u << f)) != 0u) {
-                b.emit_u16(Opcode::OP_RELOAD, 1u, 0, f, 0, 0, 0, static_cast<uint16_t>(f - 8u), 0);
+            if (f_spill_slots[f - 8u] >= 0) {
+                b.emit_u16(Opcode::OP_RELOAD, 1u, 0, f, 0, 0, 0, static_cast<uint16_t>(f_spill_slots[f - 8u]), 0);
+                free_spill_slot(static_cast<uint8_t>(f_spill_slots[f - 8u]));
             }
         }
         return result;
     }
 
+    bool in_tail_pos = false;
+
+    void free_spill_if_unreferenced(uint8_t slot) noexcept {
+        if (slot >= 16u) return;
+        for (const auto& kv : env) {
+            if (kv.second.is_spilled && kv.second.spill_slot == slot) return;
+        }
+        free_spill_slot(slot);
+    }
+
+    static void record_symbol_last_use(const SExprPtr& node,
+                                       size_t step_idx,
+                                       std::unordered_map<std::string, size_t>& last_use) {
+        if (!node) return;
+        if (node->kind == SExprKind::Symbol || node->kind == SExprKind::Param) {
+            auto it = last_use.find(node->text);
+            if (it == last_use.end() || step_idx > it->second) {
+                last_use[node->text] = step_idx;
+            }
+            return;
+        }
+        if (node->kind != SExprKind::List || node->elems.empty()) return;
+        const auto& h = node->elems[0];
+        if (h->kind == SExprKind::Symbol && h->text == "let" &&
+            node->elems.size() >= 3 && node->elems[1]->kind == SExprKind::List) {
+            std::unordered_map<std::string, bool> shadowed;
+            for (const auto& b : node->elems[1]->elems) {
+                if (b->kind == SExprKind::List && b->elems.size() == 2) {
+                    record_symbol_last_use_filtered(b->elems[1], step_idx, last_use, shadowed);
+                    if (b->elems[0]->kind == SExprKind::Symbol) {
+                        shadowed[b->elems[0]->text] = true;
+                    }
+                }
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, shadowed);
+            }
+            return;
+        }
+        if (h->kind == SExprKind::Symbol && h->text == "lambda" &&
+            node->elems.size() >= 3 && node->elems[1]->kind == SExprKind::List) {
+            std::unordered_map<std::string, bool> shadowed;
+            for (const auto& p : node->elems[1]->elems) {
+                if (p->kind == SExprKind::Symbol) shadowed[p->text] = true;
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, shadowed);
+            }
+            return;
+        }
+        for (size_t i = 1; i < node->elems.size(); ++i) {
+            record_symbol_last_use(node->elems[i], step_idx, last_use);
+        }
+    }
+
+    static void record_symbol_last_use_filtered(const SExprPtr& node,
+                                                size_t step_idx,
+                                                std::unordered_map<std::string, size_t>& last_use,
+                                                const std::unordered_map<std::string, bool>& shadowed) {
+        if (!node) return;
+        if (node->kind == SExprKind::Symbol || node->kind == SExprKind::Param) {
+            if (shadowed.find(node->text) != shadowed.end()) return;
+            auto it = last_use.find(node->text);
+            if (it == last_use.end() || step_idx > it->second) {
+                last_use[node->text] = step_idx;
+            }
+            return;
+        }
+        if (node->kind != SExprKind::List || node->elems.empty()) return;
+        const auto& h = node->elems[0];
+        if (h->kind == SExprKind::Symbol && h->text == "let" &&
+            node->elems.size() >= 3 && node->elems[1]->kind == SExprKind::List) {
+            auto inner_shadow = shadowed;
+            for (const auto& b : node->elems[1]->elems) {
+                if (b->kind == SExprKind::List && b->elems.size() == 2) {
+                    record_symbol_last_use_filtered(b->elems[1], step_idx, last_use, inner_shadow);
+                    if (b->elems[0]->kind == SExprKind::Symbol) {
+                        inner_shadow[b->elems[0]->text] = true;
+                    }
+                }
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, inner_shadow);
+            }
+            return;
+        }
+        if (h->kind == SExprKind::Symbol && h->text == "lambda" &&
+            node->elems.size() >= 3 && node->elems[1]->kind == SExprKind::List) {
+            auto inner_shadow = shadowed;
+            for (const auto& p : node->elems[1]->elems) {
+                if (p->kind == SExprKind::Symbol) inner_shadow[p->text] = true;
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, inner_shadow);
+            }
+            return;
+        }
+        for (size_t i = 1; i < node->elems.size(); ++i) {
+            record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, shadowed);
+        }
+    }
+
     TypedVal eval_expr(const SExprPtr& e) {
+        const bool cur_tail = in_tail_pos;
+        in_tail_pos = false;
         if (e->kind == SExprKind::Int) {
             uint8_t r = alloc_r();
             emit_const_i64(r, e->i_val);
@@ -3346,7 +3549,24 @@ struct CompilerCtx {
             if (it == env.end()) {
                 throw std::runtime_error("UNBOUND_SYMBOL: '" + e->text + "'");
             }
-            const TypedVal& v = it->second;
+            TypedVal& v = it->second;
+            if (v.is_spilled) {
+                const uint8_t slot = v.spill_slot;
+                const uint8_t sub = (v.bank == ValBank::Frontier) ? 1u
+                                  : is_vec_bank(v.bank) ? 2u : 0u;
+                const uint8_t new_reg = (sub == 1u) ? alloc_f()
+                                      : (sub == 2u) ? alloc_v() : alloc_r();
+                b.emit_u16(Opcode::OP_RELOAD, sub, 0, new_reg, 0, 0, 0, slot, 0);
+                // Update all env aliases sharing this spill slot
+                for (auto& kv2 : env) {
+                    if (kv2.second.is_spilled && kv2.second.spill_slot == slot) {
+                        kv2.second.is_spilled = false;
+                        kv2.second.spill_slot = 0;
+                        kv2.second.reg = new_reg;
+                    }
+                }
+                free_spill_slot(slot);
+            }
             if (v.bank == ValBank::Frontier && v.known_empty &&
                 v.reg < 16u && (mutated_f_mask & static_cast<uint16_t>(1u << v.reg)) != 0u) {
                 return TypedVal::frontier(v.reg, v.dom_id);
@@ -3384,46 +3604,64 @@ struct CompilerCtx {
             }
             const auto& bindings = e->elems[1]->elems;
             const size_t n_binds = bindings.size();
+            const bool is_tail_let = cur_tail;
 
-            // Pin all active outer env registers (including any that get shadowed) until let exits.
+            // Only pin outer env registers and spill slots when NOT in tail position (if non-tail,
+            // sibling expressions after this let may still read shadowed or reloaded outer bindings).
             PinGuard outer_pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
-            pin_env(env);
-            auto saved_env = env;
-
-            std::vector<std::string> local_names;
-            local_names.reserve(n_binds);
-
-            auto is_used_after_bind = [&](const std::string& sym, size_t bind_idx) -> bool {
-                for (size_t j = bind_idx + 1; j < n_binds; ++j) {
-                    const auto& bj = bindings[j];
-                    if (bj->kind == SExprKind::List && bj->elems.size() == 2) {
-                        if (expr_uses_symbol(bj->elems[1], sym)) return true;
-                        if (bj->elems[0]->kind == SExprKind::Symbol && bj->elems[0]->text == sym) {
-                            return false;
-                        }
+            SpillPinGuard outer_spg(pinned_spill_mask);
+            if (!is_tail_let) {
+                pin_env(env);
+                for (const auto& kv : env) {
+                    if (kv.second.is_spilled && kv.second.spill_slot < 16u) {
+                        pinned_spill_mask |= static_cast<uint16_t>(1u << kv.second.spill_slot);
                     }
                 }
-                for (size_t j = 2; j < e->elems.size(); ++j) {
-                    if (expr_uses_symbol(e->elems[j], sym)) return true;
-                }
-                return false;
-            };
+            }
+            auto saved_env = env;
 
-            auto is_used_after_body = [&](const std::string& sym, size_t elem_idx) -> bool {
-                for (size_t j = elem_idx + 1; j < e->elems.size(); ++j) {
-                    if (expr_uses_symbol(e->elems[j], sym)) return true;
+            // O(N) single-pass liveness: compute last step index that reads each local binding.
+            // Step indices: 0..n_binds-1 are binding RHSs; n_binds..n_binds+body_len-1 are body elems.
+            // Handle sequential re-binding within the same let by tracking per-binding-index last use.
+            std::vector<size_t> bind_last_use(n_binds, 0u);
+            if (has_opt(kOPT_REGISTER_REUSE)) {
+                // Reverse scan: map symbol -> next step that reads it (before any re-shadowing)
+                std::unordered_map<std::string, size_t> next_use;
+                const size_t n_elems = e->elems.size();
+                for (size_t bi = n_elems; bi-- > 2u; ) {
+                    size_t step = n_binds + (bi - 2u);
+                    record_symbol_last_use(e->elems[bi], step, next_use);
                 }
-                return false;
-            };
+                for (size_t i = n_binds; i-- > 0u; ) {
+                    const auto& bind = bindings[i];
+                    if (bind->kind == SExprKind::List && bind->elems.size() == 2 &&
+                        bind->elems[0]->kind == SExprKind::Symbol) {
+                        const std::string& bname = bind->elems[0]->text;
+                        auto it = next_use.find(bname);
+                        bind_last_use[i] = (it != next_use.end()) ? it->second : 0u;
+                        // This binding shadows any earlier binding of bname for subsequent steps
+                        next_use.erase(bname);
+                        record_symbol_last_use(bind->elems[1], i, next_use);
+                    }
+                }
+            }
 
-            auto prune_dead_locals = [&](auto&& is_still_used) {
-                for (size_t li = 0; li < local_names.size();) {
-                    if (!is_still_used(local_names[li])) {
-                        env.erase(local_names[li]);
-                        local_names[li] = local_names.back();
-                        local_names.pop_back();
-                    } else {
-                        ++li;
+            // Track active local bindings -> their last-use step index (O(1) per-step pruning)
+            std::unordered_map<std::string, size_t> active_local_last_use;
+            std::vector<std::vector<std::string>> expire_at_step(n_binds + (e->elems.size() - 2u));
+
+            auto prune_expired_at = [&](size_t step) {
+                if (step >= expire_at_step.size()) return;
+                for (const auto& sym : expire_at_step[step]) {
+                    auto ait = active_local_last_use.find(sym);
+                    if (ait != active_local_last_use.end() && ait->second <= step) {
+                        auto eit = env.find(sym);
+                        if (eit != env.end()) {
+                            uint8_t sp = eit->second.is_spilled ? eit->second.spill_slot : 0xFFu;
+                            env.erase(eit);
+                            if (sp < 16u) free_spill_if_unreferenced(sp);
+                        }
+                        active_local_last_use.erase(ait);
                     }
                 }
             };
@@ -3435,35 +3673,68 @@ struct CompilerCtx {
                     if (bind->kind != SExprKind::List || bind->elems.size() != 2 || bind->elems[0]->kind != SExprKind::Symbol) {
                         throw std::runtime_error("PARSE_ERROR: malformed let binding");
                     }
+                    in_tail_pos = false;
                     TypedVal v = eval_expr(bind->elems[1]);
                     const std::string& bname = bind->elems[0]->text;
                     if (has_opt(kOPT_REGISTER_REUSE)) {
-                        if (is_used_after_bind(bname, i)) {
+                        prune_expired_at(i);
+                        size_t lu = bind_last_use[i];
+                        if (lu > i) {
+                            auto prev_it = env.find(bname);
+                            uint8_t old_sp = (prev_it != env.end() && prev_it->second.is_spilled)
+                                           ? prev_it->second.spill_slot : 0xFFu;
                             env[bname] = v;
-                            if (std::find(local_names.begin(), local_names.end(), bname) == local_names.end()) {
-                                local_names.push_back(bname);
+                            if (old_sp < 16u) free_spill_if_unreferenced(old_sp);
+                            active_local_last_use[bname] = lu;
+                            if (lu < expire_at_step.size()) {
+                                expire_at_step[lu].push_back(bname);
                             }
                         } else {
-                            env.erase(bname);
-                            auto it = std::find(local_names.begin(), local_names.end(), bname);
-                            if (it != local_names.end()) local_names.erase(it);
+                            auto prev_it = env.find(bname);
+                            if (prev_it != env.end()) {
+                                uint8_t old_sp = prev_it->second.is_spilled ? prev_it->second.spill_slot : 0xFFu;
+                                env.erase(prev_it);
+                                if (old_sp < 16u) free_spill_if_unreferenced(old_sp);
+                            }
+                            active_local_last_use.erase(bname);
                         }
-                        prune_dead_locals([&](const std::string& s) { return is_used_after_bind(s, i); });
                     } else {
                         env[bname] = v;
                     }
                 }
                 for (size_t i = 2; i < e->elems.size(); ++i) {
+                    size_t step = n_binds + (i - 2u);
+                    in_tail_pos = (i + 1u == e->elems.size());
                     last = eval_expr(e->elems[i]);
-                    if (has_opt(kOPT_REGISTER_REUSE) && i + 1 < e->elems.size()) {
-                        prune_dead_locals([&](const std::string& s) { return is_used_after_body(s, i); });
+                    if (has_opt(kOPT_REGISTER_REUSE)) {
+                        prune_expired_at(step);
                     }
                 }
             } catch (...) {
+                in_tail_pos = is_tail_let;
                 env = std::move(saved_env);
                 throw;
             }
-            env = std::move(saved_env);
+            in_tail_pos = is_tail_let;
+            if (!is_tail_let) {
+                for (const auto& kv : env) {
+                    if (kv.second.is_spilled && kv.second.spill_slot < 16u) {
+                        free_spill_slot(kv.second.spill_slot);
+                    }
+                }
+                env = std::move(saved_env);
+            } else {
+                // In tail position, release any remaining local spill slots before returning
+                for (const auto& kv : active_local_last_use) {
+                    auto eit = env.find(kv.first);
+                    if (eit != env.end()) {
+                        uint8_t sp = eit->second.is_spilled ? eit->second.spill_slot : 0xFFu;
+                        env.erase(eit);
+                        if (sp < 16u) free_spill_if_unreferenced(sp);
+                    }
+                }
+                env = std::move(saved_env);
+            }
             return last;
         }
 

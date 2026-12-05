@@ -68,6 +68,20 @@ static impulse_vm_status_t run_words_unlocked(
     ws.gas_remaining = max_steps;
     uint64_t steps = 0ULL;
     uint64_t w = 0ULL;
+    // Pin arena watermark after code/const_pool/param/view setup so sliding compaction only moves execution temporaries.
+    // Restore the caller's original arena.mark on exit so repeated executions on a reused workspace never ratchet arena.mark.
+    const size_t saved_arena_mark = ws.arena.mark;
+    struct ArenaMarkGuard {
+        VmArena& arena;
+        size_t saved;
+        ~ArenaMarkGuard() noexcept { arena.mark = saved; }
+    } arena_mark_guard{ws.arena, saved_arena_mark};
+    {
+        size_t m = (ws.arena.pos + 63u) & ~size_t(63u);
+        ws.arena.mark = (m <= ws.arena.cap) ? m : ws.arena.pos;
+        ws.arena.pos  = ws.arena.mark;
+        ws.reset_arena_compact_threshold();
+    }
 #ifdef IMPULSE_VM_OPCODE_PROFILE
     uint8_t prof_op = 0xFFu;
     uint64_t prof_t0 = 0ULL;
@@ -112,6 +126,7 @@ static impulse_vm_status_t run_words_unlocked(
   #define VM_DISPATCH() do { \
       VM_PROF_FINISH(); \
       if (ws.status != IMPULSE_VM_OK) return ws.status; \
+      if (__builtin_expect(ws.arena.pos > ws.arena.compact_threshold, 0)) ws.compact_arena(); \
       if (steps >= max_steps) { ws.status = IMPULSE_VM_ERR_GAS_EXHAUSTED; return ws.status; } \
       if (static_cast<size_t>(ws.state.pc) >= word_count) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; return ws.status; } \
       ++steps; \
@@ -132,6 +147,9 @@ static impulse_vm_status_t run_words_unlocked(
         VM_PROF_FINISH();
         if (ws.status != IMPULSE_VM_OK) {
             return ws.status;
+        }
+        if (ws.arena.pos > ws.arena.compact_threshold) {
+            ws.compact_arena();
         }
         if (steps >= max_steps) {
             ws.status = IMPULSE_VM_ERR_GAS_EXHAUSTED;
@@ -653,6 +671,15 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
                 rels[r].csc_row_off_raw = raw + rd.csc_row_off_offset;
                 rels[r].csc_col_idx_raw = (n_edges > 0u) ? (raw + rd.csc_col_idx_offset) : nullptr;
                 rels[r].csc_row_off_len = csc_rows;
+                if (rels[r].col_tgt_len == 0u) rels[r].col_tgt_len = n_edges;
+                if (((rd.section_features & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0ULL || rd.csc_edge_id_offset > 0u) &&
+                    n_edges > 0u) {
+                    const size_t need_eid = static_cast<size_t>(n_edges) * rels[r].edge_idx_width;
+                    if (rd.csc_edge_id_offset == 0u || rd.csc_edge_id_offset > fsz || need_eid > fsz - rd.csc_edge_id_offset) {
+                        return false;
+                    }
+                    rels[r].csc_edge_id_raw = raw + rd.csc_edge_id_offset;
+                }
             }
             if (rels[r].has_coo) {
                 const uint32_t n_edges = static_cast<uint32_t>(rd.edge_count);
@@ -1226,6 +1253,10 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
         std::atomic<uint32_t>& flag;
         ~InUseGuard() noexcept { flag.store(0u, std::memory_order_release); }
     } guard{scratch_ws->in_use};
+
+    // Reset workspace arena watermark and position so validation and fresh execution always start from offset 0.
+    scratch_ws->arena.mark = 0u;
+    scratch_ws->arena.pos = 0u;
 
     impulse_vm_validation_t vr = validate_impb_in_arena(impb_bytes, impb_len, &scratch_ws->arena);
     if (vr.status != IMPULSE_VM_OK) {

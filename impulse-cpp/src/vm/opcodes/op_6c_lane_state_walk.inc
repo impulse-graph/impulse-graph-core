@@ -37,6 +37,11 @@ VM_OP_CASE(LANE_STATE_WALK) {
         weight_col = p3_find_edge_attr(*rel, attr_id);
         if (!weight_col) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
         if (!p4_is_numeric_vec(weight_col)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
+        if (is_rev && rel->csc_edge_id_raw == nullptr &&
+            rel->csc_row_off_len > 0u && rel->csc_row_off(rel->csc_row_off_len - 1u) > 0u) {
+            ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+            VM_DISPATCH();
+        }
     }
 
     const VmFrontier* mask = nullptr;

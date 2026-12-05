@@ -145,8 +145,10 @@ static impulse_status_t validate_attribute_payload(
     bool is_domain_attr,
     bool is_v10,
     uint64_t req_align,
+    bool deep_audit,
     std::string& err_msg
 ) noexcept {
+    (void)is_domain_attr;
     if (!check_section_bounds(attr.data_offset, attr.data_bytes, file_size, req_align) ||
         !check_section_bounds(attr.offsets_offset, attr.offsets_bytes, file_size, req_align)) {
         err_msg = "Attribute section bounds check failed";
@@ -241,19 +243,22 @@ static impulse_status_t validate_attribute_payload(
                     err_msg = "Variable-length attribute offsets[0] must be 0";
                     return IMPULSE_ERR_INVALID_ARGUMENT;
                 }
-                uint64_t prev64 = 0ULL;
-                for (uint64_t r = 0; r < row_count; ++r) {
-                    uint64_t cur_off = offs64[r + 1];
-                    if (cur_off < prev64) {
-                        err_msg = "Variable-length attribute offsets must be monotonically non-decreasing";
-                        return IMPULSE_ERR_INVALID_ARGUMENT;
-                    }
-                    prev64 = cur_off;
-                }
                 uint64_t max_payload = (attr.data_offset > 0) ? payload_bytes : 0ULL;
-                if (prev64 > max_payload) {
+                uint64_t last64 = offs64[row_count];
+                if (last64 > max_payload) {
                     err_msg = "Variable-length attribute terminal offset exceeds payload byte size";
                     return IMPULSE_ERR_BUFFER_OVERFLOW;
+                }
+                if (deep_audit) {
+                    uint64_t prev64 = 0ULL;
+                    for (uint64_t r = 0; r < row_count; ++r) {
+                        uint64_t cur_off = offs64[r + 1];
+                        if (cur_off < prev64) {
+                            err_msg = "Variable-length attribute offsets must be monotonically non-decreasing";
+                            return IMPULSE_ERR_INVALID_ARGUMENT;
+                        }
+                        prev64 = cur_off;
+                    }
                 }
             } else {
                 const auto* offs = reinterpret_cast<const uint32_t*>(raw + attr.offsets_offset);
@@ -261,19 +266,22 @@ static impulse_status_t validate_attribute_payload(
                     err_msg = "Variable-length attribute offsets[0] must be 0";
                     return IMPULSE_ERR_INVALID_ARGUMENT;
                 }
-                uint32_t prev = 0;
-                for (uint64_t r = 0; r < row_count; ++r) {
-                    uint32_t cur_off = offs[r + 1];
-                    if (cur_off < prev) {
-                        err_msg = "Variable-length attribute offsets must be monotonically non-decreasing";
-                        return IMPULSE_ERR_INVALID_ARGUMENT;
-                    }
-                    prev = cur_off;
-                }
                 uint64_t max_payload = (attr.data_offset > 0) ? payload_bytes : 0ULL;
-                if (static_cast<uint64_t>(prev) > max_payload) {
+                uint32_t last32 = offs[row_count];
+                if (static_cast<uint64_t>(last32) > max_payload) {
                     err_msg = "Variable-length attribute terminal offset exceeds payload byte size";
                     return IMPULSE_ERR_BUFFER_OVERFLOW;
+                }
+                if (deep_audit) {
+                    uint32_t prev = 0;
+                    for (uint64_t r = 0; r < row_count; ++r) {
+                        uint32_t cur_off = offs[r + 1];
+                        if (cur_off < prev) {
+                            err_msg = "Variable-length attribute offsets must be monotonically non-decreasing";
+                            return IMPULSE_ERR_INVALID_ARGUMENT;
+                        }
+                        prev = cur_off;
+                    }
                 }
             }
         } else if (is_v10 && row_count > 0 && attr.dimension > 0) {
@@ -367,7 +375,16 @@ static std::string resolve_snapshot_path(const char* file_path) {
 }
 
 impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_t* out_status) {
+    return impulse_snapshot_open_with_flags(file_path, IMPULSE_OPEN_DEFAULT, out_status);
+}
+
+impulse_snapshot_t* impulse_snapshot_open_with_flags(
+    const char* file_path,
+    uint32_t open_flags,
+    impulse_status_t* out_status
+) {
     try {
+    const bool deep_audit = ((open_flags & IMPULSE_OPEN_DEEP_AUDIT) != 0u) || impulse_test_is_never_corrupt();
     if (!file_path) {
         g_last_error = "Snapshot file_path is NULL";
         if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
@@ -702,7 +719,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                         return nullptr;
                     }
                     impulse_status_t attr_st = validate_attribute_payload(
-                        raw, file_size, snap->domain_attributes[i][a], dom_entry.node_count, true, is_v10_plus, 128, g_last_error
+                        raw, file_size, snap->domain_attributes[i][a], dom_entry.node_count, true, is_v10_plus, 128, deep_audit, g_last_error
                     );
                     if (attr_st != IMPULSE_OK) {
                         if (out_status) *out_status = attr_st;
@@ -773,7 +790,8 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                 !check_alignment(rel_entry.csc_col_idx_offset, 128) ||
                 (is_v11 && (!check_alignment(rel_entry.coo_src_offset, 128) ||
                             !check_alignment(rel_entry.coo_tgt_offset, 128) ||
-                            !check_alignment(rel_entry.coo_edge_id_offset, 128)))) {
+                            !check_alignment(rel_entry.coo_edge_id_offset, 128) ||
+                            !check_alignment(rel_entry.csc_edge_id_offset, 128)))) {
                 g_last_error = "Unaligned section offset (must be 128B aligned)";
                 if (out_status) *out_status = IMPULSE_ERR_UNSUPPORTED_SECTION_FEATURE;
                 return nullptr;
@@ -968,7 +986,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
             if (r < snap->relation_attributes.size()) {
                 for (const auto& attr : snap->relation_attributes[r]) {
                     impulse_status_t attr_st = validate_attribute_payload(
-                        raw, file_size, attr, rel.edge_count, false, is_v10_plus, req_align, g_last_error
+                        raw, file_size, attr, rel.edge_count, false, is_v10_plus, req_align, deep_audit, g_last_error
                     );
                     if (attr_st != IMPULSE_OK) {
                         if (out_status) *out_status = attr_st;
@@ -1010,7 +1028,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                     if (out_status) *out_status = IMPULSE_ERR_BUFFER_OVERFLOW;
                     return nullptr;
                 }
-                if (rel.csr_col_idx_offset > 0 && tgt_node_count > 0) {
+                if (deep_audit && rel.csr_col_idx_offset > 0 && tgt_node_count > 0) {
                     for (uint64_t u = 0; u < rel.node_count; ++u) {
                         uint64_t target_val = is_tgt_node16
                             ? reinterpret_cast<const uint16_t*>(raw + rel.csr_col_idx_offset)[u]
@@ -1032,7 +1050,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                 if (out_status) *out_status = IMPULSE_ERR_BUFFER_OVERFLOW;
                 return nullptr;
             }
-            if (rel.csr_row_off_offset > 0 && src_node_count > 0) {
+            if (deep_audit && rel.csr_row_off_offset > 0 && src_node_count > 0) {
                 const auto* coo_srcs = reinterpret_cast<const uint32_t*>(raw + rel.csr_row_off_offset);
                 for (uint64_t e = 0; e < rel.edge_count; ++e) {
                     if (coo_srcs[e] >= src_node_count) {
@@ -1042,7 +1060,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                     }
                 }
             }
-            if (rel.csr_col_idx_offset > 0 && tgt_node_count > 0) {
+            if (deep_audit && rel.csr_col_idx_offset > 0 && tgt_node_count > 0) {
                 for (uint64_t e = 0; e < rel.edge_count; ++e) {
                     uint64_t target_val = is_tgt_node16
                         ? reinterpret_cast<const uint16_t*>(raw + rel.csr_col_idx_offset)[e]
@@ -1074,7 +1092,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                 return nullptr;
             }
 
-            // Monotonicity of CSR row offsets and col_indices < tgt_node_count
+            // O(1) CSR row_offsets endpoint check; full O(|V|+|E|) monotonicity & target bounds under deep_audit
             if (rel.csr_row_off_offset > 0) {
                 uint64_t prev_off = is_edge64
                     ? reinterpret_cast<const uint64_t*>(raw + rel.csr_row_off_offset)[0]
@@ -1084,20 +1102,30 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                     if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
                     return nullptr;
                 }
-                for (uint64_t u = 0; u < rel.node_count; ++u) {
-                    uint64_t next_off = is_edge64
-                        ? reinterpret_cast<const uint64_t*>(raw + rel.csr_row_off_offset)[u + 1]
-                        : reinterpret_cast<const uint32_t*>(raw + rel.csr_row_off_offset)[u + 1];
-                    if (next_off < prev_off || next_off > rel.edge_count) {
-                        g_last_error = "CSR row_offsets non-monotonic or exceeding edge_count";
-                        if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
-                        return nullptr;
+                uint64_t last_off = is_edge64
+                    ? reinterpret_cast<const uint64_t*>(raw + rel.csr_row_off_offset)[rel.node_count]
+                    : reinterpret_cast<const uint32_t*>(raw + rel.csr_row_off_offset)[rel.node_count];
+                if (last_off > rel.edge_count) {
+                    g_last_error = "CSR row_offsets[node_count] exceeds edge_count";
+                    if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
+                    return nullptr;
+                }
+                if (deep_audit) {
+                    for (uint64_t u = 0; u < rel.node_count; ++u) {
+                        uint64_t next_off = is_edge64
+                            ? reinterpret_cast<const uint64_t*>(raw + rel.csr_row_off_offset)[u + 1]
+                            : reinterpret_cast<const uint32_t*>(raw + rel.csr_row_off_offset)[u + 1];
+                        if (next_off < prev_off || next_off > rel.edge_count) {
+                            g_last_error = "CSR row_offsets non-monotonic or exceeding edge_count";
+                            if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
+                            return nullptr;
+                        }
+                        prev_off = next_off;
                     }
-                    prev_off = next_off;
                 }
             }
 
-            if (rel.csr_col_idx_offset > 0 && tgt_node_count > 0) {
+            if (deep_audit && rel.csr_col_idx_offset > 0 && tgt_node_count > 0) {
                 for (uint64_t e = 0; e < rel.edge_count; ++e) {
                     uint64_t target_val = is_tgt_node16
                         ? reinterpret_cast<const uint16_t*>(raw + rel.csr_col_idx_offset)[e]
@@ -1111,6 +1139,13 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                     }
                 }
             }
+        }
+
+        if (is_v11 && (!has_csc_fields || flat_reverse) &&
+            ((rel.section_features & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0ULL || rel.csc_edge_id_offset != 0)) {
+            g_last_error = "CSC edge IDs require non-flat CSC topology";
+            if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
+            return nullptr;
         }
 
         // CSC section bounds and monotonicity (if present)
@@ -1129,7 +1164,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                     if (out_status) *out_status = IMPULSE_ERR_BUFFER_OVERFLOW;
                     return nullptr;
                 }
-                if (rel.csc_col_idx_offset > 0 && src_node_count > 0) {
+                if (deep_audit && rel.csc_col_idx_offset > 0 && src_node_count > 0) {
                     for (uint64_t v = 0; v < tgt_node_count; ++v) {
                         uint64_t src_val = is_src_node16
                             ? reinterpret_cast<const uint16_t*>(raw + rel.csc_col_idx_offset)[v]
@@ -1170,20 +1205,30 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                         if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
                         return nullptr;
                     }
-                    for (uint64_t v = 0; v < tgt_node_count; ++v) {
-                        uint64_t next_off = is_edge64
-                            ? reinterpret_cast<const uint64_t*>(raw + rel.csc_row_off_offset)[v + 1]
-                            : reinterpret_cast<const uint32_t*>(raw + rel.csc_row_off_offset)[v + 1];
-                        if (next_off < prev_off || next_off > rel.edge_count) {
-                            g_last_error = "CSC row_offsets non-monotonic or exceeding edge_count";
-                            if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
-                            return nullptr;
+                    uint64_t last_off = is_edge64
+                        ? reinterpret_cast<const uint64_t*>(raw + rel.csc_row_off_offset)[tgt_node_count]
+                        : reinterpret_cast<const uint32_t*>(raw + rel.csc_row_off_offset)[tgt_node_count];
+                    if (last_off > rel.edge_count) {
+                        g_last_error = "CSC row_offsets[tgt_node_count] exceeds edge_count";
+                        if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
+                        return nullptr;
+                    }
+                    if (deep_audit) {
+                        for (uint64_t v = 0; v < tgt_node_count; ++v) {
+                            uint64_t next_off = is_edge64
+                                ? reinterpret_cast<const uint64_t*>(raw + rel.csc_row_off_offset)[v + 1]
+                                : reinterpret_cast<const uint32_t*>(raw + rel.csc_row_off_offset)[v + 1];
+                            if (next_off < prev_off || next_off > rel.edge_count) {
+                                g_last_error = "CSC row_offsets non-monotonic or exceeding edge_count";
+                                if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
+                                return nullptr;
+                            }
+                            prev_off = next_off;
                         }
-                        prev_off = next_off;
                     }
                 }
 
-                if (rel.csc_col_idx_offset > 0 && src_node_count > 0) {
+                if (deep_audit && rel.csc_col_idx_offset > 0 && src_node_count > 0) {
                     for (uint64_t e = 0; e < rel.edge_count; ++e) {
                         uint64_t src_val = is_src_node16
                             ? reinterpret_cast<const uint16_t*>(raw + rel.csc_col_idx_offset)[e]
@@ -1194,6 +1239,34 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                             g_last_error = "CSC source node ID exceeds source domain node_count";
                             if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
                             return nullptr;
+                        }
+                    }
+                }
+
+                if (is_v11 && ((rel.section_features & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0ULL || rel.csc_edge_id_offset > 0)) {
+                    uint64_t req_csc_eid_bytes = 0;
+                    if (!safe_mul(rel.edge_count, edge_width_bytes, &req_csc_eid_bytes)) {
+                        g_last_error = "CSC edge ID byte size overflow";
+                        if (out_status) *out_status = IMPULSE_ERR_BUFFER_OVERFLOW;
+                        return nullptr;
+                    }
+                    if (req_csc_eid_bytes > 0 &&
+                        (rel.csc_edge_id_offset == 0 ||
+                         !check_section_bounds(rel.csc_edge_id_offset, req_csc_eid_bytes, file_size, req_align))) {
+                        g_last_error = "CSC edge IDs section bounds or alignment check failed";
+                        if (out_status) *out_status = IMPULSE_ERR_BUFFER_OVERFLOW;
+                        return nullptr;
+                    }
+                    if (deep_audit && rel.csc_edge_id_offset > 0 && rel.edge_count > 0) {
+                        for (uint64_t p = 0; p < rel.edge_count; ++p) {
+                            uint64_t eid = is_edge64
+                                ? reinterpret_cast<const uint64_t*>(raw + rel.csc_edge_id_offset)[p]
+                                : reinterpret_cast<const uint32_t*>(raw + rel.csc_edge_id_offset)[p];
+                            if (eid >= rel.edge_count) {
+                                g_last_error = "CSC edge ID exceeds relation edge_count";
+                                if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
+                                return nullptr;
+                            }
                         }
                     }
                 }
@@ -1240,7 +1313,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                 if (out_status) *out_status = IMPULSE_ERR_INVALID_ARGUMENT;
                 return nullptr;
             }
-            if (rel.edge_count <= 100000ULL || impulse_test_is_never_corrupt()) {
+            if (deep_audit) {
                 if (rel.coo_src_offset > 0) {
                     for (uint64_t e = 0; e < rel.edge_count; ++e) {
                         uint64_t src_val = is_src_node16
@@ -1280,7 +1353,7 @@ impulse_snapshot_t* impulse_snapshot_open(const char* file_path, impulse_status_
                     ? rel.edge_count
                     : rel.node_count;
                 impulse_status_t attr_st = validate_attribute_payload(
-                    raw, file_size, attr, rel_rows, false, is_v10_plus, req_align, g_last_error
+                    raw, file_size, attr, rel_rows, false, is_v10_plus, req_align, deep_audit, g_last_error
                 );
                 if (attr_st != IMPULSE_OK) {
                     if (out_status) *out_status = attr_st;

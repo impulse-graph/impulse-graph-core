@@ -1439,6 +1439,497 @@ static void test_imps_string_node_and_edge_attrs() {
     std::printf("test_imps_string_node_and_edge_attrs: PASS\n");
 }
 
+static void test_csc_edge_id_perm_and_spmv_pool_reuse() {
+    using namespace impulse::compiler;
+
+    // 1) .imps v0.11 with non-identity CSC edge-ID permutation (csc_edge_id(p) != p for every edge):
+    //    CSR: e0: 0->2 (w=10), e1: 0->3 (w=100), e2: 1->0 (w=7), e3: 2->1 (w=3), e4: 3->1 (w=50)
+    //    CSC: v=0: {1 (e2)}, v=1: {2 (e3), 3 (e4)}, v=2: {0 (e0)}, v=3: {0 (e1)}
+    const std::string ok_path = v11_tmp_path("v11_csc_edge_id_perm.imps");
+    {
+        impulse_writer_t* w = impulse_writer_create(ok_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Node") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 4) == IMPULSE_OK);
+        const double init_v[4] = {1.0, 2.0, 4.0, 8.0};
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "x", 7, 1, init_v, sizeof(init_v), nullptr, 0) == IMPULSE_OK);
+
+        const uint32_t csr_ro[5] = {0, 2, 3, 4, 5};
+        const uint32_t csr_ct[5] = {2, 3, 0, 1, 1};
+        const uint32_t csc_ro[5] = {0, 1, 3, 4, 5};
+        const uint32_t csc_cs[5] = {1, 2, 3, 0, 0};
+        const uint32_t csc_eid[5] = {2, 3, 4, 0, 1};
+        const double weights[5] = {10.0, 100.0, 7.0, 3.0, 50.0};
+
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, 4, 5, 0,
+            csr_ro, sizeof(csr_ro), csr_ct, sizeof(csr_ct),
+            csc_ro, sizeof(csc_ro), csc_cs, sizeof(csc_cs),
+            nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_set_relation_csc_edge_ids(w, 0, csc_eid, sizeof(csc_eid)) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 0, "w", 7, 1, weights, sizeof(weights), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    }
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap = impulse_snapshot_open(ok_path.c_str(), &st);
+    CHECK(snap != nullptr && st == IMPULSE_OK);
+    CHECK(impulse_vm_prepare_snapshot(snap) == IMPULSE_VM_OK);
+
+    alignas(128) static uint8_t scratch[2 * 1024 * 1024];
+    impulse_vm_workspace_t* ws = nullptr;
+    CHECK(impulse_workspace_init(scratch, sizeof(scratch), &ws) == IMPULSE_VM_OK);
+
+    VmProgramBuilder pb;
+    pb.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, 0, 0, 0, 0, 0, 0, 0, 0);                 // F0 = all(dom 0)
+    pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0 = x
+    pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_REV_MIN_PLUS, 0, 1, 0, 0, 0, 0, 0);     // V1 = rev_min_plus
+    pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_REV_PLUS_TIMES, 0, 2, 0, 0, 0, 0, 0);   // V2 = rev_plus_times
+    pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 1, 0, 0, 0, 0);        // slot 0: V1
+    pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 2, 0, 0, 1, 0);        // slot 1: V2
+    pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+    auto impb = pb.build_impb(0, 0, 1);
+
+    CHECK(impulse_vm_execute(impb.data(), impb.size(), snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK);
+    impulse_vm_output_view_t out_min{}, out_sum{};
+    CHECK(impulse_vm_get_output(ws, 0, &out_min) == 1 && out_min.length == 4u);
+    CHECK(impulse_vm_get_output(ws, 1, &out_sum) == 1 && out_sum.length == 4u);
+    CHECK(std::abs(out_min.f64_data[0] - 14.0) < 1e-9);
+    CHECK(std::abs(out_min.f64_data[1] - 8.0) < 1e-9);
+    CHECK(std::abs(out_min.f64_data[2] - 5.0) < 1e-9);
+    CHECK(std::abs(out_min.f64_data[3] - 52.0) < 1e-9);
+    CHECK(std::abs(out_sum.f64_data[0] - 840.0) < 1e-9);
+    CHECK(std::abs(out_sum.f64_data[1] - 7.0) < 1e-9);
+    CHECK(std::abs(out_sum.f64_data[2] - 6.0) < 1e-9);
+    CHECK(std::abs(out_sum.f64_data[3] - 100.0) < 1e-9);
+    impulse_snapshot_close(snap);
+    std::remove(ok_path.c_str());
+
+    // 2) Legacy .imps without csc_edge_id_offset MUST fail fast on OP_SPMV.rev_* with edge attr
+    const std::string legacy_path = v11_tmp_path("v11_csc_no_edge_id.imps");
+    {
+        impulse_writer_t* w = impulse_writer_create(legacy_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Node") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 4) == IMPULSE_OK);
+        const double init_v[4] = {1.0, 2.0, 4.0, 8.0};
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "x", 7, 1, init_v, sizeof(init_v), nullptr, 0) == IMPULSE_OK);
+        const uint32_t csr_ro[5] = {0, 2, 3, 4, 5};
+        const uint32_t csr_ct[5] = {2, 3, 0, 1, 1};
+        const uint32_t csc_ro[5] = {0, 1, 3, 4, 5};
+        const uint32_t csc_cs[5] = {1, 2, 3, 0, 0};
+        const double weights[5] = {10.0, 100.0, 7.0, 3.0, 50.0};
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, 4, 5, 0,
+            csr_ro, sizeof(csr_ro), csr_ct, sizeof(csr_ct),
+            csc_ro, sizeof(csc_ro), csc_cs, sizeof(csc_cs),
+            nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 0, "w", 7, 1, weights, sizeof(weights), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    }
+    impulse_snapshot_t* legacy_snap = impulse_snapshot_open(legacy_path.c_str(), &st);
+    CHECK(legacy_snap != nullptr && st == IMPULSE_OK);
+    CHECK(impulse_vm_prepare_snapshot(legacy_snap) == IMPULSE_VM_OK);
+    CHECK(impulse_vm_execute(impb.data(), impb.size(), legacy_snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_ERR_INVALID_OPERAND);
+    impulse_snapshot_close(legacy_snap);
+    std::remove(legacy_path.c_str());
+
+    // 3) Iterative OP_SPMV.fwd_max_plus.accum pool reuse: 100 iterations over 4096 nodes (~32KB/vec = 3.2MB without reuse)
+    //    executed inside a 512 KB scratch workspace -> MUST succeed with bounded arena pos.
+    const std::string loop_path = v11_tmp_path("v11_spmv_pool_reuse.imps");
+    constexpr uint32_t kN = 4096u;
+    {
+        impulse_writer_t* w = impulse_writer_create(loop_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Node") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, kN) == IMPULSE_OK);
+        std::vector<double> init_x(kN, 0.0);
+        init_x[0] = 1.0;
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "x", 7, 1, init_x.data(), init_x.size() * sizeof(double), nullptr, 0) == IMPULSE_OK);
+        std::vector<uint32_t> ro(kN + 1u, 0u);
+        std::vector<uint32_t> ct;
+        std::vector<double> wt;
+        for (uint32_t u = 0; u < kN; ++u) {
+            ro[u] = static_cast<uint32_t>(ct.size());
+            if (u + 1u < kN) { ct.push_back(u + 1u); wt.push_back(1.0); }
+        }
+        ro[kN] = static_cast<uint32_t>(ct.size());
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, kN, ct.size(), 0,
+            ro.data(), ro.size() * sizeof(uint32_t), ct.data(), ct.size() * sizeof(uint32_t),
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 0, "w", 7, 1, wt.data(), wt.size() * sizeof(double), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    }
+    impulse_snapshot_t* loop_snap = impulse_snapshot_open(loop_path.c_str(), &st);
+    CHECK(loop_snap != nullptr && st == IMPULSE_OK);
+    CHECK(impulse_vm_prepare_snapshot(loop_snap) == IMPULSE_VM_OK);
+
+    alignas(128) static uint8_t tight_scratch[512 * 1024];
+    impulse_vm_workspace_t* tight_ws = nullptr;
+    CHECK(impulse_workspace_init(tight_scratch, sizeof(tight_scratch), &tight_ws) == IMPULSE_VM_OK);
+
+    VmProgramBuilder lb;
+    lb.emit_load_const_i64(0, 100); // R0 = 100 iters
+    lb.emit_load_const_i64(1, 1);   // R1 = 1
+    lb.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, 0, 0, 0, 0, 0, 0, 0, 0);
+    lb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0 = x
+    size_t lpc = lb.pc();
+    lb.emit(Opcode::OP_MOV, subop::kMOV_V, 0, 3, 0, 0, 0, 0);                                 // V3 = V0 (aliased)
+    lb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MAX_PLUS, FLAG_ACCUM, 3, 0, 0, 0, 0, 0);    // V3 = max_plus(V0)
+    lb.emit(Opcode::OP_MOV, subop::kMOV_V, 0, 0, 3, 0, 0, 0);                                 // V0 = V3
+    lb.emit(Opcode::OP_SCALAR_INT_ALU, subop::kSCALAR_INT_ALU_SUB, 0, 0, 0, 1, 0, 0);         // R0 -= 1
+    size_t jpc = lb.pc();
+    lb.emit(Opcode::OP_JCC, subop::kJCC_JNZ, 0, 0, 0, 0, 0,
+            static_cast<uint32_t>(static_cast<int32_t>(lpc) - static_cast<int32_t>(jpc)));
+    lb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 0, 0, 0, 0, 0);
+    lb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+    auto loop_impb = lb.build_impb(0, 0, 1);
+
+    impulse_vm_params_t lp{};
+    lp.gas_limit = UINT64_MAX;
+    CHECK(impulse_vm_execute(loop_impb.data(), loop_impb.size(), loop_snap, &lp, tight_ws, nullptr, 0, nullptr) == IMPULSE_VM_OK);
+    impulse_vm_output_view_t lout{};
+    CHECK(impulse_vm_get_output(tight_ws, 0, &lout) == 1 && lout.length == kN);
+    CHECK(std::abs(lout.f64_data[100] - 101.0) < 1e-9);
+    impulse_snapshot_close(loop_snap);
+    std::remove(loop_path.c_str());
+
+    std::printf("test_csc_edge_id_perm_and_spmv_pool_reuse: PASS (tight_arena_used=%zuB / %zuB)\n",
+                tight_ws->arena.pos, tight_ws->arena.cap);
+}
+
+static void test_swe_sweep_spmv_fixpoint_dag_compact_and_spill() {
+    using impulse::compiler::VmProgramBuilder;
+    // 1) OP_SPMV subops 9..15 positive & negative tests on a 4-node DAG:
+    //    0 -> 1 (w=2), 0 -> 2 (w=10), 1 -> 2 (w=3), 2 -> 3 (w=4)
+    //    Forward min-plus from 0 (init [0, NaN, NULL, NULL]): [0, 2, 5, 9]
+    //    Forward max-plus from 0:                             [0, 2, 10, 14]
+    //    Reverse min-plus from 3 (init [NULL, NULL, NULL, 0]): [9, 7, 4, 0]
+    //    Reverse max-plus from 3:                              [14, 7, 4, 0]
+    const std::string dag_path = v11_tmp_path("v11_spmv_dag_fp.imps");
+    {
+        impulse_writer_t* w = impulse_writer_create(dag_path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Node") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 4) == IMPULSE_OK);
+        CHECK(impulse_writer_add_domain(w, 1, IMPULSE_KEY_TYPE_INT32, "Other") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 1, 2) == IMPULSE_OK);
+
+        // Node attr 0: fwd_init with NaN at slot 1 (tests NaN -> NULL canonicalization!)
+        const double fwd_init[4] = {0.0, std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0};
+        const uint8_t fwd_bm = 0x03u; // slots 0, 1 valid (slot 1 is NaN), slots 2, 3 NULL
+        // Write nullable attribute: 128B padded bitmap + payload
+        std::vector<uint8_t> fwd_buf(128u + sizeof(fwd_init), 0u);
+        fwd_buf[0] = fwd_bm;
+        std::memcpy(fwd_buf.data() + 128u, fwd_init, sizeof(fwd_init));
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "fwd_init", static_cast<uint8_t>(7u | 0x80u), 1,
+                                                  fwd_buf.data(), fwd_buf.size(), nullptr, 0) == IMPULSE_OK);
+
+        // Node attr 1: rev_init = [NULL, NULL, NULL, 0.0]
+        const double rev_init[4] = {0.0, 0.0, 0.0, 0.0};
+        std::vector<uint8_t> rev_buf(128u + sizeof(rev_init), 0u);
+        rev_buf[0] = 0x08u; // only slot 3 valid
+        std::memcpy(rev_buf.data() + 128u, rev_init, sizeof(rev_init));
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "rev_init", static_cast<uint8_t>(7u | 0x80u), 1,
+                                                  rev_buf.data(), rev_buf.size(), nullptr, 0) == IMPULSE_OK);
+
+        // Rel 0: DAG on dom 0 -> dom 0 with CSC + CSC edge IDs
+        const uint32_t csr_ro[5] = {0, 2, 3, 4, 4};
+        const uint32_t csr_ct[4] = {1, 2, 2, 3};
+        const uint32_t csc_ro[5] = {0, 0, 1, 3, 4};
+        const uint32_t csc_cs[4] = {0, 0, 1, 2};
+        const uint32_t csc_eid[4] = {0, 1, 2, 3};
+        const double weights[4] = {2.0, 10.0, 3.0, 4.0};
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, 4, 4, 0,
+            csr_ro, sizeof(csr_ro), csr_ct, sizeof(csr_ct),
+            csc_ro, sizeof(csc_ro), csc_cs, sizeof(csc_cs),
+            nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        // Low #14: mismatched csc_edge_id_bytes rejected
+        CHECK(impulse_writer_set_relation_csc_edge_ids(w, 0, csc_eid, 8) == IMPULSE_ERR_INVALID_ARGUMENT);
+        CHECK(impulse_writer_set_relation_csc_edge_ids(w, 0, csc_eid, sizeof(csc_eid)) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 0, "w", 7, 1, weights, sizeof(weights), nullptr, 0) == IMPULSE_OK);
+
+        // Rel 1: Cycle 0 -> 1 -> 0 (negative weight -1 on 1->0 triggers cycle gas exhaustion on fixpoint,
+        //        and back-edge 1->0 triggers INVALID_OPERAND on DAG even when node 1 is inactive!)
+        const uint32_t cyc_ro[5] = {0, 1, 2, 2, 2};
+        const uint32_t cyc_ct[2] = {1, 0};
+        const double cyc_w[2] = {-1.0, -1.0};
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, 4, 2, 0,
+            cyc_ro, sizeof(cyc_ro), cyc_ct, sizeof(cyc_ct),
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 1, "w", 7, 1, cyc_w, sizeof(cyc_w), nullptr, 0) == IMPULSE_OK);
+
+        // Rel 2: Cross-domain 0 -> 1 (domain mismatch for fixpoint/DAG)
+        const uint32_t x_ro[5] = {0, 1, 1, 1, 1};
+        const uint32_t x_ct[1] = {0};
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 1, 0, 4, 4, 4, 1, 0,
+            x_ro, sizeof(x_ro), x_ct, sizeof(x_ct),
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    }
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap = impulse_snapshot_open(dag_path.c_str(), &st);
+    CHECK(snap != nullptr && st == IMPULSE_OK);
+    CHECK(impulse_vm_prepare_snapshot(snap) == IMPULSE_VM_OK);
+
+    alignas(128) static uint8_t scratch[2 * 1024 * 1024];
+    impulse_vm_workspace_t* ws = nullptr;
+    CHECK(impulse_workspace_init(scratch, sizeof(scratch), &ws) == IMPULSE_VM_OK);
+
+    // 1a) Positive: subops 9, 10, 11, 12, 13, 14, 15
+    {
+        VmProgramBuilder pb;
+        pb.emit_load_const_i64(0, 0); // R0 = 0
+        pb.emit_load_const_i64(1, 3); // R1 = 3
+        pb.emit_u16(Opcode::OP_FSEED, 2, 0, 0, 0, 0, 0, 0, 0); // F0 = {0}
+        pb.emit_u16(Opcode::OP_FSEED, 2, 0, 1, 1, 0, 0, 0, 0); // F1 = {3}
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0 = fwd_init
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 1, 0, 0, 0, 0, 1); // V1 = rev_init
+
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MIN_PLUS_FIXPOINT, 0, 2, 0, 0, 0, 0, 0); // V2
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_REV_MIN_PLUS_FIXPOINT, 0, 3, 1, 1, 0, 0, 0); // V3
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MAX_PLUS_FIXPOINT, 0, 4, 0, 0, 0, 0, 0); // V4
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_REV_MAX_PLUS_FIXPOINT, 0, 5, 1, 1, 0, 0, 0); // V5
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MIN_PLUS_DAG,      0, 6, 0, 0, 0, 0, 0); // V6
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_REV_MIN_PLUS_DAG,      0, 7, 1, 1, 0, 0, 0); // V7
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MAX_PLUS_DAG,      0, 8, 0, 0, 0, 0, 0); // V8
+
+        // Also test tgt_mask on fwd_min_plus_fixpoint (mask = {0, 1, 3}, excluding node 2)
+        pb.emit_load_const_i64(2, 1);
+        pb.emit_u16(Opcode::OP_FSEED, 2, 0, 2, 2, 0, 0, 0, 0); // F2 = {1}
+        pb.emit(Opcode::OP_SET_OP, 0, 0, 3, 0, 2, 0, 0); // F3 = {0, 1}
+        pb.emit(Opcode::OP_SET_OP, 0, 0, 3, 3, 1, 0, 0); // F3 = {0, 1, 3}
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MIN_PLUS_FIXPOINT, FLAG_MASKED_S3, 9, 0, 0, 3, 0, 0); // V9
+
+        for (uint16_t slot = 0; slot < 8u; ++slot) {
+            pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, static_cast<uint8_t>(2u + slot), 0, 0, slot, 0);
+        }
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = pb.build_impb(0, 0, 1);
+        CHECK(impulse_vm_execute(impb.data(), impb.size(), snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK);
+
+        impulse_vm_output_view_t o{};
+        // V2 (fwd min fp) & V6 (fwd min dag): [0, 2, 5, 9]
+        for (uint16_t slot : {uint16_t(0), uint16_t(4)}) {
+            CHECK(impulse_vm_get_output(ws, slot, &o) == 1 && o.length == 4u);
+            CHECK(std::abs(o.f64_data[0] - 0.0) < 1e-9 && std::abs(o.f64_data[1] - 2.0) < 1e-9);
+            CHECK(std::abs(o.f64_data[2] - 5.0) < 1e-9 && std::abs(o.f64_data[3] - 9.0) < 1e-9);
+        }
+        // V3 (rev min fp) & V7 (rev min dag): [9, 7, 4, 0]
+        for (uint16_t slot : {uint16_t(1), uint16_t(5)}) {
+            CHECK(impulse_vm_get_output(ws, slot, &o) == 1 && o.length == 4u);
+            CHECK(std::abs(o.f64_data[0] - 9.0) < 1e-9 && std::abs(o.f64_data[1] - 7.0) < 1e-9);
+            CHECK(std::abs(o.f64_data[2] - 4.0) < 1e-9 && std::abs(o.f64_data[3] - 0.0) < 1e-9);
+        }
+        // V4 (fwd max fp) & V8 (fwd max dag): [0, 2, 10, 14]
+        for (uint16_t slot : {uint16_t(2), uint16_t(6)}) {
+            CHECK(impulse_vm_get_output(ws, slot, &o) == 1 && o.length == 4u);
+            CHECK(std::abs(o.f64_data[0] - 0.0) < 1e-9 && std::abs(o.f64_data[1] - 2.0) < 1e-9);
+            CHECK(std::abs(o.f64_data[2] - 10.0) < 1e-9 && std::abs(o.f64_data[3] - 14.0) < 1e-9);
+        }
+        // V5 (rev max fp): [14, 7, 4, 0]
+        CHECK(impulse_vm_get_output(ws, 3, &o) == 1 && o.length == 4u);
+        CHECK(std::abs(o.f64_data[0] - 14.0) < 1e-9 && std::abs(o.f64_data[3] - 0.0) < 1e-9);
+        // V9 (tgt_mask excluding 2): node 2 and node 3 stay NULL, node 1 = 2.0
+        CHECK(impulse_vm_get_output(ws, 7, &o) == 1 && o.length == 4u);
+        CHECK(o.valid_bits != nullptr && ((o.valid_bits[0] & 0x0Fu) == 0x03u));
+        CHECK(std::abs(o.f64_data[1] - 2.0) < 1e-9);
+    }
+
+    // 1b) Negative: negative cycle on fixpoint -> GAS_EXHAUSTED
+    {
+        VmProgramBuilder pb;
+        pb.emit_load_const_i64(0, 0);
+        pb.emit_u16(Opcode::OP_FSEED, 2, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MIN_PLUS_FIXPOINT, 0, 1, 0, 0, 0, 1, 0);
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = pb.build_impb(0, 0, 1);
+        CHECK(impulse_vm_execute(impb.data(), impb.size(), snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_ERR_GAS_EXHAUSTED);
+    }
+
+    // 1c) Negative: back-edge 1->0 on fwd_min_plus_dag (13) & fwd_max_plus_dag (15) EVEN WHEN node 1 is inactive -> INVALID_OPERAND
+    for (uint8_t dag_sub : {subop::kSPMV_FWD_MIN_PLUS_DAG, subop::kSPMV_REV_MIN_PLUS_DAG, subop::kSPMV_FWD_MAX_PLUS_DAG}) {
+        VmProgramBuilder pb;
+        pb.emit_load_const_i64(0, 3); // seed = {3} (isolated, so node 1 with back-edge 1->0 is inactive!)
+        pb.emit_u16(Opcode::OP_FSEED, 2, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 1); // rev_init: only 3 valid
+        pb.emit_u16(Opcode::OP_SPMV, dag_sub, 0, 1, 0, 0, 0, 1, 0);
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = pb.build_impb(0, 0, 1);
+        CHECK(impulse_vm_execute(impb.data(), impb.size(), snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_ERR_INVALID_OPERAND);
+    }
+
+    // 1d) Negative: cross-domain relation on fixpoint/DAG -> DOMAIN_MISMATCH
+    {
+        VmProgramBuilder pb;
+        pb.emit_load_const_i64(0, 0);
+        pb.emit_u16(Opcode::OP_FSEED, 2, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MIN_PLUS_DAG, 0, 1, 0, 0, 0, 2, 0xFFFFu);
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = pb.build_impb(0, 0, 1);
+        CHECK(impulse_vm_execute(impb.data(), impb.size(), snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_ERR_DOMAIN_MISMATCH);
+    }
+
+    // 1e) OP_SPILL / OP_RELOAD across V8..V15
+    {
+        VmProgramBuilder pb;
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 1, 0, 0, 0, 0, 1); // V1
+        for (uint8_t v = 8u; v < 16u; ++v) {
+            pb.emit(Opcode::OP_MOV, subop::kMOV_V, 0, v, static_cast<uint8_t>(v & 1u), 0, 0, 0);
+            pb.emit_u16(Opcode::OP_SPILL, 2u, 0, 0, v, 0, 0, static_cast<uint16_t>(v - 8u), 0);
+            pb.emit(Opcode::OP_MOV, subop::kMOV_V, 0, v, static_cast<uint8_t>((v + 1u) & 1u), 0, 0, 0);
+        }
+        for (uint8_t v = 8u; v < 16u; ++v) {
+            pb.emit_u16(Opcode::OP_RELOAD, 2u, 0, v, 0, 0, 0, static_cast<uint16_t>(v - 8u), 0);
+        }
+        pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 8, 0, 0, 0, 0);  // was V0 (valid_bits = 0x01 after NaN->NULL)
+        pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 15, 0, 0, 1, 0); // was V1 (valid_bits = 0x08)
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = pb.build_impb(0, 0, 1);
+        CHECK(impulse_vm_execute(impb.data(), impb.size(), snap, nullptr, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK);
+        impulse_vm_output_view_t o0{}, o1{};
+        CHECK(impulse_vm_get_output(ws, 0, &o0) == 1 && o0.valid_bits != nullptr && (o0.valid_bits[0] & 0x0Fu) == 0x01u);
+        CHECK(impulse_vm_get_output(ws, 1, &o1) == 1 && o1.valid_bits != nullptr && (o1.valid_bits[0] & 0x0Fu) == 0x08u);
+    }
+
+    // 2) Runtime compact_arena() execution (with 0-length VmVector + 64B-aligned f64_data)
+    {
+        alignas(128) static uint8_t tiny_scratch[256 * 1024];
+        impulse_vm_workspace_t* tws = nullptr;
+        CHECK(impulse_workspace_init(tiny_scratch, sizeof(tiny_scratch), &tws) == IMPULSE_VM_OK);
+        // Allocate a 0-length VmVector with 1-word valid_bits, plus a 16-element 64B-aligned f64 VmVector,
+        // then burn garbage in the arena so compact_arena() relocates both!
+        uint8_t* garbage = static_cast<uint8_t*>(tws->arena.alloc(64 * 1024, 64));
+        CHECK(garbage != nullptr);
+        auto* v_empty = static_cast<VmVector*>(tws->arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        uint64_t* empty_vb = tws->arena.alloc_array<uint64_t>(1, 8);
+        CHECK(v_empty && empty_vb);
+        new (v_empty) VmVector();
+        v_empty->elem_tag = kVecTagF64;
+        v_empty->length = 0u;
+        v_empty->valid_bits = empty_vb;
+        *empty_vb = 0xCAFEBABE12345678ULL;
+        tws->v_regs[0] = v_empty;
+
+        auto* v_big = static_cast<VmVector*>(tws->arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        double* big_f64 = tws->arena.alloc_array<double>(16, 64);
+        uint64_t* big_vb = tws->arena.alloc_array<uint64_t>(1, 8);
+        CHECK(v_big && big_f64 && big_vb);
+        new (v_big) VmVector();
+        v_big->elem_tag = kVecTagF64;
+        v_big->length = 16u;
+        v_big->f64_data = big_f64;
+        v_big->valid_bits = big_vb;
+        *big_vb = 0xFFFFULL;
+        for (int i = 0; i < 16; ++i) big_f64[i] = static_cast<double>(i * 3 + 1);
+        tws->v_regs[1] = v_big;
+
+        const size_t pos_before = tws->arena.pos;
+        tws->compact_arena();
+        CHECK(tws->arena.pos < pos_before);
+        CHECK(tws->v_regs[0] != nullptr && tws->v_regs[0]->valid_bits != nullptr);
+        CHECK(*tws->v_regs[0]->valid_bits == 0xCAFEBABE12345678ULL);
+        CHECK(tws->v_regs[1] != nullptr && tws->v_regs[1]->f64_data != nullptr);
+        CHECK((reinterpret_cast<uintptr_t>(tws->v_regs[1]->f64_data) & 63u) == 0u);
+        for (int i = 0; i < 16; ++i) {
+            CHECK(std::abs(tws->v_regs[1]->f64_data[i] - static_cast<double>(i * 3 + 1)) < 1e-9);
+        }
+    }
+
+    // 3) Critical #1 regression: ImpScheme nested non-tail let spill-slot pinning
+    //    Spill an outer variable (a0), reload it inside a non-tail let, force another spill inside
+    //    the non-tail let, and verify a0 is still intact after the non-tail let exits!
+    {
+        std::string scm = "(query \"nested_spill\"\n"
+                          "  (param $p i64)\n"
+                          "  (let (\n";
+        for (int i = 0; i < 17; ++i) {
+            scm += "    (a" + std::to_string(i) + " (+ $p " + std::to_string(i + 1) + "))\n";
+        }
+        // Non-tail let bound to `inner_res`: reloads a0 (which was spilled), creates 20 fresh bindings
+        // forcing new spills inside the non-tail let, returns (+ a0 b19).
+        scm += "    (inner_res (let (\n"
+               "      (r0 (+ a0 100))\n";
+        for (int j = 0; j < 20; ++j) {
+            scm += "      (b" + std::to_string(j) + " (+ r0 " + std::to_string(j + 1) + "))\n";
+        }
+        scm += "      ) (+ a0 b19)))\n"
+               "    )\n"
+               "    (collect :scalar \"out_a0\" a0)\n"
+               "    (collect :scalar \"out_sum\" (+ a0 (+ a16 inner_res)))\n"
+               "  ))\n";
+
+        uint8_t* impb_ptr = nullptr;
+        size_t impb_len = 0;
+        char err_buf[512] = {};
+        int rc = impulse_compile_impscm(scm.c_str(), snap, 1, &impb_ptr, &impb_len, err_buf, sizeof(err_buf));
+        if (rc != 0) {
+            std::fprintf(stderr, "nested_spill compile failed: %s\n", err_buf);
+        }
+        CHECK(rc == 0 && impb_ptr != nullptr && impb_len > 0);
+
+        impulse_vm_param_binding_t pval{};
+        pval.param_id = 0;
+        pval.kind = IMPULSE_VM_PARAM_SCALAR_I64;
+        pval.scalar_bits = static_cast<uint64_t>(10LL);
+        impulse_vm_params_t params{};
+        params.bindings = &pval;
+        params.binding_count = 1;
+        CHECK(impulse_vm_execute(impb_ptr, impb_len, snap, &params, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK);
+        std::free(impb_ptr);
+
+        // With $p = 10: a0 = 11, a16 = 27, r0 = 111, b19 = 131, inner_res = 11 + 131 = 142
+        // out_a0 = 11, out_sum = 11 + 27 + 142 = 180
+        impulse_vm_output_view_t oa0{}, osum{};
+        CHECK(impulse_vm_get_output(ws, 0, &oa0) == 1 && oa0.i64_data[0] == 11);
+        CHECK(impulse_vm_get_output(ws, 1, &osum) == 1 && osum.i64_data[0] == 180);
+    }
+
+    impulse_snapshot_close(snap);
+    std::remove(dag_path.c_str());
+
+    // 4) Critical #2 regression: OOB CSR row offset in corrupted .imps -> IMPULSE_VM_ERR_OUT_OF_BOUNDS
+    {
+        alignas(128) uint32_t bad_ro[4] = {0u, 999u, 999u, 1u}; // interior offset 999 > col_tgt_len(1)!
+        alignas(128) uint32_t bad_ct[1] = {1u};
+        uint64_t dom_cards[1] = {3ULL};
+        VmRelView rv{};
+        rv.rel_id = 0; rv.src_dom = 0; rv.tgt_dom = 0;
+        rv.csr_row_off_raw = reinterpret_cast<const uint8_t*>(bad_ro);
+        rv.csr_col_idx_raw = reinterpret_cast<const uint8_t*>(bad_ct);
+        rv.row_off_len = 4u;
+        rv.col_tgt_len = 1u;
+        rv.node_id_width = 4u; rv.src_node_width = 4u; rv.tgt_node_width = 4u; rv.edge_idx_width = 4u;
+        rv.has_csr = true;
+        VmSnapshotView sv{};
+        sv.domain_cards = dom_cards; sv.domain_count = 1u;
+        sv.relations = &rv; sv.relation_count = 1u;
+
+        VmProgramBuilder pb;
+        pb.emit_load_const_i64(0, 0);
+        pb.emit_u16(Opcode::OP_FSEED, 2, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_WALK, 0, 0, 1, 0, 0, 0, 0, 0);
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        const auto& words = pb.words();
+        CHECK(execute_words_internal(words.data(), words.size(), &sv, *ws, 10000, 0u, true) == IMPULSE_VM_ERR_OUT_OF_BOUNDS);
+    }
+
+    std::printf("test_swe_sweep_spmv_fixpoint_dag_compact_and_spill: PASS\n");
+}
+
 int main() {
     test_xxh3_known_answers();
     test_workspace_guards_and_zero_malloc();
@@ -1455,6 +1946,8 @@ int main() {
     test_v11_imps_coo_roundtrip_and_hardening();
     test_v11_imps_decimal64_morsel_and_load_column();
     test_imps_string_node_and_edge_attrs();
+    test_csc_edge_id_perm_and_spmv_pool_reuse();
+    test_swe_sweep_spmv_fixpoint_dag_compact_and_spill();
     std::printf("test_vm: ALL PASSED\n");
     return 0;
 }
