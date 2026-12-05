@@ -289,7 +289,7 @@ static buf_t build_rich_v11_snapshot(size_t* out_csr_row_off_pos, size_t* out_cs
 
     buf_align(&b, 128U);
     uint64_t coo_eid_off = (uint64_t)b.size;
-    uint64_t coo_eids[4] = { 10ULL, 11ULL, 12ULL, 13ULL };
+    uint64_t coo_eids[4] = { 0ULL, 1ULL, 2ULL, 3ULL };
     buf_append(&b, coo_eids, sizeof(coo_eids));
 
     /* Relation 0 Edge Attr 0: FLOAT64 "weight" (4 edges) */
@@ -538,7 +538,7 @@ static void test_rich_v11_roundtrip(void) {
     EXPECT_TRUE(coo.edge_ids != NULL);
     EXPECT_EQ_U64(nanoimps_read_id(coo.src_indices, coo.src_width, 2), 2U);
     EXPECT_EQ_U64(nanoimps_read_id(coo.tgt_indices, coo.tgt_width, 2), 0U);
-    EXPECT_EQ_U64(nanoimps_read_id(coo.edge_ids, coo.edge_id_width, 2), 12U);
+    EXPECT_EQ_U64(nanoimps_read_id(coo.edge_ids, coo.edge_id_width, 2), 2U);
 
     /* Edge weight */
     const nanoimps_attr_view_t* w = nanoimps_find_relation_attr(snap, 0, "weight");
@@ -809,6 +809,79 @@ static void test_p1_regressions(void) {
     free(b.data);
 }
 
+static void test_csc_edge_ids_and_coo_explicit_eids_hardening(void) {
+    buf_t b = build_rich_v11_snapshot(NULL, NULL);
+    const size_t rel0_pos = 4480U;
+    nanoimps_snapshot_t* snap = NULL;
+    nanoimps_error_t err;
+
+    /* 1. Append a valid 128B-aligned CSC edge_ids section (4 edges * 8B = 32B, since edge_index_width=8) */
+    buf_align(&b, 128U);
+    const uint64_t csc_eid_off = (uint64_t)b.size;
+    const uint64_t valid_csc_eids[4] = {0ULL, 2ULL, 1ULL, 3ULL};
+    buf_append(&b, valid_csc_eids, sizeof(valid_csc_eids));
+    buf_align(&b, 128U);
+
+    uint64_t orig_feats = 0ULL;
+    memcpy(&orig_feats, b.data + rel0_pos + 0x20, 8U);
+    put_u64_le(b.data + rel0_pos + 0x20, orig_feats | NANOIMPS_REL_FEAT_CSC_EDGE_IDS);
+    put_u64_le(b.data + rel0_pos + 0xB8, csc_eid_off);
+
+    EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_VERIFY_DATA, &snap, &err), NANOIMPS_OK);
+    nanoimps_csc_view_t csc;
+    EXPECT_EQ_U64(nanoimps_relation_csc(snap, 0, &csc), NANOIMPS_OK);
+    EXPECT_TRUE(csc.edge_ids != NULL);
+    EXPECT_EQ_U64(csc.edge_ids_bytes, 32ULL);
+    EXPECT_EQ_U64(nanoimps_read_id(csc.edge_ids, csc.col_ptr_width, 0), 0ULL);
+    EXPECT_EQ_U64(nanoimps_read_id(csc.edge_ids, csc.col_ptr_width, 1), 2ULL);
+    EXPECT_EQ_U64(nanoimps_read_id(csc.edge_ids, csc.col_ptr_width, 2), 1ULL);
+    EXPECT_EQ_U64(nanoimps_read_id(csc.edge_ids, csc.col_ptr_width, 3), 3ULL);
+    nanoimps_close(snap);
+
+    /* 2. Bad CSC edge_id >= edge_count rejected under VERIFY_DATA, allowed under DEFAULT */
+    put_u64_le(b.data + csc_eid_off + 8U, 4ULL);
+    EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_DEFAULT, &snap, &err), NANOIMPS_OK);
+    nanoimps_close(snap);
+    EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_VERIFY_DATA, &snap, &err),
+                  NANOIMPS_ERR_INVALID_ARGUMENT);
+    put_u64_le(b.data + csc_eid_off + 8U, 2ULL);
+
+    /* 3. Unaligned csc_edge_id_offset rejected */
+    put_u64_le(b.data + rel0_pos + 0xB8, csc_eid_off + 4ULL);
+    EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_DEFAULT, &snap, &err),
+                  NANOIMPS_ERR_UNSUPPORTED_SECTION_FEATURE);
+
+    /* 4. OOB csc_edge_id_offset rejected */
+    put_u64_le(b.data + rel0_pos + 0xB8, (uint64_t)b.size);
+    EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_DEFAULT, &snap, &err),
+                  NANOIMPS_ERR_BUFFER_OVERFLOW);
+    put_u64_le(b.data + rel0_pos + 0xB8, csc_eid_off);
+
+    /* 5. COO_EXPLICIT_EIDS flag set with edge_count > 0 and coo_eid_off == 0 rejected */
+    uint64_t orig_coo_eid_off = 0ULL, orig_coo_eid_bytes = 0ULL;
+    memcpy(&orig_coo_eid_off, b.data + rel0_pos + 0xA0, 8U);
+    memcpy(&orig_coo_eid_bytes, b.data + rel0_pos + 0xA8, 8U);
+    put_u64_le(b.data + rel0_pos + 0x20, orig_feats | NANOIMPS_REL_FEAT_COO_EXPLICIT_EIDS | NANOIMPS_REL_FEAT_CSC_EDGE_IDS);
+    put_u64_le(b.data + rel0_pos + 0xA0, 0ULL);
+    put_u64_le(b.data + rel0_pos + 0xA8, 0ULL);
+    EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_DEFAULT, &snap, &err),
+                  NANOIMPS_ERR_INVALID_ARGUMENT);
+    memcpy(b.data + rel0_pos + 0xA0, &orig_coo_eid_off, 8U);
+    memcpy(b.data + rel0_pos + 0xA8, &orig_coo_eid_bytes, 8U);
+
+    /* 6. Bad COO edge_id >= edge_count rejected under VERIFY_DATA */
+    if (orig_coo_eid_off > 0ULL) {
+        uint64_t saved_ceid = 0ULL;
+        memcpy(&saved_ceid, b.data + orig_coo_eid_off, 8U);
+        put_u64_le(b.data + orig_coo_eid_off, 99ULL);
+        EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_VERIFY_DATA, &snap, &err),
+                      NANOIMPS_ERR_INVALID_ARGUMENT);
+        memcpy(b.data + orig_coo_eid_off, &saved_ceid, 8U);
+    }
+
+    free(b.data);
+}
+
 #ifndef NANOIMPS_NO_MMAP
 static void test_mmap_file_open_roundtrip(void) {
     buf_t b = build_rich_v11_snapshot(NULL, NULL);
@@ -844,6 +917,7 @@ int main(void) {
     RUN_TEST(test_utf8_and_string_table_rejection);
     RUN_TEST(test_virtual_relation_cycle_rejection);
     RUN_TEST(test_p1_regressions);
+    RUN_TEST(test_csc_edge_ids_and_coo_explicit_eids_hardening);
 #ifndef NANOIMPS_NO_MMAP
     RUN_TEST(test_mmap_file_open_roundtrip);
 #endif

@@ -772,7 +772,7 @@ struct impulse_vm_workspace {
             if (f.nodes && f.node_count > 0u)
                 add_slice(f.nodes, static_cast<size_t>(f.node_count) * sizeof(uint32_t), 8u);
             if (f.dense_bits && f.dense_words > 0u)
-                add_slice(f.dense_bits, static_cast<size_t>(f.dense_words) * sizeof(uint64_t), 8u);
+                add_slice(f.dense_bits, static_cast<size_t>(f.dense_words) * sizeof(uint64_t), 64u);
             if (f.ml_nodes && f.ml_count > 0u)
                 add_slice(f.ml_nodes, static_cast<size_t>(f.ml_count) * sizeof(uint64_t), 8u);
             if (f.ml_masks && f.ml_count > 0u)
@@ -796,9 +796,17 @@ struct impulse_vm_workspace {
             uniq_vecs[n_vecs++] = v;
             add_slice(v, sizeof(impulse::vm::VmVector), alignof(impulse::vm::VmVector));
             const size_t len = static_cast<size_t>(v->length);
-            const size_t vwords = (len + 63u) / 64u;
-            if (v->i64_data && len > 0u) add_slice(v->i64_data, len * sizeof(int64_t), 8u);
-            if (v->f64_data && len > 0u) add_slice(v->f64_data, len * sizeof(double), 8u);
+            const size_t vwords = (len > 0u) ? ((len + 63u) / 64u) : 1u;
+            if (v->i64_data && len > 0u) {
+                const size_t ib = len * sizeof(int64_t);
+                const size_t ia = (ib >= 64u && (reinterpret_cast<uintptr_t>(v->i64_data) & 63u) == 0u) ? 64u : 8u;
+                add_slice(v->i64_data, ib, ia);
+            }
+            if (v->f64_data && len > 0u) {
+                const size_t fb = len * sizeof(double);
+                const size_t fa = (fb >= 64u && (reinterpret_cast<uintptr_t>(v->f64_data) & 63u) == 0u) ? 64u : 8u;
+                add_slice(v->f64_data, fb, fa);
+            }
             if (v->valid_bits && vwords > 0u) add_slice(v->valid_bits, vwords * sizeof(uint64_t), 8u);
             if (v->bool_data_bits && vwords > 0u) add_slice(v->bool_data_bits, vwords * sizeof(uint64_t), 8u);
             if (v->str_data && len > 0u) {

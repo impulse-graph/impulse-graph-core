@@ -631,7 +631,7 @@ static nanoimps_status_t parse_snapshot_buffer(
 
     if (hdr.version != NANOIMPS_MIN_SPEC_VERSION) {
         set_error(out_err, NANOIMPS_ERR_UNSUPPORTED_VERSION,
-                  "Unsupported snapshot version (nanoimps requires .imps v0.11+)");
+                  "Unsupported snapshot version (nanoimps requires .imps v0.11)");
         return NANOIMPS_ERR_UNSUPPORTED_VERSION;
     }
 
@@ -1031,6 +1031,7 @@ static nanoimps_status_t parse_snapshot_buffer(
         uint64_t coo_tgt_bytes = read_u64_le(rp + 0x98);
         uint64_t coo_eid_off   = read_u64_le(rp + 0xA0);
         uint64_t coo_eid_bytes = read_u64_le(rp + 0xA8);
+        uint64_t csc_eid_off   = read_u64_le(rp + 0xB8);
 
         if (snap->domain_count > 0U) {
             if (rel->src_domain_id >= snap->domain_count || rel->tgt_domain_id >= snap->domain_count) {
@@ -1063,7 +1064,8 @@ static nanoimps_status_t parse_snapshot_buffer(
             !check_alignment(csc_col_off, NANOIMPS_SECTION_ALIGN) ||
             !check_alignment(coo_src_off, NANOIMPS_SECTION_ALIGN) ||
             !check_alignment(coo_tgt_off, NANOIMPS_SECTION_ALIGN) ||
-            !check_alignment(coo_eid_off, NANOIMPS_SECTION_ALIGN)) {
+            !check_alignment(coo_eid_off, NANOIMPS_SECTION_ALIGN) ||
+            !check_alignment(csc_eid_off, NANOIMPS_SECTION_ALIGN)) {
             free((void*)rel_disk_ptrs);
             set_error(out_err, NANOIMPS_ERR_UNSUPPORTED_SECTION_FEATURE,
                       "Unaligned topology section offset (must be 128B aligned)");
@@ -1154,6 +1156,8 @@ static nanoimps_status_t parse_snapshot_buffer(
         if (is_virtual) {
             if (csc_row_off != 0ULL || csc_row_bytes != 0ULL ||
                 csc_col_off != 0ULL || csc_col_bytes != 0ULL ||
+                csc_eid_off != 0ULL ||
+                (rel->section_features & NANOIMPS_REL_FEAT_CSC_EDGE_IDS) != 0ULL ||
                 coo_src_off != 0ULL || coo_src_bytes != 0ULL ||
                 coo_tgt_off != 0ULL || coo_tgt_bytes != 0ULL ||
                 coo_eid_off != 0ULL || coo_eid_bytes != 0ULL) {
@@ -1328,6 +1332,14 @@ static nanoimps_status_t parse_snapshot_buffer(
         }
 
         /* --- CSC / Flat Reverse --- */
+        if ((!has_csc_fields || flat_reverse) &&
+            ((rel->section_features & NANOIMPS_REL_FEAT_CSC_EDGE_IDS) != 0ULL || csc_eid_off != 0ULL)) {
+            free((void*)rel_disk_ptrs);
+            set_error(out_err, NANOIMPS_ERR_INVALID_ARGUMENT,
+                      "CSC edge IDs require non-flat CSC topology");
+            nanoimps_close(snap);
+            return NANOIMPS_ERR_INVALID_ARGUMENT;
+        }
         if (has_csc_fields) {
             if (!check_section_bounds(csc_row_off, csc_row_bytes, (uint64_t)file_size, NANOIMPS_SECTION_ALIGN) ||
                 !check_section_bounds(csc_col_off, csc_col_bytes, (uint64_t)file_size, NANOIMPS_SECTION_ALIGN)) {
@@ -1364,6 +1376,8 @@ static nanoimps_status_t parse_snapshot_buffer(
                 rs->csc.col_offsets_bytes= 0ULL;
                 rs->csc.row_indices      = (csc_col_off > 0ULL && csc_col_bytes > 0ULL) ? (const void*)(raw + csc_col_off) : NULL;
                 rs->csc.row_indices_bytes= csc_col_bytes;
+                rs->csc.edge_ids         = NULL;
+                rs->csc.edge_ids_bytes   = 0ULL;
                 rs->csc.num_rows         = src_nodes;
                 rs->csc.num_cols         = tgt_nodes;
                 rs->csc.nnz              = rel->edge_count;
@@ -1427,11 +1441,43 @@ static nanoimps_status_t parse_snapshot_buffer(
                         }
                     }
                 }
+                uint64_t req_csc_eid_bytes = 0ULL;
+                if ((rel->section_features & NANOIMPS_REL_FEAT_CSC_EDGE_IDS) != 0ULL || csc_eid_off > 0ULL) {
+                    if (!safe_mul_u64(rel->edge_count, (uint64_t)edge_w, &req_csc_eid_bytes)) {
+                        free((void*)rel_disk_ptrs);
+                        set_error(out_err, NANOIMPS_ERR_BUFFER_OVERFLOW, "CSC edge ID byte size overflow");
+                        nanoimps_close(snap);
+                        return NANOIMPS_ERR_BUFFER_OVERFLOW;
+                    }
+                    if (req_csc_eid_bytes > 0ULL &&
+                        (csc_eid_off == 0ULL ||
+                         !check_section_bounds(csc_eid_off, req_csc_eid_bytes, (uint64_t)file_size, NANOIMPS_SECTION_ALIGN))) {
+                        free((void*)rel_disk_ptrs);
+                        set_error(out_err, NANOIMPS_ERR_BUFFER_OVERFLOW,
+                                  "CSC edge IDs section bounds or alignment check failed");
+                        nanoimps_close(snap);
+                        return NANOIMPS_ERR_BUFFER_OVERFLOW;
+                    }
+                    if (verify_data && csc_eid_off > 0ULL && rel->edge_count > 0ULL) {
+                        const void* eid_ptr = (const void*)(raw + csc_eid_off);
+                        for (uint64_t p = 0ULL; p < rel->edge_count; ++p) {
+                            if (nanoimps_read_id(eid_ptr, edge_w, p) >= rel->edge_count) {
+                                free((void*)rel_disk_ptrs);
+                                set_error(out_err, NANOIMPS_ERR_INVALID_ARGUMENT,
+                                          "CSC edge ID exceeds relation edge_count");
+                                nanoimps_close(snap);
+                                return NANOIMPS_ERR_INVALID_ARGUMENT;
+                            }
+                        }
+                    }
+                }
                 rel->has_csc             = true;
                 rs->csc.col_offsets      = (csc_row_off > 0ULL && csc_row_bytes > 0ULL) ? (const void*)(raw + csc_row_off) : NULL;
                 rs->csc.col_offsets_bytes= csc_row_bytes;
                 rs->csc.row_indices      = (csc_col_off > 0ULL && csc_col_bytes > 0ULL) ? (const void*)(raw + csc_col_off) : NULL;
                 rs->csc.row_indices_bytes= csc_col_bytes;
+                rs->csc.edge_ids         = (csc_eid_off > 0ULL && req_csc_eid_bytes > 0ULL) ? (const void*)(raw + csc_eid_off) : NULL;
+                rs->csc.edge_ids_bytes   = (csc_eid_off > 0ULL) ? req_csc_eid_bytes : 0ULL;
                 rs->csc.num_rows         = src_nodes;
                 rs->csc.num_cols         = tgt_nodes;
                 rs->csc.nnz              = rel->edge_count;
@@ -1475,6 +1521,14 @@ static nanoimps_status_t parse_snapshot_buffer(
                 nanoimps_close(snap);
                 return NANOIMPS_ERR_INVALID_ARGUMENT;
             }
+            if ((rel->section_features & NANOIMPS_REL_FEAT_COO_EXPLICIT_EIDS) != 0ULL &&
+                rel->edge_count > 0ULL && coo_eid_off == 0ULL) {
+                free((void*)rel_disk_ptrs);
+                set_error(out_err, NANOIMPS_ERR_INVALID_ARGUMENT,
+                          "COO_EXPLICIT_EIDS flag set with edge_count > 0 but coo_edge_id_offset is 0");
+                nanoimps_close(snap);
+                return NANOIMPS_ERR_INVALID_ARGUMENT;
+            }
             if (coo_eid_off > 0ULL || coo_eid_bytes > 0ULL) {
                 uint64_t req_eid = 0ULL;
                 if (!safe_mul_u64(rel->edge_count, (uint64_t)edge_w, &req_eid) || coo_eid_bytes < req_eid) {
@@ -1512,6 +1566,18 @@ static nanoimps_status_t parse_snapshot_buffer(
                             free((void*)rel_disk_ptrs);
                             set_error(out_err, NANOIMPS_ERR_INVALID_ARGUMENT,
                                       "COO target node ID exceeds target domain node_count");
+                            nanoimps_close(snap);
+                            return NANOIMPS_ERR_INVALID_ARGUMENT;
+                        }
+                    }
+                }
+                if (coo_eid_off > 0ULL) {
+                    const void* eptr = (const void*)(raw + coo_eid_off);
+                    for (uint64_t e = 0ULL; e < rel->edge_count; ++e) {
+                        if (nanoimps_read_id(eptr, edge_w, e) >= rel->edge_count) {
+                            free((void*)rel_disk_ptrs);
+                            set_error(out_err, NANOIMPS_ERR_INVALID_ARGUMENT,
+                                      "COO edge ID exceeds relation edge_count");
                             nanoimps_close(snap);
                             return NANOIMPS_ERR_INVALID_ARGUMENT;
                         }
@@ -1809,7 +1875,7 @@ nanoimps_status_t nanoimps_open_file(
         set_error(out_err, NANOIMPS_ERR_IO_FAILURE, "File size smaller than 4KB Page 0 header");
         return NANOIMPS_ERR_IO_FAILURE;
     }
-    void* mmap_ptr = mmap(NULL, file_size, PROT_READ, MAP_SHARED, fd, 0);
+    void* mmap_ptr = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mmap_ptr == MAP_FAILED) {
         set_error(out_err, NANOIMPS_ERR_IO_FAILURE, "mmap failed");
