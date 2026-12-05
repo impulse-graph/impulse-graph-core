@@ -68,7 +68,14 @@ static impulse_vm_status_t run_words_unlocked(
     ws.gas_remaining = max_steps;
     uint64_t steps = 0ULL;
     uint64_t w = 0ULL;
-    // Pin arena watermark after code/const_pool/param/view setup so sliding compaction only moves execution temporaries
+    // Pin arena watermark after code/const_pool/param/view setup so sliding compaction only moves execution temporaries.
+    // Restore the caller's original arena.mark on exit so repeated executions on a reused workspace never ratchet arena.mark.
+    const size_t saved_arena_mark = ws.arena.mark;
+    struct ArenaMarkGuard {
+        VmArena& arena;
+        size_t saved;
+        ~ArenaMarkGuard() noexcept { arena.mark = saved; }
+    } arena_mark_guard{ws.arena, saved_arena_mark};
     {
         size_t m = (ws.arena.pos + 63u) & ~size_t(63u);
         ws.arena.mark = (m <= ws.arena.cap) ? m : ws.arena.pos;
@@ -1246,6 +1253,10 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
         std::atomic<uint32_t>& flag;
         ~InUseGuard() noexcept { flag.store(0u, std::memory_order_release); }
     } guard{scratch_ws->in_use};
+
+    // Reset workspace arena watermark and position so validation and fresh execution always start from offset 0.
+    scratch_ws->arena.mark = 0u;
+    scratch_ws->arena.pos = 0u;
 
     impulse_vm_validation_t vr = validate_impb_in_arena(impb_bytes, impb_len, &scratch_ws->arena);
     if (vr.status != IMPULSE_VM_OK) {
