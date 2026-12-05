@@ -68,6 +68,13 @@ static impulse_vm_status_t run_words_unlocked(
     ws.gas_remaining = max_steps;
     uint64_t steps = 0ULL;
     uint64_t w = 0ULL;
+    // Pin arena watermark after code/const_pool/param/view setup so sliding compaction only moves execution temporaries
+    {
+        size_t m = (ws.arena.pos + 63u) & ~size_t(63u);
+        ws.arena.mark = (m <= ws.arena.cap) ? m : ws.arena.pos;
+        ws.arena.pos  = ws.arena.mark;
+        ws.reset_arena_compact_threshold();
+    }
 #ifdef IMPULSE_VM_OPCODE_PROFILE
     uint8_t prof_op = 0xFFu;
     uint64_t prof_t0 = 0ULL;
@@ -112,6 +119,7 @@ static impulse_vm_status_t run_words_unlocked(
   #define VM_DISPATCH() do { \
       VM_PROF_FINISH(); \
       if (ws.status != IMPULSE_VM_OK) return ws.status; \
+      if (__builtin_expect(ws.arena.pos > ws.arena.compact_threshold, 0)) ws.compact_arena(); \
       if (steps >= max_steps) { ws.status = IMPULSE_VM_ERR_GAS_EXHAUSTED; return ws.status; } \
       if (static_cast<size_t>(ws.state.pc) >= word_count) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; return ws.status; } \
       ++steps; \
@@ -132,6 +140,9 @@ static impulse_vm_status_t run_words_unlocked(
         VM_PROF_FINISH();
         if (ws.status != IMPULSE_VM_OK) {
             return ws.status;
+        }
+        if (ws.arena.pos > ws.arena.compact_threshold) {
+            ws.compact_arena();
         }
         if (steps >= max_steps) {
             ws.status = IMPULSE_VM_ERR_GAS_EXHAUSTED;

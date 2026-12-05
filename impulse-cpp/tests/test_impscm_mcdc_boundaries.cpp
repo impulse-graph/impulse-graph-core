@@ -904,14 +904,28 @@ void test_mcdc_impscm_v11_compiler() {
         "    (collect :scalar \"c1\" c1)\n"
         "    (collect :scalar \"c6\" c6)))"
     );
-    // Register pressure exhaustion test (R0..R15)
+    // Register pressure: 17 scalar params now succeed via OP_SPILL/OP_RELOAD (16 regs + 16 spill slots)
+    expect_compile_ok(
+        "(query \"q_reg_pressure_spill_ok\"\n"
+        "  (param $p0 i64) (param $p1 i64) (param $p2 i64) (param $p3 i64)\n"
+        "  (param $p4 i64) (param $p5 i64) (param $p6 i64) (param $p7 i64)\n"
+        "  (param $p8 i64) (param $p9 i64) (param $p10 i64) (param $p11 i64)\n"
+        "  (param $p12 i64) (param $p13 i64) (param $p14 i64) (param $p15 i64)\n"
+        "  (param $p16 i64)\n"
+        "  (collect :scalar \"o\" $p0))"
+    );
+    // Register pressure exhaustion test (33 params > 16 R-regs + 16 spill slots)
     expect_compile_err(
         "(query \"q_reg_pressure\"\n"
         "  (param $p0 i64) (param $p1 i64) (param $p2 i64) (param $p3 i64)\n"
         "  (param $p4 i64) (param $p5 i64) (param $p6 i64) (param $p7 i64)\n"
         "  (param $p8 i64) (param $p9 i64) (param $p10 i64) (param $p11 i64)\n"
         "  (param $p12 i64) (param $p13 i64) (param $p14 i64) (param $p15 i64)\n"
-        "  (param $p16 i64)\n"
+        "  (param $p16 i64) (param $p17 i64) (param $p18 i64) (param $p19 i64)\n"
+        "  (param $p20 i64) (param $p21 i64) (param $p22 i64) (param $p23 i64)\n"
+        "  (param $p24 i64) (param $p25 i64) (param $p26 i64) (param $p27 i64)\n"
+        "  (param $p28 i64) (param $p29 i64) (param $p30 i64) (param $p31 i64)\n"
+        "  (param $p32 i64)\n"
         "  (collect :scalar \"o\" $p0))"
     );
 
