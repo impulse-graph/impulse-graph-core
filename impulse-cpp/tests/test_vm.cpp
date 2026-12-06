@@ -1930,6 +1930,254 @@ static void test_swe_sweep_spmv_fixpoint_dag_compact_and_spill() {
     std::printf("test_swe_sweep_spmv_fixpoint_dag_compact_and_spill: PASS\n");
 }
 
+static void test_memory_planner_183_tight_and_sound() {
+    using namespace impulse::vm;
+    using impulse::compiler::VmProgramBuilder;
+
+    const uint32_t N_PIN  = 50000u;
+    const uint32_t N_TILE = 256u;
+    const std::string path = "/tmp/impulse_test_planner_183.imps";
+    {
+        impulse_writer_t* w = impulse_writer_create(path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, IMPULSE_KEY_TYPE_INT32, "Pin") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, N_PIN) == IMPULSE_OK);
+        CHECK(impulse_writer_add_domain(w, 1, IMPULSE_KEY_TYPE_INT32, "Tile3D") == IMPULSE_OK);
+        CHECK(impulse_writer_set_domain_node_count(w, 1, N_TILE) == IMPULSE_OK);
+
+        std::vector<double> pin_arr(N_PIN, 0.0);
+        CHECK(impulse_writer_add_domain_attribute(w, 0, "arrival", 7, 1,
+            pin_arr.data(), pin_arr.size() * sizeof(double), nullptr, 0) == IMPULSE_OK);
+
+        std::vector<double> tile_val(N_TILE, 2.0);
+        CHECK(impulse_writer_add_domain_attribute(w, 1, "cost", 7, 1,
+            tile_val.data(), tile_val.size() * sizeof(double), nullptr, 0) == IMPULSE_OK);
+
+        // Rel 0: Pin -> Pin DAG chain (i -> i+1), weight = 1.0
+        std::vector<uint32_t> pin_ro(N_PIN + 1u);
+        std::vector<uint32_t> pin_ct(N_PIN - 1u);
+        std::vector<double>   pin_w(N_PIN - 1u, 1.0);
+        for (uint32_t i = 0; i < N_PIN - 1u; ++i) {
+            pin_ro[i] = i;
+            pin_ct[i] = i + 1u;
+        }
+        pin_ro[N_PIN - 1u] = N_PIN - 1u;
+        pin_ro[N_PIN]      = N_PIN - 1u;
+        CHECK(impulse_writer_add_relation_ex(
+            w, 0, 0, 0, 4, 4, N_PIN, N_PIN - 1u, 0,
+            pin_ro.data(), pin_ro.size() * sizeof(uint32_t),
+            pin_ct.data(), pin_ct.size() * sizeof(uint32_t),
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 0, "delay", 7, 1,
+            pin_w.data(), pin_w.size() * sizeof(double), nullptr, 0) == IMPULSE_OK);
+
+        // Rel 1: Tile3D -> Tile3D ring (i -> (i+1)%N_TILE), weight = 1.5
+        std::vector<uint32_t> tile_ro(N_TILE + 1u);
+        std::vector<uint32_t> tile_ct(N_TILE);
+        std::vector<double>   tile_w(N_TILE, 1.5);
+        for (uint32_t i = 0; i < N_TILE; ++i) {
+            tile_ro[i] = i;
+            tile_ct[i] = (i + 1u) % N_TILE;
+        }
+        tile_ro[N_TILE] = N_TILE;
+        CHECK(impulse_writer_add_relation_ex(
+            w, 1, 1, 0, 4, 4, N_TILE, N_TILE, 0,
+            tile_ro.data(), tile_ro.size() * sizeof(uint32_t),
+            tile_ct.data(), tile_ct.size() * sizeof(uint32_t),
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_add_attribute(w, 1, "weight", 7, 1,
+            tile_w.data(), tile_w.size() * sizeof(double), nullptr, 0) == IMPULSE_OK);
+
+        CHECK(impulse_writer_finalize(w) == IMPULSE_OK);
+        impulse_writer_destroy(w);
+    }
+
+    impulse_status_t st = IMPULSE_OK;
+    impulse_snapshot_t* snap = impulse_snapshot_open(path.c_str(), &st);
+    CHECK(snap != nullptr && st == IMPULSE_OK);
+    CHECK(impulse_vm_prepare_snapshot(snap) == IMPULSE_VM_OK);
+
+    // Helper: allocate exact plan.guaranteed_scratch_bytes and plan.max_result_bytes, execute, assert OK!
+    auto run_exact_planned = [&](const std::vector<uint8_t>& impb,
+                                 impulse_vm_memory_plan_t* out_plan,
+                                 impulse_vm_output_view_t* out_first = nullptr) {
+        impulse_vm_memory_plan_t plan{};
+        CHECK(impulse_vm_plan_memory(impb.data(), impb.size(), snap, 1u, &plan) == IMPULSE_VM_OK);
+        CHECK(plan.guaranteed_scratch_bytes >= plan.min_scratch_bytes);
+        if (out_plan) *out_plan = plan;
+
+        void* raw_scratch = nullptr;
+        void* raw_result  = nullptr;
+        size_t res_cap = (plan.max_result_bytes > 0u) ? plan.max_result_bytes : 64u;
+#ifdef _WIN32
+        raw_scratch = _aligned_malloc(plan.guaranteed_scratch_bytes, 128);
+        raw_result  = _aligned_malloc(res_cap, 64);
+#else
+        CHECK(posix_memalign(&raw_scratch, 128, plan.guaranteed_scratch_bytes) == 0 && raw_scratch != nullptr);
+        CHECK(posix_memalign(&raw_result, 64, res_cap) == 0 && raw_result != nullptr);
+#endif
+        impulse_vm_workspace_t* ws = nullptr;
+        CHECK(impulse_workspace_init(raw_scratch, plan.guaranteed_scratch_bytes, &ws) == IMPULSE_VM_OK);
+        size_t actual_res_bytes = 0u;
+        impulse_vm_status_t exec_st = impulse_vm_execute(
+            impb.data(), impb.size(), snap, nullptr, ws, raw_result, res_cap, &actual_res_bytes);
+        if (exec_st != IMPULSE_VM_OK) {
+            std::fprintf(stderr, "Exact-planned execution failed: %s (scratch=%zu, res_cap=%zu, actual_res=%zu)\n",
+                         impulse_vm_status_string(exec_st), plan.guaranteed_scratch_bytes, res_cap, actual_res_bytes);
+        }
+        CHECK(exec_st == IMPULSE_VM_OK);
+        CHECK(actual_res_bytes <= res_cap);
+        if (out_first && impulse_vm_get_output_count(ws) > 0u) {
+            impulse_vm_output_view_t ov{};
+            CHECK(impulse_vm_get_output(ws, 0u, &ov) == 1);
+            *out_first = ov;
+            // Copy scalar out before freeing raw_scratch
+            if (ov.elem_tag == kVecTagF64 && ov.f64_data && ov.length >= 1u) {
+                static double saved_f64 = 0.0;
+                saved_f64 = ov.f64_data[0];
+                out_first->f64_data = &saved_f64;
+            }
+        }
+#ifdef _WIN32
+        _aligned_free(raw_scratch);
+        _aligned_free(raw_result);
+#else
+        std::free(raw_scratch);
+        std::free(raw_result);
+#endif
+    };
+
+    // Scenario A (#183 exact repro): INIT_DOMAIN_SPAN(Pin) + LOAD_COLUMN(Pin) + SPMV.fwd_max_plus_dag + VEC_REDUCE.max + COLLECT.scalar
+    {
+        VmProgramBuilder pb;
+        pb.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, 0, 0, 0, 0, 0, 0, 0, 0); // F0 = all Pin (zero-copy)
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0 = arrival (zero-copy)
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MAX_PLUS_DAG, 0, 1, 0, 0, 0, 0, 0); // V1 = max_plus_dag(F0, V0)
+        pb.emit(Opcode::OP_VEC_REDUCE, subop::kVEC_REDUCE_MAX, 0, 0, 1, 0, 0, 0); // R0 = max(V1)
+        pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_SCALAR, 0, 0, 0, 0, 0, 0, 0); // slot 0 = R0
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = build_impb(pb.words());
+
+        impulse_vm_memory_plan_t plan{};
+        impulse_vm_output_view_t out0{};
+        run_exact_planned(impb, &plan, &out0);
+        // Live working set = 1 Pin f64 vector (~406 KB). Old planner billed ~9.8 MB (24x)!
+        // New planner must be < 3x live working set + workspace overhead (< 1.2 MB), and max_result <= 4 KiB!
+        const size_t live_vec = static_cast<size_t>(N_PIN) * 8u;
+        CHECK(plan.guaranteed_scratch_bytes < 3u * live_vec + 256u * 1024u);
+        CHECK(plan.max_result_bytes > 0u && plan.max_result_bytes <= 4096u);
+        CHECK(out0.elem_tag == kVecTagF64 && out0.f64_data != nullptr && std::abs(out0.f64_data[0] - 49999.0) < 1e-6);
+        std::printf("  #183 Scenario A (Pin DAG + COLLECT.scalar): scratch=%zu B (%.2fx live), result=%zu B\n",
+                    plan.guaranteed_scratch_bytes,
+                    static_cast<double>(plan.guaranteed_scratch_bytes) / static_cast<double>(live_vec),
+                    plan.max_result_bytes);
+    }
+
+    // Scenario B: Small-domain Tile3D query on the same 50K-node multi-domain snapshot
+    {
+        VmProgramBuilder pb;
+        pb.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, 0, 0, 0, 0, 0, 0, 1, 0); // F0 = all Tile3D
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 1, 0); // V0 = cost
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_PLUS_TIMES, 0, 1, 0, 0, 0, 1, 0); // V1 = Tile3D SpMV
+        pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 1, 0, 0, 0, 0); // slot 0 = V1 (Tile3D)
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = build_impb(pb.words());
+
+        impulse_vm_memory_plan_t plan{};
+        run_exact_planned(impb, &plan);
+        // Must size for Tile3D (256 nodes), NOT Pin (50,000 nodes)!
+        CHECK(plan.guaranteed_scratch_bytes < 512u * 1024u);
+        CHECK(plan.max_result_bytes < 8192u);
+        std::printf("  #183 Scenario B (Tile3D SpMV + COLLECT.vec): scratch=%zu B, result=%zu B\n",
+                    plan.guaranteed_scratch_bytes, plan.max_result_bytes);
+    }
+
+    // Scenario C: Loop / back-edge (40 iterations of Pin VEC_MATH_ARITH) exercising sliding compaction inside exact plan
+    {
+        VmProgramBuilder pb;
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0 = Pin arrival
+        pb.emit_load_const_i64(0, 40); // R0 = 40 iterations
+        pb.emit_load_const_f64(1, 1.0); // R1 = 1.0
+        pb.emit(Opcode::OP_MOV, subop::kMOV_V, 0, 1, 0, 0, 0, 0); // V1 = V0
+        // Loop body at PC=5 (after 2-word LOAD_CONST_I64 + 2-word LOAD_CONST_F64 + 1-word LOAD_COLUMN + 1-word MOV)
+        const uint32_t loop_pc = static_cast<uint32_t>(pb.words().size());
+        pb.emit(Opcode::OP_VEC_MATH_ARITH, 0 /*ADD*/, FLAG_SCALAR_RHS, 1, 1, 1, 0, 0); // V1 = V1 + R1
+        const int32_t back_off = static_cast<int32_t>(loop_pc) - static_cast<int32_t>(pb.words().size());
+        pb.emit(Opcode::OP_LOOP_DECR, 0, 0, 0, 0, 0, 0, static_cast<uint32_t>(back_off));
+        pb.emit(Opcode::OP_VEC_REDUCE, subop::kVEC_REDUCE_MAX, 0, 0, 1, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_SCALAR, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = build_impb(pb.words());
+
+        impulse_vm_memory_plan_t plan{};
+        impulse_vm_output_view_t out0{};
+        run_exact_planned(impb, &plan, &out0);
+        CHECK(out0.elem_tag == kVecTagF64 && out0.f64_data != nullptr && std::abs(out0.f64_data[0] - 40.0) < 1e-6);
+        std::printf("  #183 Scenario C (40-iter Pin loop + compaction): scratch=%zu B, result=%zu B\n",
+                    plan.guaranteed_scratch_bytes, plan.max_result_bytes);
+    }
+
+    // Scenario D: OP_SPMV.fwd_min_plus_fixpoint on Pin inside exact plan
+    {
+        VmProgramBuilder pb;
+        pb.emit_load_const_i64(0, 0);
+        pb.emit_u16(Opcode::OP_FSEED, 2, 0, 0, 0, 0, 0, 0, 0); // F0 = {0} on Pin
+        pb.emit_u16(Opcode::OP_LOAD_COLUMN, subop::kLOAD_COLUMN_NODE_ATTR, 0, 0, 0, 0, 0, 0, 0); // V0 = arrival
+        pb.emit_u16(Opcode::OP_SPMV, subop::kSPMV_FWD_MIN_PLUS_FIXPOINT, 0, 1, 0, 0, 0, 0, 0); // V1
+        pb.emit(Opcode::OP_VEC_REDUCE, subop::kVEC_REDUCE_MAX, 0, 0, 1, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_SCALAR, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = build_impb(pb.words());
+
+        impulse_vm_memory_plan_t plan{};
+        run_exact_planned(impb, &plan);
+        std::printf("  #183 Scenario D (Pin fixpoint): scratch=%zu B, result=%zu B\n",
+                    plan.guaranteed_scratch_bytes, plan.max_result_bytes);
+    }
+
+    // Scenario E: OP_SPILL / OP_RELOAD on Pin + Tile3D inside exact plan
+    {
+        VmProgramBuilder pb;
+        pb.emit_u16(Opcode::OP_VEC_INIT, 8 | 4, 0, 0, 0, 0, 0, 0, 0); // V0 = Pin f64
+        pb.emit_u16(Opcode::OP_SPILL, subop::kSPILL_V, 0, 0, 0, 0, 0, 0, 0); // spill V0 -> slot 0
+        pb.emit_u16(Opcode::OP_VEC_INIT, 8 | 4, 0, 0, 0, 0, 0, 1, 0); // V0 = Tile3D f64
+        pb.emit_u16(Opcode::OP_RELOAD, subop::kRELOAD_V, 0, 1, 0, 0, 0, 0, 0); // V1 = reload slot 0 (Pin)
+        pb.emit(Opcode::OP_VEC_REDUCE, subop::kVEC_REDUCE_SUM, 0, 0, 1, 0, 0, 0);
+        pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_SCALAR, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = build_impb(pb.words());
+
+        impulse_vm_memory_plan_t plan{};
+        run_exact_planned(impb, &plan);
+        std::printf("  #183 Scenario E (Pin + Tile3D spill/reload): scratch=%zu B, result=%zu B\n",
+                    plan.guaranteed_scratch_bytes, plan.max_result_bytes);
+    }
+
+    // Scenario F: OP_WALK_MORSEL + OP_GATHER_EDGE_ATTR + OP_MORSEL_COMMIT on Tile3D inside exact plan
+    {
+        VmProgramBuilder pb;
+        pb.emit_u16(Opcode::OP_INIT_DOMAIN_SPAN, 0, 0, 0, 0, 0, 0, 1, 0); // F0 = all Tile3D
+        pb.emit_u16(Opcode::OP_VEC_INIT, 8 | 4, 0, 0, 0, 0, 0, 1, 0); // V0 = Tile3D f64 sink
+        pb.emit_u16(Opcode::OP_WALK_MORSEL, 0, 0, 0, 0, 0, 0, 1, 3); // rel=1 (Tile3D), end_off=3
+        pb.emit_u16(Opcode::OP_GATHER_EDGE_ATTR, 0, 0, 12, 10, 0, 0, 1, 0); // V12 = weight[V10]
+        pb.emit_u16(Opcode::OP_MORSEL_COMMIT, subop::kMORSEL_COMMIT_SCATTER_ADD, 0, 0, 9, 12, 0, 1, 0); // V0 += V12 at V9
+        pb.emit_u16(Opcode::OP_MORSEL_END, 0, 0, 0, 0, 0, 0, 0, 3);
+        pb.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_VEC, 0, 0, 0, 0, 0, 0, 0);
+        pb.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = build_impb(pb.words());
+
+        impulse_vm_memory_plan_t plan{};
+        run_exact_planned(impb, &plan);
+        CHECK(plan.max_result_bytes < 8192u);
+        std::printf("  #183 Scenario F (Tile3D morsel + scatter_add): scratch=%zu B, result=%zu B\n",
+                    plan.guaranteed_scratch_bytes, plan.max_result_bytes);
+    }
+
+    impulse_snapshot_close(snap);
+    std::remove(path.c_str());
+    std::printf("test_memory_planner_183_tight_and_sound: PASS\n");
+}
+
 int main() {
     test_xxh3_known_answers();
     test_workspace_guards_and_zero_malloc();
@@ -1948,6 +2196,7 @@ int main() {
     test_imps_string_node_and_edge_attrs();
     test_csc_edge_id_perm_and_spmv_pool_reuse();
     test_swe_sweep_spmv_fixpoint_dag_compact_and_spill();
+    test_memory_planner_183_tight_and_sound();
     std::printf("test_vm: ALL PASSED\n");
     return 0;
 }
