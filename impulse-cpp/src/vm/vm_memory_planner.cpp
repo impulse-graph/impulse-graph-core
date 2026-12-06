@@ -59,7 +59,7 @@ inline bool f_slot_bound_for(uint64_t card, bool multi_lane, size_t* out) noexce
     return safe_add((std::max)(dense, ids), 4096u, out);
 }
 
-inline bool v_slot_bound_for(uint64_t card, uint16_t lane_k, size_t* out) noexcept {
+inline bool v_slot_bound_for(uint64_t card, uint16_t lane_k, uint32_t emb_dim, size_t* out) noexcept {
     if (card > (std::numeric_limits<size_t>::max)() / 32ULL) return false;
     const size_t c = static_cast<size_t>(card);
     if (lane_k > 0u) {
@@ -67,6 +67,16 @@ inline bool v_slot_bound_for(uint64_t card, uint16_t lane_k, size_t* out) noexce
         return safe_mul(c, static_cast<size_t>(lane_k), &cells) &&
                safe_mul(cells, 18u, &bytes) &&
                safe_add(bytes, 256u, out);
+    }
+    if (emb_dim > 0u) {
+        size_t ptrs = 0u, elems = 0u, rows = 0u, dense = 0u, tmp = 0u;
+        return safe_mul(c, sizeof(double*), &ptrs) &&
+               safe_mul(c, static_cast<size_t>(emb_dim), &elems) &&
+               safe_mul(elems, sizeof(double), &rows) &&
+               dense_bytes_for(card, &dense) &&
+               safe_add(ptrs, rows, &tmp) &&
+               safe_add_inplace(tmp, dense) &&
+               safe_add(tmp, 128u, out);
     }
     size_t data = 0u, dense = 0u, tmp = 0u;
     return safe_mul(c, sizeof(uint64_t), &data) &&
@@ -140,6 +150,26 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
         return nullptr;
     };
 
+    uint32_t max_emb_dim = 0u;
+    if (snapshot != nullptr) {
+        for (const auto& dom_attrs : snapshot->domain_attributes) {
+            for (const auto& attr : dom_attrs) {
+                if (attr.dimension > max_emb_dim) {
+                    max_emb_dim = attr.dimension;
+                }
+            }
+        }
+    }
+    auto lookup_emb_dim = [&](uint16_t dom_id, uint16_t attr_idx) noexcept -> uint32_t {
+        if (snapshot != nullptr && dom_id < snapshot->domain_attributes.size()) {
+            const auto& attrs = snapshot->domain_attributes[dom_id];
+            if (attr_idx < attrs.size() && attrs[attr_idx].dimension > 0u) {
+                return attrs[attr_idx].dimension;
+            }
+        }
+        return max_emb_dim;
+    };
+
     const auto* code_ptr = static_cast<const uint8_t*>(impb_bytes) + sizeof(hdr);
     const size_t n = hdr.code_word_count;
 
@@ -153,6 +183,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
     std::array<bool, 16>     v_used{};
     std::array<bool, 16>     v_scratch{};
     std::array<uint16_t, 16> v_lane_k{};
+    std::array<uint32_t, 16> v_emb_dim{};
     std::array<bool, 16>     v_dom_known{};
     std::array<uint64_t, 16> v_dom_card{};
 
@@ -163,13 +194,15 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
     std::array<bool, kTrackedSpills>     spill_v{};
     std::array<bool, kTrackedSpills>     spill_v_scratch{};
     std::array<uint16_t, kTrackedSpills> spill_lane_k{};
+    std::array<uint32_t, kTrackedSpills> spill_emb_dim{};
     std::array<bool, kTrackedSpills>     spill_dom_known{};
     std::array<uint64_t, kTrackedSpills> spill_dom_card{};
     uint32_t max_spill_slots = 0u;
 
-    bool has_back_edge = false;
-    bool has_call      = false;
-    bool has_morsel    = false;
+    bool has_back_edge   = false;
+    bool has_call        = false;
+    bool has_full16_call = false;
+    bool has_morsel      = false;
 
     auto eff_f_card = [&](uint8_t r) noexcept -> uint64_t {
         return f_dom_known[r] ? f_dom_card[r] : max_dom_card;
@@ -278,6 +311,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                         mark_v_card(dst, eff_v_card(s1), v_dom_known[s1], changed);
                         set_flag(v_scratch[dst], v_scratch[s1], changed);
                         if (v_lane_k[s1] > v_lane_k[dst]) { v_lane_k[dst] = v_lane_k[s1]; changed = true; }
+                        if (v_emb_dim[s1] > v_emb_dim[dst]) { v_emb_dim[dst] = v_emb_dim[s1]; changed = true; }
                     } else if (subop == subop::kMOV_CLEAR_F) {
                         set_flag(f_used[dst], true, changed);
                     } else if (subop == subop::kMOV_CLEAR_V) {
@@ -308,6 +342,9 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                         set_flag(v_scratch[s1], sc, changed);
                         if (lk > v_lane_k[dst]) { v_lane_k[dst] = lk; changed = true; }
                         if (lk > v_lane_k[s1]) { v_lane_k[s1] = lk; changed = true; }
+                        uint32_t ed = (std::max)(v_emb_dim[dst], v_emb_dim[s1]);
+                        if (ed > v_emb_dim[dst]) { v_emb_dim[dst] = ed; changed = true; }
+                        if (ed > v_emb_dim[s1]) { v_emb_dim[s1] = ed; changed = true; }
                     }
                     break;
 
@@ -330,6 +367,10 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                             set_flag(spill_v_scratch[slot], v_scratch[s1], changed);
                             if (v_lane_k[s1] > spill_lane_k[slot]) {
                                 spill_lane_k[slot] = v_lane_k[s1];
+                                changed = true;
+                            }
+                            if (v_emb_dim[s1] > spill_emb_dim[slot]) {
+                                spill_emb_dim[slot] = v_emb_dim[s1];
                                 changed = true;
                             }
                             uint64_t c = eff_v_card(s1);
@@ -358,6 +399,10 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                                 v_lane_k[dst] = spill_lane_k[slot];
                                 changed = true;
                             }
+                            if (spill_emb_dim[slot] > v_emb_dim[dst]) {
+                                v_emb_dim[dst] = spill_emb_dim[slot];
+                                changed = true;
+                            }
                         }
                     } else {
                         if (subop == subop::kRELOAD_F) {
@@ -381,6 +426,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
 
                 case Opcode::OP_CALL:
                     has_call = true;
+                    if (subop == 1u) has_full16_call = true;
                     break;
 
                 case Opcode::OP_FSEED:
@@ -562,12 +608,15 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 }
 
                 case Opcode::OP_GRAPH_KERNEL: {
-                    if (subop <= 3u) {
-                        const auto* rel = lookup_rel(imm_lo);
-                        bool known = false;
-                        uint64_t c = (rel != nullptr) ? lookup_dom_card(rel->src_domain_id, &known) : max_dom_card;
+                    const auto* rel = lookup_rel(imm_lo);
+                    bool known = false;
+                    uint64_t c = (rel != nullptr) ? lookup_dom_card(rel->src_domain_id, &known) : max_dom_card;
+                    if (subop == 0u || subop == 1u || subop == 4u) {
                         mark_v_card(dst, c, known, changed);
                         set_flag(v_scratch[dst], true, changed);
+                    } else if (subop == 2u) {
+                        mark_f_card(dst, c, known, changed);
+                        set_flag(f_scratch[dst], true, changed);
                     }
                     break;
                 }
@@ -657,8 +706,13 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                                 known = known && v_dom_known[s2];
                                 c = (std::max)(c, eff_v_card(s2));
                             }
-                            known = known && v_dom_known[s3];
-                            c = (std::max)(c, eff_v_card(s3));
+                            const bool s3_is_vec = (op == static_cast<uint8_t>(Opcode::OP_VEC_TERNARY))
+                                ? ((subop & 1u) == 0u && subop <= 6u)
+                                : ((subop & 1u) == 0u);
+                            if (s3_is_vec) {
+                                known = known && v_dom_known[s3];
+                                c = (std::max)(c, eff_v_card(s3));
+                            }
                         }
                         mark_v_card(dst, c, known, changed);
                     }
@@ -696,12 +750,24 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     break;
                 }
 
-                case Opcode::OP_INDEX_SCAN:
-                case Opcode::OP_MAP_KEYS_TO_DENSE: {
+                case Opcode::OP_INDEX_SCAN: {
                     bool known = false;
                     uint64_t dc = lookup_dom_card(imm_lo, &known);
                     mark_f_card(dst, dc, known, changed);
                     set_flag(f_scratch[dst], true, changed);
+                    break;
+                }
+
+                case Opcode::OP_MAP_KEYS_TO_DENSE: {
+                    if (subop == 0u || subop == 3u) {
+                        bool known = false;
+                        uint64_t dc = lookup_dom_card(imm_lo, &known);
+                        mark_f_card(dst, dc, known, changed);
+                        set_flag(f_scratch[dst], true, changed);
+                    } else if (subop == 1u || subop == 4u) {
+                        mark_v_card(dst, eff_v_card(s1), v_dom_known[s1], changed);
+                        set_flag(v_scratch[dst], true, changed);
+                    }
                     break;
                 }
 
@@ -764,8 +830,8 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 case Opcode::OP_VECTOR_ANN_SEARCH: {
                     bool known = false;
                     uint64_t dc = lookup_dom_card(imm_lo, &known);
-                    mark_f_card(dst, dc, known, changed);
-                    set_flag(f_scratch[dst], true, changed);
+                    mark_v_card(dst, dc, known, changed);
+                    set_flag(v_scratch[dst], true, changed);
                     break;
                 }
 
@@ -773,7 +839,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     if (in_morsel && dst >= 8u) {
                         mark_v_card(dst, static_cast<uint64_t>(kMorselMax), true, changed);
                     } else {
-                        mark_v_card(dst, eff_f_card(s1), f_dom_known[s1], changed);
+                        mark_v_card(dst, eff_v_card(s1), v_dom_known[s1], changed);
                     }
                     set_flag(v_scratch[dst], true, changed);
                     break;
@@ -796,7 +862,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                         bool is_rev = (subop == 1u || subop == 3u || subop == 5u || subop == 7u || subop == 9u);
                         out_c = lookup_dom_card(is_rev ? rel->src_domain_id : rel->tgt_domain_id, &known);
                     }
-                    uint16_t lk = (v_lane_k[s2] > 0u) ? v_lane_k[s2] : 64u;
+                    uint16_t lk = (v_lane_k[s1] > 0u) ? v_lane_k[s1] : 64u;
                     mark_v_card(dst, out_c, known, changed);
                     set_flag(v_scratch[dst], true, changed);
                     if (lk > v_lane_k[dst]) { v_lane_k[dst] = lk; changed = true; }
@@ -804,10 +870,16 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 }
 
                 case Opcode::OP_LANE_STATE_OP: {
-                    uint16_t lk = (v_lane_k[s1] > 0u) ? v_lane_k[s1] : 64u;
-                    mark_v_card(dst, eff_v_card(s1), v_dom_known[s1], changed);
-                    set_flag(v_scratch[dst], true, changed);
-                    if (lk > v_lane_k[dst]) { v_lane_k[dst] = lk; changed = true; }
+                    if (subop == 3u || subop == 4u) {
+                        mark_f_card(dst, eff_v_card(s1), v_dom_known[s1], changed);
+                        set_flag(f_scratch[dst], true, changed);
+                        if (subop == 3u) set_flag(f_multilane[dst], true, changed);
+                    } else {
+                        uint16_t lk = (v_lane_k[s1] > 0u) ? v_lane_k[s1] : 64u;
+                        mark_v_card(dst, eff_v_card(s1), v_dom_known[s1], changed);
+                        set_flag(v_scratch[dst], true, changed);
+                        if (lk > v_lane_k[dst]) { v_lane_k[dst] = lk; changed = true; }
+                    }
                     break;
                 }
 
@@ -817,11 +889,13 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     break;
 
                 case Opcode::OP_VECTOR_POOL: {
-                    const auto* rel = lookup_rel(imm_lo);
                     bool known = false;
-                    uint64_t c = (rel != nullptr) ? lookup_dom_card(rel->tgt_domain_id, &known) : max_dom_card;
+                    uint64_t c = (subop == 3u) ? eff_v_card(s1) : lookup_dom_card(imm_lo, &known);
+                    if (subop == 3u) known = v_dom_known[s1];
+                    uint32_t edim = (subop == 3u) ? v_emb_dim[s1] : lookup_emb_dim(imm_lo, imm_hi);
                     mark_v_card(dst, c, known, changed);
                     set_flag(v_scratch[dst], true, changed);
+                    if (edim > v_emb_dim[dst]) { v_emb_dim[dst] = edim; changed = true; }
                     break;
                 }
 
@@ -870,6 +944,14 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     inst_persist = sizeof(VmVector) + 64u;
                     break;
 
+                case Opcode::OP_LOAD_CONST_POOL:
+                    if (subop == 1u) {
+                        if (!f_slot_bound_for(eff_f_card(dst), false, &inst_persist)) {
+                            return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        }
+                    }
+                    break;
+
                 case Opcode::OP_LOAD_PARAM:
                     if (subop == subop::kLOAD_PARAM_FRONTIER) {
                         uint64_t dc = lookup_dom_card(imm_hi, nullptr);
@@ -881,7 +963,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                         inst_persist = fb;
                     } else if (subop == subop::kLOAD_PARAM_VEC) {
                         size_t vb = 0u;
-                        if (!v_slot_bound_for(max_dom_card, 0u, &vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (!v_slot_bound_for(max_dom_card, 0u, 0u, &vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         if (!safe_add_inplace(param_arena_bytes, vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         inst_persist = sizeof(VmVector) + 64u;
                     }
@@ -912,7 +994,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     if (subop == subop::kSET_CONVERT_F2V_IDS || subop == subop::kSET_CONVERT_F2B) {
                         size_t vb = 0u, mat = 0u;
                         uint64_t c = eff_v_card(dst);
-                        if (!v_slot_bound_for(c, 0u, &vb) || !safe_mul(static_cast<size_t>(c), 4u, &mat)) {
+                        if (!v_slot_bound_for(c, 0u, 0u, &vb) || !safe_mul(static_cast<size_t>(c), 4u, &mat)) {
                             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         }
                         inst_persist = vb;
@@ -952,7 +1034,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 case Opcode::OP_DEGREE:
                     if (subop == subop::kDEGREE_VEC_FWD_V || subop == subop::kDEGREE_VEC_REV_V) {
                         size_t vb = 0u;
-                        if (!v_slot_bound_for(eff_v_card(dst), 0u, &vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (!v_slot_bound_for(eff_v_card(dst), 0u, 0u, &vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         inst_persist = vb;
                     }
                     break;
@@ -963,7 +1045,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     uint64_t in_c  = (rel != nullptr) ? lookup_dom_card(is_rev ? rel->tgt_domain_id : rel->src_domain_id, nullptr) : max_dom_card;
                     uint64_t out_c = eff_v_card(dst);
                     size_t vb = 0u, out_dense = 0u, in_mat = 0u;
-                    if (!v_slot_bound_for(out_c, 0u, &vb) ||
+                    if (!v_slot_bound_for(out_c, 0u, 0u, &vb) ||
                         !dense_bytes_for(out_c, &out_dense) ||
                         !safe_mul(static_cast<size_t>(in_c), 4u, &in_mat)) {
                         return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
@@ -1046,7 +1128,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     if (subop == 0u || subop == 1u) {
                         if (!f_slot_bound_for(dc, subop == 1u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     } else if ((subop >= 2u && subop <= 7u) || subop == 9u) {
-                        if (!v_slot_bound_for(dc, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (!v_slot_bound_for(dc, 0u, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     }
                     break;
                 }
@@ -1058,18 +1140,30 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 case Opcode::OP_GRAPH_KERNEL: {
                     const auto* rel = lookup_rel(imm_lo);
                     uint64_t c = (rel != nullptr) ? lookup_dom_card(rel->src_domain_id, nullptr) : max_dom_card;
-                    if (subop <= 3u) {
-                        if (!v_slot_bound_for(c, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (subop == 0u || subop == 1u || subop == 4u) {
+                        if (!v_slot_bound_for(c, 0u, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    } else if (subop == 2u) {
+                        if (!f_slot_bound_for(c, false, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     }
+                    // Undirected symmetric adjacency buffer: (c + 1) * 4 + 2 * E * 4
+                    size_t sym_off = 0u, sym_adj = 0u;
+                    if (!safe_mul(static_cast<size_t>(c) + 1u, 4u, &sym_off)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (rel != nullptr && !safe_mul(static_cast<size_t>(rel->edge_count), 8u, &sym_adj)) {
+                        return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    }
+                    if (!safe_add(sym_off, sym_adj, &inst_non_rewound_tmp)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     if (subop == 1u || subop == 2u) {
-                        if (!safe_mul(static_cast<size_t>(c), 16u, &inst_non_rewound_tmp)) {
+                        size_t kcore_tmp = 0u;
+                        if (!safe_mul(static_cast<size_t>(c), 16u, &kcore_tmp) ||
+                            !safe_add_inplace(inst_non_rewound_tmp, kcore_tmp)) {
                             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         }
                     } else if (subop == 3u || subop == 4u) {
                         size_t tri_a = 0u, tri_b = 0u;
                         if (!safe_mul(static_cast<size_t>(c), 8u, &tri_a) ||
                             !safe_mul(static_cast<size_t>(dop), (static_cast<size_t>(c) + 7u) / 8u, &tri_b) ||
-                            !safe_add(tri_a, tri_b, &inst_non_rewound_tmp)) {
+                            !safe_add_inplace(inst_non_rewound_tmp, tri_a) ||
+                            !safe_add_inplace(inst_non_rewound_tmp, tri_b)) {
                             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         }
                     }
@@ -1083,7 +1177,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     if (op == static_cast<uint8_t>(Opcode::OP_GATHER_EDGE_ATTR) && subop != 0u) break;
                     uint64_t c = (in_morsel && dst >= 8u) ? static_cast<uint64_t>(kMorselMax) : eff_v_card(dst);
                     size_t vb = 0u, idx_tmp = 0u;
-                    if (!v_slot_bound_for(c, 0u, &vb) || !safe_mul(static_cast<size_t>(c), 5u, &idx_tmp)) {
+                    if (!v_slot_bound_for(c, 0u, 0u, &vb) || !safe_mul(static_cast<size_t>(c), 5u, &idx_tmp)) {
                         return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     }
                     inst_persist = vb;
@@ -1118,24 +1212,41 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 case Opcode::OP_TOP_K:
                 case Opcode::OP_MAP_DENSE_TO_KEYS:
                 case Opcode::OP_LANE_REDUCE_ATTR:
+                case Opcode::OP_VECTOR_ANN_SEARCH:
                 case Opcode::OP_VECTOR_RERANK:
-                case Opcode::OP_LANE_STATE_REDUCE:
-                case Opcode::OP_VECTOR_POOL: {
+                case Opcode::OP_LANE_STATE_REDUCE: {
                     uint64_t c = (in_morsel && dst >= 8u) ? static_cast<uint64_t>(kMorselMax) : eff_v_card(dst);
-                    if (!v_slot_bound_for(c, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (!v_slot_bound_for(c, 0u, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    break;
+                }
+
+                case Opcode::OP_VECTOR_POOL: {
+                    if (!v_slot_bound_for(eff_v_card(dst), 0u, v_emb_dim[dst], &inst_persist)) {
+                        return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    }
                     break;
                 }
 
                 case Opcode::OP_VEC_POINT:
                     if (subop >= 1u) {
                         uint64_t c = (in_morsel && dst >= 8u) ? static_cast<uint64_t>(kMorselMax) : eff_v_card(dst);
-                        if (!v_slot_bound_for(c, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (!v_slot_bound_for(c, 0u, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    }
+                    break;
+
+                case Opcode::OP_MAP_KEYS_TO_DENSE:
+                    if (subop == 0u || subop == 3u) {
+                        if (!f_slot_bound_for(eff_f_card(dst), false, &inst_persist)) {
+                            return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        }
+                    } else if (subop == 1u || subop == 4u) {
+                        if (!v_slot_bound_for(eff_v_card(dst), 0u, 0u, &inst_persist)) {
+                            return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        }
                     }
                     break;
 
                 case Opcode::OP_INDEX_SCAN:
-                case Opcode::OP_MAP_KEYS_TO_DENSE:
-                case Opcode::OP_VECTOR_ANN_SEARCH:
                 case Opcode::OP_LANE_INIT_SEEDS:
                 case Opcode::OP_LANE_INIT_GROUPS:
                 case Opcode::OP_LANE_WALK:
@@ -1149,9 +1260,20 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
 
                 case Opcode::OP_LANE_STATE_INIT:
                 case Opcode::OP_LANE_STATE_WALK:
-                case Opcode::OP_LANE_STATE_OP:
-                    if (!v_slot_bound_for(eff_v_card(dst), v_lane_k[dst], &inst_persist)) {
+                    if (!v_slot_bound_for(eff_v_card(dst), v_lane_k[dst], 0u, &inst_persist)) {
                         return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    }
+                    break;
+
+                case Opcode::OP_LANE_STATE_OP:
+                    if (subop == 3u || subop == 4u) {
+                        if (!f_slot_bound_for(eff_f_card(dst), f_multilane[dst], &inst_persist)) {
+                            return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        }
+                    } else {
+                        if (!v_slot_bound_for(eff_v_card(dst), v_lane_k[dst], 0u, &inst_persist)) {
+                            return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        }
                     }
                     break;
 
@@ -1159,7 +1281,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     if (subop == subop::kSAMPLE_NEIGHBORS_FRONTIER_WOR) {
                         if (!f_slot_bound_for(eff_f_card(dst), false, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     } else {
-                        if (!v_slot_bound_for(eff_v_card(dst), 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (!v_slot_bound_for(eff_v_card(dst), 0u, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     }
                     break;
 
@@ -1186,7 +1308,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     } else if (subop == subop::kCOLLECT_FRONTIER_IDS) {
                         uint64_t c = eff_f_card(s1);
                         size_t vb = 0u, mat = 0u;
-                        if (!v_slot_bound_for(c, 0u, &vb) || !safe_mul(static_cast<size_t>(c), 4u, &mat)) {
+                        if (!v_slot_bound_for(c, 0u, 0u, &vb) || !safe_mul(static_cast<size_t>(c), 4u, &mat)) {
                             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         }
                         if (!safe_add_inplace(max_result, vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
@@ -1198,7 +1320,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                         const bool masked = (flags & FLAG_MASKED_S3) != 0u;
                         uint64_t c = masked ? eff_f_card(s3) : eff_v_card(s1);
                         size_t vb = 0u;
-                        if (!v_slot_bound_for(c, 0u, &vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (!v_slot_bound_for(c, v_lane_k[s1], v_emb_dim[s1], &vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         if (!safe_add_inplace(max_result, vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         if (masked) {
                             size_t mat = 0u;
@@ -1248,16 +1370,34 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
     // Compute live working set (registers + spills + collected outputs)
     size_t live_bytes = 0u;
     size_t spill_live_bytes = 0u;
+    bool any_multilane = false;
+    uint16_t max_lane_k = 0u;
+    uint32_t max_prog_emb_dim = 0u;
+    for (uint8_t r = 0u; r < 16u; ++r) {
+        if (f_multilane[r]) any_multilane = true;
+        if (v_lane_k[r] > max_lane_k) max_lane_k = v_lane_k[r];
+        if (v_emb_dim[r] > max_prog_emb_dim) max_prog_emb_dim = v_emb_dim[r];
+    }
+    const uint32_t tracked_lim = (std::min)(max_spill_slots, static_cast<uint32_t>(kTrackedSpills));
+    for (uint32_t s = 0u; s < tracked_lim; ++s) {
+        if (spill_multilane[s]) any_multilane = true;
+        if (spill_lane_k[s] > max_lane_k) max_lane_k = spill_lane_k[s];
+        if (spill_emb_dim[s] > max_prog_emb_dim) max_prog_emb_dim = spill_emb_dim[s];
+    }
+
     if (has_call) {
-        // Conservative fallback when OP_CALL sliding/full16 frames are present
-        size_t f_max = 0u, v_max = 0u, f16 = 0u, v16 = 0u, spill_bound = 0u;
-        if (!f_slot_bound_for(max_dom_card, false, &f_max) ||
-            !v_slot_bound_for(max_dom_card, 0u, &v_max) ||
-            !safe_mul(16u, f_max, &f16) ||
-            !safe_mul(16u, v_max, &v16) ||
+        // Conservative fallback when OP_CALL sliding/full16 frames are present:
+        // account for 16 active regs + up to kMaxCallDepth saved register frames + spills.
+        const size_t saved_per_frame = has_full16_call ? 16u : 8u;
+        const size_t total_reg_slots = 16u + static_cast<size_t>(kMaxCallDepth) * saved_per_frame;
+        size_t f_max = 0u, v_max = 0u, f_tot = 0u, v_tot = 0u, spill_bound = 0u;
+        if (!f_slot_bound_for(max_dom_card, any_multilane, &f_max) ||
+            !v_slot_bound_for(max_dom_card, max_lane_k, max_prog_emb_dim, &v_max) ||
+            !safe_mul(total_reg_slots, f_max, &f_tot) ||
+            !safe_mul(total_reg_slots, v_max, &v_tot) ||
             !safe_mul(static_cast<size_t>(max_spill_slots), (std::max)(f_max, v_max), &spill_bound) ||
-            !safe_add_inplace(live_bytes, f16) ||
-            !safe_add_inplace(live_bytes, v16) ||
+            !safe_add_inplace(live_bytes, f_tot) ||
+            !safe_add_inplace(live_bytes, v_tot) ||
             !safe_add_inplace(live_bytes, spill_bound) ||
             !safe_add_inplace(live_bytes, output_arena_live_bytes)) {
             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
@@ -1276,7 +1416,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
             }
             if (v_scratch[r]) {
                 size_t vb = 0u;
-                if (!v_slot_bound_for(eff_v_card(r), v_lane_k[r], &vb) ||
+                if (!v_slot_bound_for(eff_v_card(r), v_lane_k[r], v_emb_dim[r], &vb) ||
                     !safe_add_inplace(live_bytes, vb)) {
                     return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 }
@@ -1284,7 +1424,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 if (!safe_add_inplace(live_bytes, sizeof(VmVector) + 64u)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
             }
         }
-        const uint32_t lim = (std::min)(max_spill_slots, static_cast<uint32_t>(kTrackedSpills));
+        const uint32_t lim = tracked_lim;
         for (uint32_t s = 0u; s < lim; ++s) {
             if (!spill_f[s] && !spill_v[s]) continue;
             uint64_t sc = spill_dom_known[s] ? spill_dom_card[s] : max_dom_card;
@@ -1296,15 +1436,15 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
             }
             if (spill_v[s]) {
                 size_t vb = 0u;
-                if (!v_slot_bound_for(sc, spill_lane_k[s], &vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                if (!v_slot_bound_for(sc, spill_lane_k[s], spill_emb_dim[s], &vb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 sb = (std::max)(sb, vb);
             }
             if (!safe_add_inplace(spill_live_bytes, sb)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
         }
         if (max_spill_slots > kTrackedSpills) {
             size_t f_max = 0u, v_max = 0u, extra = 0u;
-            if (!f_slot_bound_for(max_dom_card, false, &f_max) ||
-                !v_slot_bound_for(max_dom_card, 0u, &v_max) ||
+            if (!f_slot_bound_for(max_dom_card, any_multilane, &f_max) ||
+                !v_slot_bound_for(max_dom_card, max_lane_k, max_prog_emb_dim, &v_max) ||
                 !safe_mul(static_cast<size_t>(max_spill_slots - kTrackedSpills), (std::max)(f_max, v_max), &extra) ||
                 !safe_add_inplace(spill_live_bytes, extra)) {
                 return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
