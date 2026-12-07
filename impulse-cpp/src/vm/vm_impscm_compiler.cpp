@@ -4239,6 +4239,13 @@ struct CompilerCtx {
                 b.emit(Opcode::OP_SCALAR_FP_ALU, sub, 0, dst, v.reg, 0, 0, 0);
                 return TypedVal::scalar(ValBank::ScalarF64, dst);
             }
+            if (v.bank == ValBank::VecI64) {
+                uint8_t dst = alloc_dst_v(&v, nullptr, pg.saved_v);
+                uint8_t sub = (head == "abs") ? subop::kVEC_DECIMAL_ALU_ABS_CHK
+                                              : subop::kVEC_DECIMAL_ALU_NEG_CHK;
+                b.emit(Opcode::OP_VEC_DECIMAL_ALU, sub, 0, dst, v.reg, 0, 0, 0);
+                return TypedVal::vec(ValBank::VecI64, dst, v.dom_id);
+            }
             if (v.bank == ValBank::VecF64) {
                 uint8_t dst = alloc_dst_v(&v, nullptr, pg.saved_v);
                 uint8_t sub = (head == "abs") ? subop::kVEC_MATH_ARITH_ABS : subop::kVEC_MATH_ARITH_NEG;
@@ -4320,6 +4327,52 @@ struct CompilerCtx {
                 throw std::runtime_error("DOMAIN_MISMATCH: vector arithmetic domain mismatch");
             }
             uint16_t out_dom = l_vec ? lhs.dom_id : rhs.dom_id;
+            // Signed 64-bit integer vector arithmetic: preserve exact TAG_I64 via
+            // OP_VEC_DECIMAL_ALU (MORSEL_BODY_OK, zero f64 coercion / precision loss).
+            if (li && ri && lhs.bank != ValBank::VecU64 && rhs.bank != ValBank::VecU64) {
+                uint8_t isub = subop::kVEC_DECIMAL_ALU_ADD_CHK;
+                if (head == "-") isub = subop::kVEC_DECIMAL_ALU_SUB_CHK;
+                else if (head == "*") isub = subop::kVEC_DECIMAL_ALU_MUL_CHK;
+                else if (head == "/") isub = subop::kVEC_DECIMAL_ALU_DIV_ROUND;
+                else if (head == "safe-div") isub = subop::kVEC_DECIMAL_ALU_DIV_SAFE;
+                if (l_vec && r_vec) {
+                    uint8_t dst = alloc_dst_v(&lhs, &rhs, pg.saved_v);
+                    b.emit(Opcode::OP_VEC_DECIMAL_ALU, isub, 0, dst, lhs.reg, rhs.reg, 0, 0);
+                    return TypedVal::vec(ValBank::VecI64, dst, out_dom);
+                }
+                if (l_vec) {
+                    uint8_t dst = alloc_dst_v(&lhs, nullptr, pg.saved_v);
+                    b.emit(Opcode::OP_VEC_DECIMAL_ALU, isub, FLAG_SCALAR_RHS, dst, lhs.reg, rhs.reg, 0, 0);
+                    return TypedVal::vec(ValBank::VecI64, dst, out_dom);
+                }
+                if (head == "+" || head == "*") {
+                    uint8_t dst = alloc_dst_v(&rhs, nullptr, pg.saved_v);
+                    b.emit(Opcode::OP_VEC_DECIMAL_ALU, isub, FLAG_SCALAR_RHS, dst, rhs.reg, lhs.reg, 0, 0);
+                    return TypedVal::vec(ValBank::VecI64, dst, out_dom);
+                }
+                if (head == "-") {
+                    PinGuard pg_neg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                    pin_v(rhs);
+                    uint8_t neg_v = alloc_pinned_v();
+                    b.emit(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_NEG_CHK, 0, neg_v, rhs.reg, 0, 0, 0);
+                    uint8_t dst = alloc_dst_v(&rhs, nullptr, pg.saved_v);
+                    b.emit(Opcode::OP_VEC_DECIMAL_ALU, subop::kVEC_DECIMAL_ALU_ADD_CHK, FLAG_SCALAR_RHS, dst, neg_v, lhs.reg, 0, 0);
+                    return TypedVal::vec(ValBank::VecI64, dst, out_dom);
+                }
+                if (morsel) {
+                    throw std::runtime_error("PARSE_ERROR: scalar / vector integer division is not supported inside edge-stream morsels");
+                }
+                if (out_dom == 0xFFFFu) {
+                    throw std::runtime_error("DOMAIN_MISMATCH: scalar / vector integer division requires domain-bound vector");
+                }
+                PinGuard pg_bcast(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                pin_v(rhs);
+                uint8_t v_lhs = alloc_pinned_v();
+                b.emit_u16(Opcode::OP_VEC_INIT, subop::kVEC_INIT_DOM_I64, FLAG_SCALAR_RHS, v_lhs, 0, lhs.reg, 0, out_dom, 0);
+                uint8_t dst = alloc_dst_v(&rhs, nullptr, pg.saved_v);
+                b.emit(Opcode::OP_VEC_DECIMAL_ALU, isub, 0, dst, v_lhs, rhs.reg, 0, 0);
+                return TypedVal::vec(ValBank::VecI64, dst, out_dom);
+            }
             uint8_t msub = subop::kVEC_MATH_ARITH_ADD;
             if (head == "-") msub = subop::kVEC_MATH_ARITH_SUB;
             else if (head == "*") msub = subop::kVEC_MATH_ARITH_MUL;
