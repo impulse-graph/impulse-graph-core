@@ -18,7 +18,8 @@ VM_OP_CASE(WALK_FILTERED) {
     uint8_t cmp_op = subop & 7u;
     uint16_t in_dom  = is_rev ? rel->tgt_dom : rel->src_dom;
     uint16_t out_dom = is_rev ? rel->src_dom : rel->tgt_dom;
-    if (!is_rev && !rel->has_csr && (rel->has_csc || rel->has_coo)) {
+    if (!is_rev && rel->row_offsets == nullptr &&
+        (rel->csr_row_off_raw == nullptr || (!rel->has_csr && (rel->has_csc || rel->has_coo)))) {
         ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
         VM_DISPATCH();
     }

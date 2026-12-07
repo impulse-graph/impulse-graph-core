@@ -16,14 +16,46 @@ VM_OP_CASE(VEC_BLEND) {
     const size_t vwords = (n > 0u) ? ((static_cast<size_t>(n) + 63u) >> 6) : 1u;
 
     const VmVector* vt = t_is_r ? nullptr : ws.v_regs[s2];
-    if (!t_is_r && vt && (vt->elem_tag == kVecTagI64 || vt->elem_tag == kVecTagU64)) {
+    const VmVector* vf = f_is_r ? nullptr : ws.v_regs[s3];
+
+    // Resolve branch tags (kBlendUnset=0xFF, kVecTagI64=0, kVecTagU64=1, kVecTagF64=4) in normative precedence order
+    constexpr uint8_t kBlendUnset = 0xFFu;
+    uint8_t t_tag = kBlendUnset;
+    if (t_is_r) {
+        uint8_t rt = ws.read_r_type(s2);
+        if (rt == static_cast<uint8_t>(ScalarType::SCALAR_NULL_UNSET)) t_tag = kBlendUnset;
+        else if (rt == static_cast<uint8_t>(ScalarType::SCALAR_I64)) t_tag = kVecTagI64;
+        else if (rt == static_cast<uint8_t>(ScalarType::SCALAR_U64)) t_tag = kVecTagU64;
+        else if (rt == static_cast<uint8_t>(ScalarType::SCALAR_F64)) t_tag = kVecTagF64;
+        else { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
+    } else {
+        if (!p4_is_numeric_vec(vt)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
         if (vt->length != n) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-        const VmVector* vf = nullptr;
-        if (!f_is_r) {
-            vf = ws.v_regs[s3];
-            if (!vf || vf->elem_tag != vt->elem_tag) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
-            if (vf->length != n) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-        }
+        t_tag = vt->elem_tag;
+    }
+
+    uint8_t f_tag = kBlendUnset;
+    if (f_is_r) {
+        uint8_t rf = ws.read_r_type(s3);
+        if (rf == static_cast<uint8_t>(ScalarType::SCALAR_NULL_UNSET)) f_tag = kBlendUnset;
+        else if (rf == static_cast<uint8_t>(ScalarType::SCALAR_I64)) f_tag = kVecTagI64;
+        else if (rf == static_cast<uint8_t>(ScalarType::SCALAR_U64)) f_tag = kVecTagU64;
+        else if (rf == static_cast<uint8_t>(ScalarType::SCALAR_F64)) f_tag = kVecTagF64;
+        else { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
+    } else {
+        if (!p4_is_numeric_vec(vf)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
+        if (vf->length != n) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
+        f_tag = vf->elem_tag;
+    }
+
+    uint8_t out_tag = kVecTagF64;
+    if (t_tag == kBlendUnset && f_tag == kBlendUnset) out_tag = kVecTagF64;
+    else if (t_tag == kBlendUnset) out_tag = f_tag;
+    else if (f_tag == kBlendUnset) out_tag = t_tag;
+    else if (t_tag == f_tag) out_tag = t_tag;
+    else { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
+
+    if (out_tag == kVecTagI64 || out_tag == kVecTagU64) {
         int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
         uint64_t* out_valid = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
@@ -31,6 +63,8 @@ VM_OP_CASE(VEC_BLEND) {
         if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(int64_t));
         std::memset(out_valid, 0, vwords * sizeof(uint64_t));
 
+        bool st_valid = t_is_r && ws.is_r_valid(s2);
+        int64_t st_val = static_cast<int64_t>(ws.read_r_raw(s2));
         bool sf_valid = f_is_r && ws.is_r_valid(s3);
         int64_t sf_val = static_cast<int64_t>(ws.read_r_raw(s3));
         for (uint32_t i = 0; i < n; ++i) {
@@ -38,7 +72,11 @@ VM_OP_CASE(VEC_BLEND) {
             bool cd = cv && cond->bool_data_at(i);
             if (!cv && !is_case) continue;
             if (cv && cd) {
-                if (vt->is_valid_at(i)) { out[i] = vt->i64_data[i]; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
+                if (t_is_r) {
+                    if (st_valid) { out[i] = st_val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
+                } else if (vt->is_valid_at(i)) {
+                    out[i] = vt->i64_data[i]; out_valid[i >> 6] |= (1ULL << (i & 63u));
+                }
             } else if (f_is_r) {
                 if (sf_valid) { out[i] = sf_val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             } else if (vf->is_valid_at(i)) {
@@ -46,23 +84,13 @@ VM_OP_CASE(VEC_BLEND) {
             }
         }
         new (ov) VmVector();
-        ov->elem_tag = vt->elem_tag; ov->length = n; ov->i64_data = out; ov->valid_bits = out_valid;
+        ov->elem_tag = out_tag; ov->length = n; ov->i64_data = out; ov->valid_bits = out_valid;
         ws.v_regs[dst] = ov;
         ws.state.pc += 1u;
         VM_DISPATCH();
     }
 
     // F64 path
-    if (!t_is_r) {
-        if (!p4_is_numeric_vec(vt)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
-        if (vt->length != n) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-    }
-    const VmVector* vf = nullptr;
-    if (!f_is_r) {
-        vf = ws.v_regs[s3];
-        if (!p4_is_numeric_vec(vf)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
-        if (vf->length != n) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-    }
     double* out = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
     uint64_t* out_valid = ws.arena.alloc_array<uint64_t>(vwords, 8);
     auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
@@ -83,13 +111,15 @@ VM_OP_CASE(VEC_BLEND) {
             if (t_is_r) {
                 if (st_valid) { out[i] = st_val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             } else if (vt->is_valid_at(i)) {
-                out[i] = p4_vec_to_f64(*vt, i); out_valid[i >> 6] |= (1ULL << (i & 63u));
+                double val = vt->f64_data[i];
+                if (!std::isnan(val)) { out[i] = val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             }
         } else {
             if (f_is_r) {
                 if (sf_valid) { out[i] = sf_val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             } else if (vf->is_valid_at(i)) {
-                out[i] = p4_vec_to_f64(*vf, i); out_valid[i >> 6] |= (1ULL << (i & 63u));
+                double val = vf->f64_data[i];
+                if (!std::isnan(val)) { out[i] = val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             }
         }
     }

@@ -274,7 +274,9 @@ bool has_uninitialized_morsel_v_read(uint8_t op, uint8_t subop, bool scalar,
     }
 }
 
-bool is_in_cfg_cycle(const uint64_t* words, size_t n, size_t target_pc, VmArena* arena, bool* out_oom) {
+bool cfg_reaches(const uint64_t* words, size_t n, size_t start_pc, size_t target_pc, VmArena* arena, bool* out_oom) {
+    if (start_pc >= n) return false;
+    if (start_pc == target_pc) return true;
     uint8_t stack_vis[2048];
     size_t stack_dfs[2048];
     std::vector<uint8_t> heap_vis;
@@ -309,13 +311,8 @@ bool is_in_cfg_cycle(const uint64_t* words, size_t n, size_t target_pc, VmArena*
         return r;
     };
 
-    bool ext0 = (IMP_FLAGS(words[target_pc]) & FLAG_EXTENDED) != 0u;
-    size_t start = target_pc + (ext0 ? 2u : 1u);
-    if (start < n) {
-        if (start == target_pc) return finish(true);
-        visited[start] = 1;
-        stack_buf[sp++] = start;
-    }
+    visited[start_pc] = 1;
+    stack_buf[sp++] = start_pc;
 
     while (sp > 0u) {
         size_t cur = stack_buf[--sp];
@@ -366,6 +363,32 @@ bool is_in_cfg_cycle(const uint64_t* words, size_t n, size_t target_pc, VmArena*
         }
     }
     return finish(false);
+}
+
+bool is_in_cfg_cycle(const uint64_t* words, size_t n, size_t target_pc, VmArena* arena, bool* out_oom) {
+    bool ext0 = (IMP_FLAGS(words[target_pc]) & FLAG_EXTENDED) != 0u;
+    return cfg_reaches(words, n, target_pc + (ext0 ? 2u : 1u), target_pc, arena, out_oom);
+}
+
+bool is_sample_vec_wr_in_cycle(const uint64_t* words, size_t n, size_t target_pc, VmArena* arena, bool* out_oom) {
+    if (is_in_cfg_cycle(words, n, target_pc, arena, out_oom)) return true;
+    if (out_oom && *out_oom) return false;
+    for (size_t c = 0; c < n; ) {
+        uint64_t cw = words[c];
+        uint8_t cop = IMP_OPCODE(cw);
+        bool cext = (IMP_FLAGS(cw) & FLAG_EXTENDED) != 0u;
+        if (cop == static_cast<uint8_t>(Opcode::OP_CALL)) {
+            int64_t callee = static_cast<int64_t>(c) + IMP_IMM32_S(cw);
+            if (callee >= 0 && static_cast<size_t>(callee) < n) {
+                if (cfg_reaches(words, n, static_cast<size_t>(callee), target_pc, arena, out_oom)) {
+                    if (is_in_cfg_cycle(words, n, c, arena, out_oom)) return true;
+                }
+                if (out_oom && *out_oom) return false;
+            }
+        }
+        c += cext ? 2u : 1u;
+    }
+    return false;
 }
 
 } // namespace
@@ -657,7 +680,7 @@ impulse_vm_validation_t validate_words_in_arena(
         bool ext = (IMP_FLAGS(w) & FLAG_EXTENDED) != 0u;
         if (op == static_cast<uint8_t>(Opcode::OP_SAMPLE_NEIGHBORS) && subop == 1u) {
             bool oom = false;
-            if (is_in_cfg_cycle(words, word_count, pc, arena, &oom)) {
+            if (is_sample_vec_wr_in_cycle(words, word_count, pc, arena, &oom)) {
                 return ret({IMPULSE_VM_ERR_VALIDATION_FAILED, static_cast<uint32_t>(pc)});
             }
             if (oom) {

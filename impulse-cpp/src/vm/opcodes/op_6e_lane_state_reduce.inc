@@ -35,12 +35,15 @@ VM_OP_CASE(LANE_STATE_REDUCE) {
                 has = true;
             }
             if (cnt > 0u) {
-                if (subop == 0u) out[u] = mn;
-                else if (subop == 1u) out[u] = mx;
-                else if (subop == 2u) out[u] = sum;
-                else out[u] = sum / static_cast<double>(cnt);
-                valid[u >> 6] |= (1ULL << (u & 63u));
-                any = true;
+                double res = (subop == 0u) ? mn
+                           : (subop == 1u) ? mx
+                           : (subop == 2u) ? sum
+                           : (sum / static_cast<double>(cnt));
+                if (!std::isnan(res)) {
+                    out[u] = res;
+                    valid[u >> 6] |= (1ULL << (u & 63u));
+                    any = true;
+                }
             }
         }
         new (ov) VmVector();
