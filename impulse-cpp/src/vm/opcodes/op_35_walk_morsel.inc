@@ -18,6 +18,7 @@ VM_OP_CASE(WALK_MORSEL) {
     bool is_rev = (subop == 1u || subop == 3u);
     uint16_t in_dom  = is_rev ? rel->tgt_dom : rel->src_dom;
     uint16_t out_dom = is_rev ? rel->src_dom : rel->tgt_dom;
+    if (f_src->domain_id != in_dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; VM_DISPATCH(); }
     if (is_coo && !rel->has_coo) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
     if (!is_coo && !is_rev && !rel->has_csr && (rel->has_csc || rel->has_coo)) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
     if (!is_coo && is_rev && rel->csc_row_off_raw == nullptr) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
@@ -26,7 +27,6 @@ VM_OP_CASE(WALK_MORSEL) {
         ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
         VM_DISPATCH();
     }
-    if (f_src->domain_id != in_dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; VM_DISPATCH(); }
 
     const uint32_t* s_excl = nullptr; uint32_t s_excl_len = 0u;
     if ((flags & FLAG_MASKED_S3) != 0u) {

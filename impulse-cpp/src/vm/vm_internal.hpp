@@ -1025,25 +1025,32 @@ struct impulse_vm_workspace {
 
     inline bool is_vec_referenced(const impulse::vm::VmVector* v) const noexcept {
         if (!v) return false;
+        auto aliases = [&](const impulse::vm::VmVector* other) noexcept -> bool {
+            if (!other) return false;
+            if (other == v) return true;
+            if (v->f64_data != nullptr && other->f64_data == v->f64_data) return true;
+            if (v->valid_bits != nullptr && other->valid_bits == v->valid_bits) return true;
+            return false;
+        };
         for (uint32_t i = 0; i < 16u; ++i) {
-            if (v_regs[i] == v) return true;
+            if (aliases(v_regs[i])) return true;
         }
         const uint32_t depth = state.call_depth;
         for (uint32_t d = 0; d < depth && d < impulse::vm::kMaxCallDepth; ++d) {
             for (uint32_t i = 0; i < 16u; ++i) {
-                if (call_frames[d].saved_v[i] == v) return true;
+                if (aliases(call_frames[d].saved_v[i])) return true;
             }
         }
         const uint32_t max_spills = (depth + 1u) * impulse::vm::kSpillPerFrame;
         const uint32_t spill_lim = (max_spills < impulse::vm::kTotalSpillSlots) ? max_spills : impulse::vm::kTotalSpillSlots;
         for (uint32_t i = 0; i < spill_lim; ++i) {
-            if (spill_slots[i].kind == impulse::vm::kSpillV && spill_slots[i].v_val == v) return true;
+            if (spill_slots[i].kind == impulse::vm::kSpillV && aliases(spill_slots[i].v_val)) return true;
         }
         for (uint32_t i = 0; i < output_count && i < impulse::vm::kMaxOutputs; ++i) {
-            if (outputs[i].vec == v) return true;
+            if (aliases(outputs[i].vec)) return true;
         }
         for (uint32_t i = 0; i < param_count && i < impulse::vm::kMaxParams; ++i) {
-            if (params[i].kind == impulse::vm::ParamKind::Vec && params[i].vec == v) return true;
+            if (params[i].kind == impulse::vm::ParamKind::Vec && aliases(params[i].vec)) return true;
         }
         return false;
     }
