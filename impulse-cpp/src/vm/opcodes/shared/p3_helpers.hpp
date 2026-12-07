@@ -185,9 +185,10 @@ inline bool p3_eval_edge_pred(const VmVector& col, uint32_t e, uint8_t cmp_op,
     if (!rhs_valid || !col.is_valid_at(e)) return false;
     if (col.elem_tag == kVecTagF64) {
         double lv = col.f64_data[e];
-        double rv = (rhs_ty == static_cast<uint8_t>(ScalarType::SCALAR_I64) ||
-                     rhs_ty == static_cast<uint8_t>(ScalarType::SCALAR_U64))
+        double rv = (rhs_ty == static_cast<uint8_t>(ScalarType::SCALAR_I64))
             ? static_cast<double>(static_cast<int64_t>(rhs_bits))
+            : (rhs_ty == static_cast<uint8_t>(ScalarType::SCALAR_U64))
+            ? static_cast<double>(rhs_bits)
             : p1_bits_to_f64(rhs_bits);
         if (std::isnan(lv) || std::isnan(rv)) return false;
         switch (cmp_op) {
@@ -1262,29 +1263,8 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                                     if (IMPULSE_VM_UNLIKELY(tgt64 >= dst_len)) {
                                         ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break;
                                     }
-                                    double sum = dst_arr[tgt64] + v;
-                                    if (IMPULSE_VM_LIKELY(sum == sum)) {
-                                        dst_arr[tgt64] = sum;
-                                    } else {
-                                        can_rewind_chunks = false;
-                                        acc_vf64_valid[dst] = ws.arena.alloc_array<uint8_t>(dst_len, 8);
-                                        if (!acc_vf64_valid[dst]) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
-                                        std::memset(acc_vf64_valid[dst], 1, dst_len);
-                                        acc_vf64_valid[dst][tgt64] = 0u;
-                                        for (uint32_t k2 = k + 1u; k2 < cm_len; ++k2) {
-                                            uint32_t i2 = cm_ids[k2];
-                                            if (val_bits && (((val_bits[i2 >> 6] >> (i2 & 63u)) & 1ULL) == 0ULL)) continue;
-                                            double v2 = val_arr[i2];
-                                            if (std::isnan(v2)) continue;
-                                            uint64_t t2 = static_cast<uint64_t>(id_arr[i2]);
-                                            if (t2 >= dst_len) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break; }
-                                            double prev2 = acc_vf64_valid[dst][t2] ? dst_arr[t2] : 0.0;
-                                            double s2v = prev2 + v2;
-                                            if (std::isnan(s2v)) acc_vf64_valid[dst][t2] = 0u;
-                                            else { dst_arr[t2] = s2v; acc_vf64_valid[dst][t2] = 1u; }
-                                        }
-                                        break;
-                                    }
+                                    // Keep IEEE NaN sticky in dst_arr[tgt64]; canonicalize NaN -> NULL once at morsel commit
+                                    dst_arr[tgt64] = dst_arr[tgt64] + v;
                                 }
                                 if (ws.status == IMPULSE_VM_OK) ws.state.pc += 1u;
                                 break;
@@ -1310,9 +1290,8 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                                 uint32_t ti = static_cast<uint32_t>(tgt64);
                                 if (subop == 2u) {
                                     double prev = acc_vf64_valid[dst][ti] ? acc_vf64[dst][ti] : 0.0;
-                                    double sum = prev + v;
-                                    if (std::isnan(sum)) acc_vf64_valid[dst][ti] = 0u;
-                                    else { acc_vf64[dst][ti] = sum; acc_vf64_valid[dst][ti] = 1u; }
+                                    acc_vf64[dst][ti] = prev + v;
+                                    acc_vf64_valid[dst][ti] = 1u;
                                 } else if (subop == 3u) {
                                     acc_vf64[dst][ti] = acc_vf64_valid[dst][ti] ? p1_ieee_min_f64(acc_vf64[dst][ti], v) : v;
                                     acc_vf64_valid[dst][ti] = 1u;
@@ -1552,20 +1531,25 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
                 auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
                 if (!vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; return; }
+                std::memset(vbits, 0, vwords * sizeof(uint64_t));
                 if (acc_vf64_valid[d] == nullptr) {
-                    std::memset(vbits, 0xFF, vwords * sizeof(uint64_t));
-                    if (n & 63u) vbits[vwords - 1u] = (1ULL << (n & 63u)) - 1ULL;
-                    if (!any_non_empty) {
-                        for (uint32_t i = 0; i < n; ++i) {
-                            if (acc_vf64[d][i] != 0.0) { any_non_empty = true; break; }
+                    for (uint32_t i = 0; i < n; ++i) {
+                        if (std::isnan(acc_vf64[d][i])) {
+                            acc_vf64[d][i] = 0.0;
+                        } else {
+                            vbits[i >> 6] |= (1ULL << (i & 63u));
+                            if (acc_vf64[d][i] != 0.0) any_non_empty = true;
                         }
                     }
                 } else {
-                    std::memset(vbits, 0, vwords * sizeof(uint64_t));
                     for (uint32_t i = 0; i < n; ++i) {
                         if (acc_vf64_valid[d][i]) {
-                            vbits[i >> 6] |= (1ULL << (i & 63u));
-                            if (acc_vf64[d][i] != 0.0) any_non_empty = true;
+                            if (std::isnan(acc_vf64[d][i])) {
+                                acc_vf64[d][i] = 0.0;
+                            } else {
+                                vbits[i >> 6] |= (1ULL << (i & 63u));
+                                if (acc_vf64[d][i] != 0.0) any_non_empty = true;
+                            }
                         }
                     }
                 }

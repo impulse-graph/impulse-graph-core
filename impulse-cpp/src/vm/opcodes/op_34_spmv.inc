@@ -19,7 +19,8 @@ VM_OP_CASE(SPMV) {
     const bool is_rev = (subop == 1u || subop == 3u || subop == 10u || subop == 12u);
     uint16_t in_dom  = is_rev ? rel->tgt_dom : rel->src_dom;
     uint16_t out_dom = is_rev ? rel->src_dom : rel->tgt_dom;
-    if (!is_rev && !rel->has_csr && (rel->has_csc || rel->has_coo)) {
+    if (!is_rev && rel->row_offsets == nullptr &&
+        (rel->csr_row_off_raw == nullptr || (!rel->has_csr && (rel->has_csc || rel->has_coo)))) {
         ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
         VM_DISPATCH();
     }
@@ -929,9 +930,8 @@ VM_OP_CASE(SPMV) {
                     uint64_t bit = 1ULL << (v & 63u);
                     size_t wi = v >> 6;
                     double prev = (out_valid[wi] & bit) ? out[v] : 0.0;
-                    double sum = prev + contrib;
-                    if (std::isnan(sum)) out_valid[wi] &= ~bit;
-                    else { out[v] = sum; out_valid[wi] |= bit; }
+                    out[v] = prev + contrib;
+                    out_valid[wi] |= bit;
                 }
             }
         } else if ((subop == 2u || subop == 4u) && fast_csr_u32) {
@@ -995,9 +995,8 @@ VM_OP_CASE(SPMV) {
                     bool has = ((out_valid[v >> 6] >> (v & 63u)) & 1ULL) != 0ULL;
                     if (subop == 0u) {
                         double prev = has ? out[v] : 0.0;
-                        double sum = prev + contrib;
-                        if (std::isnan(sum)) out_valid[v >> 6] &= ~(1ULL << (v & 63u));
-                        else { out[v] = sum; out_valid[v >> 6] |= (1ULL << (v & 63u)); }
+                        out[v] = prev + contrib;
+                        out_valid[v >> 6] |= (1ULL << (v & 63u));
                     } else if (subop == 2u || subop == 6u) {
                         out[v] = has ? p1_ieee_min_f64(out[v], contrib) : contrib;
                         out_valid[v >> 6] |= (1ULL << (v & 63u));
@@ -1005,6 +1004,17 @@ VM_OP_CASE(SPMV) {
                         out[v] = has ? p1_ieee_max_f64(out[v], contrib) : contrib;
                         out_valid[v >> 6] |= (1ULL << (v & 63u));
                     }
+                }
+            }
+        }
+
+        if (subop == 0u) {
+            for (uint32_t i = 0; i < n_out; ++i) {
+                size_t wi = i >> 6;
+                uint64_t bit = 1ULL << (i & 63u);
+                if ((out_valid[wi] & bit) != 0ULL && std::isnan(out[i])) {
+                    out[i] = 0.0;
+                    out_valid[wi] &= ~bit;
                 }
             }
         }
@@ -1149,13 +1159,23 @@ VM_OP_CASE(SPMV) {
                 bool has = ((out_valid[u >> 6] >> (u & 63u)) & 1ULL) != 0ULL;
                 if (subop == 1u) {
                     double prev = has ? out[u] : 0.0;
-                    double sum = prev + contrib;
-                    if (std::isnan(sum)) out_valid[u >> 6] &= ~(1ULL << (u & 63u));
-                    else { out[u] = sum; out_valid[u >> 6] |= (1ULL << (u & 63u)); }
+                    out[u] = prev + contrib;
+                    out_valid[u >> 6] |= (1ULL << (u & 63u));
                 } else {
                     out[u] = has ? p1_ieee_min_f64(out[u], contrib) : contrib;
                     out_valid[u >> 6] |= (1ULL << (u & 63u));
                 }
+            }
+        }
+    }
+
+    if (subop == 0u || subop == 1u) {
+        for (uint32_t i = 0; i < n_out; ++i) {
+            size_t wi = i >> 6;
+            uint64_t bit = 1ULL << (i & 63u);
+            if ((out_valid[wi] & bit) != 0ULL && std::isnan(out[i])) {
+                out[i] = 0.0;
+                out_valid[wi] &= ~bit;
             }
         }
     }

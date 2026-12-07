@@ -242,9 +242,9 @@ static void test_swe_sweep_p1_regressions() {
     }
     CHECK(impulse_vm_validate(ext_impb.data(), ext_impb.size()).status == IMPULSE_VM_ERR_VALIDATION_FAILED);
 
-    // Finding #6: OP_STABLE_CHECK.vec_l1 converts kVecTagU64 as signed int64_t (matching OCaml/Java)
+    // Wave 5 normative spec: OP_STABLE_CHECK.vec_l1 converts kVecTagU64 as unsigned uint64_t (matching spec/OCaml/Java)
     ws->reset_execution_state();
-    int64_t u64_a[1] = {static_cast<int64_t>(0xFFFFFFFFFFFFFFFFULL)}; // -1 signed
+    int64_t u64_a[1] = {static_cast<int64_t>(0xFFFFFFFFFFFFFFFFULL)}; // UINT64_MAX -> 2^64
     int64_t u64_b[1] = {0};
     uint64_t vbits[1] = {1ULL};
     VmVector va{};
@@ -270,8 +270,8 @@ static void test_swe_sweep_p1_regressions() {
     CHECK(execute_words_internal(stable_prog, 2, nullptr, *ws, 100, 0u, true) == IMPULSE_VM_OK);
     double diff = 0.0;
     std::memcpy(&diff, &ws->state.r_regs[3], 8);
-    CHECK(diff == 1.0); // |-1.0 - 0.0| == 1.0, NOT 1.84467e19!
-    CHECK(ws->flag_st());
+    CHECK(diff == 18446744073709551616.0); // |2^64 - 0.0| == 2^64 (unsigned U64 -> f64)
+    CHECK(!ws->flag_st());
 
     // Finding #7: load_frontier_ids .accum on kTierAllSpan must recompute tier with is_all_span=false
     ws->reset_execution_state();

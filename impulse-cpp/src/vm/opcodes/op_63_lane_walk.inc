@@ -21,7 +21,8 @@ VM_OP_CASE(LANE_WALK) {
     const bool needs_endo = (subop >= 2u && subop != 7u);
     const uint16_t in_dom  = is_rev ? rel->tgt_dom : rel->src_dom;
     const uint16_t out_dom = is_rev ? rel->src_dom : rel->tgt_dom;
-    if (needs_fwd && !rel->has_csr && (rel->has_csc || rel->has_coo)) {
+    if (needs_fwd && rel->row_offsets == nullptr &&
+        (rel->csr_row_off_raw == nullptr || (!rel->has_csr && (rel->has_csc || rel->has_coo)))) {
         ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
         VM_DISPATCH();
     }

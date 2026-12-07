@@ -19,16 +19,23 @@ VM_OP_CASE(VECTOR_POOL) {
         double norm = std::sqrt(norm_sq);
         size_t vwords = (n > 0u) ? ((static_cast<size_t>(n) + 63u) >> 6) : 1u;
         double* out = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
-        uint64_t* valid = (norm == 0.0) ? p4_alloc_valid_all_true(ws.arena, n) : ws.arena.alloc_array<uint64_t>(vwords, 8);
+        uint64_t* valid = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
         if ((n > 0u && !out) || !valid || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
         if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(double));
-        if (norm != 0.0) {
-            std::memset(valid, 0, vwords * sizeof(uint64_t));
+        std::memset(valid, 0, vwords * sizeof(uint64_t));
+        if (norm == 0.0) {
+            for (uint32_t i = 0; i < n; ++i) {
+                if (v->is_valid_at(i)) valid[i >> 6] |= (1ULL << (i & 63u));
+            }
+        } else {
             for (uint32_t i = 0; i < n; ++i) {
                 if (!v->is_valid_at(i)) continue;
-                out[i] = p4_vec_to_f64(*v, i) / norm;
-                valid[i >> 6] |= (1ULL << (i & 63u));
+                double y = p4_vec_to_f64(*v, i) / norm;
+                if (!std::isnan(y)) {
+                    out[i] = y;
+                    valid[i >> 6] |= (1ULL << (i & 63u));
+                }
             }
         }
         new (ov) VmVector();
@@ -60,7 +67,15 @@ VM_OP_CASE(VECTOR_POOL) {
             std::memset(valid, 0, vwords * sizeof(uint64_t));
             ws.set_zf(true);
         } else {
-            if (dim > 0u) std::memcpy(out, col->emb_rows[u], static_cast<size_t>(dim) * sizeof(double));
+            for (uint32_t i = 0; i < dim; ++i) {
+                double val = col->emb_rows[u][i];
+                if (std::isnan(val)) {
+                    out[i] = 0.0;
+                    valid[i >> 6] &= ~(1ULL << (i & 63u));
+                } else {
+                    out[i] = val;
+                }
+            }
             ws.set_zf(false);
         }
         new (ov) VmVector();
@@ -95,6 +110,12 @@ VM_OP_CASE(VECTOR_POOL) {
     if (cnt > 0u && subop == 1u) {
         double inv = 1.0 / static_cast<double>(cnt);
         for (uint32_t i = 0; i < dim; ++i) acc[i] *= inv;
+    }
+    for (uint32_t i = 0; i < dim; ++i) {
+        if (std::isnan(acc[i])) {
+            acc[i] = 0.0;
+            valid[i >> 6] &= ~(1ULL << (i & 63u));
+        }
     }
     new (ov) VmVector();
     ov->elem_tag = kVecTagF64; ov->length = dim; ov->f64_data = acc; ov->valid_bits = valid;

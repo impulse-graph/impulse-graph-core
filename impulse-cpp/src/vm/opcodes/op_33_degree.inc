@@ -12,7 +12,7 @@ VM_OP_CASE(DEGREE) {
 
     switch (subop) {
         case 0: { // .sum_fwd_r
-            if (!rel->has_csr && (rel->has_csc || rel->has_coo)) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; break; }
+            if (rel->row_offsets == nullptr && (rel->csr_row_off_raw == nullptr || (!rel->has_csr && (rel->has_csc || rel->has_coo)))) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; break; }
             const VmFrontier* f_src = p3_get_f1bit(ws, s1);
             if (!f_src) break;
             if (f_src->domain_id != rel->src_dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; break; }
@@ -48,7 +48,7 @@ VM_OP_CASE(DEGREE) {
             break;
         }
         case 2: { // .vec_fwd_v
-            if (!rel->has_csr && (rel->has_csc || rel->has_coo)) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; break; }
+            if (rel->row_offsets == nullptr && (rel->csr_row_off_raw == nullptr || (!rel->has_csr && (rel->has_csc || rel->has_coo)))) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; break; }
             const VmFrontier* fm = nullptr;
             if ((flags & FLAG_MASKED_S3) != 0u) {
                 fm = p3_get_f1bit(ws, s3);
@@ -107,7 +107,7 @@ VM_OP_CASE(DEGREE) {
             break;
         }
         case 4: { // .node_fwd_r
-            if (!rel->has_csr && (rel->has_csc || rel->has_coo)) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; break; }
+            if (rel->row_offsets == nullptr && (rel->csr_row_off_raw == nullptr || (!rel->has_csr && (rel->has_csc || rel->has_coo)))) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; break; }
             if (!ws.is_r_valid(s1)) { ws.write_r_null(dst); p1_set_scalar_flags(ws, false, 0ULL); ws.state.pc += 1u; break; }
             uint64_t u64 = ws.read_r_raw(s1);
             uint64_t dcard = (rel->src_dom < snap->domain_count) ? snap->domain_cards[rel->src_dom] : 0ULL;

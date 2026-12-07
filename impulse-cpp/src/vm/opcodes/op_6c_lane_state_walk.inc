@@ -19,7 +19,8 @@ VM_OP_CASE(LANE_STATE_WALK) {
     const uint8_t semi = subop % 5u;
     const uint16_t in_dom  = is_rev ? rel->tgt_dom : rel->src_dom;
     const uint16_t out_dom = is_rev ? rel->src_dom : rel->tgt_dom;
-    if (!is_rev && !rel->has_csr && (rel->has_csc || rel->has_coo)) {
+    if (!is_rev && rel->row_offsets == nullptr &&
+        (rel->csr_row_off_raw == nullptr || (!rel->has_csr && (rel->has_csc || rel->has_coo)))) {
         ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
         VM_DISPATCH();
     }
@@ -105,6 +106,15 @@ VM_OP_CASE(LANE_STATE_WALK) {
                                    scalar_w, scalar_w_valid, scalar_w_val, weight_col,
                                    ls->ls_vals, ls->ls_valid, ov->ls_vals, ov->ls_valid,
                                    ov->ls_witness, ov->ls_witness_valid, n_out, hits);
+            }
+        }
+    }
+
+    if (semi == 3u) {
+        for (size_t idx = 0; idx < out_total; ++idx) {
+            if (ov->ls_valid[idx] && std::isnan(ov->ls_vals[idx])) {
+                ov->ls_vals[idx] = 0.0;
+                ov->ls_valid[idx] = 0u;
             }
         }
     }

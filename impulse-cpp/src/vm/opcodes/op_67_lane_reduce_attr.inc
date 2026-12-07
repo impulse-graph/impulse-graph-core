@@ -60,6 +60,14 @@ VM_OP_CASE(LANE_REDUCE_ATTR) {
             valid[l >> 6] |= (1ULL << (l & 63u));
         }
     }
+    if (subop == 0u) {
+        for (uint32_t l = 0; l < ac; ++l) {
+            if (std::isnan(acc[l])) {
+                acc[l] = 0.0;
+                valid[l >> 6] &= ~(1ULL << (l & 63u));
+            }
+        }
+    }
     new (ov) VmVector();
     ov->elem_tag = kVecTagF64; ov->length = ac; ov->f64_data = acc; ov->valid_bits = valid;
     ws.v_regs[dst] = ov;

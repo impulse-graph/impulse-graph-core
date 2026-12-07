@@ -868,7 +868,7 @@ std::string run_fixture_json(const std::string& profile,
                 rv.coo_edge_count = static_cast<uint32_t>(std::min(cit->second.srcs.size(), cit->second.tgts.size()));
                 rv.coo_order = cit->second.order;
             }
-            if (fl[0] || fl[1] || fl[2] || fl[3]) {
+            {
                 uint32_t n_tgt = (td < dom_cards.size()) ? static_cast<uint32_t>(dom_cards[td]) : 0u;
                 uint32_t csr_rows = owned_row_offs[rid].empty() ? 0u : static_cast<uint32_t>(owned_row_offs[rid].size() - 1u);
                 if (auto cit = rel_csc.find(r16); cit != rel_csc.end()) {
