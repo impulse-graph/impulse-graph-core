@@ -34,6 +34,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <functional>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 #ifdef _WIN32
 #include <process.h>
@@ -316,6 +320,41 @@ static void compute_golden(SnapshotSlot& slot, const QueryBundle& qb) {
     }
 }
 
+struct LargeStackThread {
+#if !defined(_WIN32)
+    pthread_t handle{};
+    bool joined = true;
+    static void* trampoline(void* arg) {
+        std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
+        (*fn)();
+        return nullptr;
+    }
+    explicit LargeStackThread(std::function<void()> fn) : joined(false) {
+        pthread_attr_t attr;
+        CHECK(pthread_attr_init(&attr) == 0);
+        CHECK(pthread_attr_setstacksize(&attr, 4u * 1024u * 1024u) == 0);
+        auto* heap_fn = new std::function<void()>(std::move(fn));
+        int rc = pthread_create(&handle, &attr, &trampoline, heap_fn);
+        pthread_attr_destroy(&attr);
+        CHECK(rc == 0);
+    }
+    LargeStackThread(LargeStackThread&& o) noexcept : handle(o.handle), joined(o.joined) { o.joined = true; }
+    LargeStackThread(const LargeStackThread&) = delete;
+    void join() {
+        if (!joined) {
+            CHECK(pthread_join(handle, nullptr) == 0);
+            joined = true;
+        }
+    }
+    ~LargeStackThread() { join(); }
+#else
+    std::thread th;
+    explicit LargeStackThread(std::function<void()> fn) : th(std::move(fn)) {}
+    LargeStackThread(LargeStackThread&&) noexcept = default;
+    void join() { if (th.joinable()) th.join(); }
+#endif
+};
+
 } // namespace
 
 int main() {
@@ -348,7 +387,7 @@ int main() {
         constexpr size_t kThreads = 8;
         constexpr int kIters = 150;
         std::atomic<uint64_t> total_execs{0};
-        std::vector<std::thread> workers;
+        std::vector<LargeStackThread> workers;
         workers.reserve(kThreads);
 
         for (size_t t = 0; t < kThreads; ++t) {
@@ -387,7 +426,7 @@ int main() {
             seen_b[t].store(0, std::memory_order_relaxed);
         }
 
-        std::vector<std::thread> readers;
+        std::vector<LargeStackThread> readers;
         readers.reserve(kSwapThreads);
         for (size_t t = 0; t < kSwapThreads; ++t) {
             readers.emplace_back([&, t]() {
