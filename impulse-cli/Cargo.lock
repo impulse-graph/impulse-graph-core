@@ -792,11 +792,11 @@ dependencies = [
 
 [[package]]
 name = "impulse-graph"
-version = "0.10.1"
+version = "0.11.0"
 
 [[package]]
 name = "impulse-graph-tooling"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",

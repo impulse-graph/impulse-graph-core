@@ -1,8 +1,8 @@
 [package]
 name = "impulse-graph"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2021"
-description = "Impulse Graph Engine Core Crate (Spec v0.10.0)"
+description = "Impulse Graph Engine Core Crate (Spec v0.11.0)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/impulse-graph/impulse-graph-core"
 homepage = "https://www.impulsegraph.org"
