@@ -1936,7 +1936,7 @@ static void test_memory_planner_183_tight_and_sound() {
 
     const uint32_t N_PIN  = 50000u;
     const uint32_t N_TILE = 256u;
-    const std::string path = "/tmp/impulse_test_planner_183.imps";
+    const std::string path = (std::filesystem::temp_directory_path() / "impulse_test_planner_183.imps").string();
     {
         impulse_writer_t* w = impulse_writer_create(path.c_str(), IMPULSE_GLOBAL_FEAT_4KB_PAGE_ALIGNED);
         CHECK(w != nullptr);
