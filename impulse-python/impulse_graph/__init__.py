@@ -1103,7 +1103,7 @@ try:
 
     __version__ = _pkg_version("impulse-graph")
 except Exception:
-    __version__ = "0.10.1"
+    __version__ = "0.11.0"
 
 __all__ = [
     "ATTR_TYPE_BOOL",
