@@ -61,14 +61,29 @@ impl LoadedEmbeddings {
         domain_node_count: usize,
         key_to_dense_id: Option<&HashMap<String, u32>>,
     ) -> Result<Vec<f32>, String> {
+        self.align_to_domain_with_lookup(
+            domain_node_count,
+            key_to_dense_id.map(|m| move |k: &str| m.get(k).copied()),
+        )
+    }
+
+    /// Reorders or aligns vectors to match `domain_node_count` using an optional key lookup closure.
+    pub fn align_to_domain_with_lookup<F>(
+        &self,
+        domain_node_count: usize,
+        lookup: Option<F>,
+    ) -> Result<Vec<f32>, String>
+    where
+        F: Fn(&str) -> Option<u32>,
+    {
         let d = self.dimension;
         if d == 0 {
             return Err("Embedding dimension cannot be 0".to_string());
         }
-        if let (Some(keys), Some(kmap)) = (&self.keys, key_to_dense_id) {
+        if let (Some(keys), Some(lookup_fn)) = (&self.keys, lookup) {
             let mut aligned = vec![0.0f32; domain_node_count * d];
             for (row_idx, key) in keys.iter().enumerate() {
-                let dense_id = if let Some(&id) = kmap.get(key) {
+                let dense_id = if let Some(id) = lookup_fn(key) {
                     id as usize
                 } else if let Ok(parsed_id) = key.parse::<usize>() {
                     parsed_id

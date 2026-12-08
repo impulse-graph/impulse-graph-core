@@ -6,6 +6,7 @@ pub mod diff;
 pub mod disassemble;
 pub mod docgen;
 pub mod export;
+pub mod external_sort;
 pub mod generate;
 pub mod index;
 pub mod inspect;
