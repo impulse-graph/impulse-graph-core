@@ -2178,6 +2178,194 @@ static void test_memory_planner_183_tight_and_sound() {
     std::printf("test_memory_planner_183_tight_and_sound: PASS\n");
 }
 
+static void test_impscm_spmv_dag_and_fixpoint() {
+    const std::string dag_path = v11_tmp_path("v12_impscm_spmv_dag.imps");
+    const std::string bip_path = v11_tmp_path("v12_impscm_spmv_bip.imps");
+    const std::string cyc_path = v11_tmp_path("v12_impscm_spmv_cyc.imps");
+
+    // 1. Weighted 5-node CSR-only DAG:
+    //    0->1 (2.0), 0->2 (10.0), 1->2 (3.0), 1->4 (1.0), 2->3 (4.0), 3->4 (5.0)
+    {
+        impulse_writer_t* w = impulse_writer_create(dag_path.c_str(), 0);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, 0, "Node") == 0);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 5) == 0);
+        const uint32_t row_off[6] = {0, 2, 4, 5, 6, 6};
+        const uint32_t col_tgt[6] = {1, 2, 2, 4, 3, 4};
+        CHECK(impulse_writer_add_relation(w, 0, 0, 1, 5, 6, 0,
+                                          row_off, sizeof(row_off),
+                                          col_tgt, sizeof(col_tgt)) == 0);
+        CHECK(impulse_writer_set_metadata(w, "relation.0.name", "NEXT") == 0);
+        const double weights[6] = {2.0, 10.0, 3.0, 1.0, 4.0, 5.0};
+        CHECK(impulse_writer_add_attribute(w, 0, "w", 7, 1, weights, sizeof(weights), nullptr, 0) == IMPULSE_OK);
+        CHECK(impulse_writer_finalize(w) == 0);
+        impulse_writer_destroy(w);
+    }
+
+    // 2. Bipartite snapshot (User -> Group) for non-endo DOMAIN_MISMATCH check
+    {
+        impulse_writer_t* w = impulse_writer_create(bip_path.c_str(), 0);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, 0, "User") == 0);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 2) == 0);
+        CHECK(impulse_writer_add_domain(w, 1, 0, "Group") == 0);
+        CHECK(impulse_writer_set_domain_node_count(w, 1, 2) == 0);
+        const uint32_t row_off[3] = {0, 1, 1};
+        const uint32_t col_tgt[1] = {0};
+        CHECK(impulse_writer_add_relation(w, 0, 1, 1, 2, 1, 0,
+                                          row_off, sizeof(row_off),
+                                          col_tgt, sizeof(col_tgt)) == 0);
+        CHECK(impulse_writer_set_metadata(w, "relation.0.name", "MEMBER_OF") == 0);
+        CHECK(impulse_writer_finalize(w) == 0);
+        impulse_writer_destroy(w);
+    }
+
+    // 3. Cyclic snapshot (0 -> 1 -> 2 -> 1) for runtime DAG back-edge trap
+    {
+        impulse_writer_t* w = impulse_writer_create(cyc_path.c_str(), 0);
+        CHECK(w != nullptr);
+        CHECK(impulse_writer_add_domain(w, 0, 0, "Node") == 0);
+        CHECK(impulse_writer_set_domain_node_count(w, 0, 3) == 0);
+        const uint32_t row_off[4] = {0, 1, 2, 3};
+        const uint32_t col_tgt[3] = {1, 2, 1};
+        CHECK(impulse_writer_add_relation(w, 0, 0, 1, 3, 3, 0,
+                                          row_off, sizeof(row_off),
+                                          col_tgt, sizeof(col_tgt)) == 0);
+        CHECK(impulse_writer_set_metadata(w, "relation.0.name", "NEXT") == 0);
+        CHECK(impulse_writer_finalize(w) == 0);
+        impulse_writer_destroy(w);
+    }
+
+    impulse_status_t open_st = IMPULSE_OK;
+    impulse_snapshot_t* dag_snap = impulse_snapshot_open(dag_path.c_str(), &open_st);
+    CHECK(dag_snap != nullptr && open_st == IMPULSE_OK);
+    impulse_snapshot_t* bip_snap = impulse_snapshot_open(bip_path.c_str(), &open_st);
+    CHECK(bip_snap != nullptr && open_st == IMPULSE_OK);
+    impulse_snapshot_t* cyc_snap = impulse_snapshot_open(cyc_path.c_str(), &open_st);
+    CHECK(cyc_snap != nullptr && open_st == IMPULSE_OK);
+
+    alignas(128) std::vector<uint8_t> scratch_buf(256u * 1024u);
+    impulse_vm_workspace_t* ws = nullptr;
+    CHECK(impulse_workspace_init(scratch_buf.data(), scratch_buf.size(), &ws) == IMPULSE_VM_OK);
+
+    auto compile_and_exec = [&](impulse_snapshot_t* s, const char* src, impulse_vm_status_t expected_vm_st) {
+        uint8_t* impb = nullptr;
+        size_t impb_len = 0;
+        char err[512] = {};
+        int rc = impulse_compile_impscm(src, s, 1, &impb, &impb_len, err, sizeof(err));
+        if (rc != 0) {
+            std::fprintf(stderr, "Unexpected compile error: %s\n", err);
+        }
+        CHECK(rc == 0 && impb != nullptr && impb_len > 0);
+        impulse_vm_memory_plan_t plan{};
+        CHECK(impulse_vm_plan_memory(impb, impb_len, s, 1, &plan) == IMPULSE_VM_OK);
+        CHECK(plan.guaranteed_scratch_bytes <= scratch_buf.size());
+        impulse_vm_status_t st = impulse_vm_execute(impb, impb_len, s, nullptr, ws, nullptr, 0, nullptr);
+        CHECK(st == expected_vm_st);
+        impulse_vm_free_bytes(impb);
+    };
+
+    // Positive 1: fwd_min_plus_dag (weighted)
+    compile_and_exec(dag_snap,
+        "(query (let ([init (spmv :fwd :min-plus \"NEXT\" (seed \"Node\" 0) 0.0 :edge-attr \"w\")] "
+        "             [dist (spmv :fwd :min-plus \"NEXT\" (domain-all \"Node\") init :edge-attr \"w\" :dag)]) "
+        "         (collect :vec \"dist\" dist)))",
+        IMPULSE_VM_OK);
+    {
+        impulse_vm_output_view_t ov{};
+        CHECK(impulse_vm_get_output(ws, 0, &ov) == 1);
+        CHECK(ov.length == 5u && ov.f64_data != nullptr);
+        CHECK(ov.valid_bits != nullptr && (ov.valid_bits[0] & 1ULL) == 0ULL);
+        CHECK(std::fabs(ov.f64_data[1] - 2.0) < 1e-12);
+        CHECK(std::fabs(ov.f64_data[2] - 5.0) < 1e-12);
+        CHECK(std::fabs(ov.f64_data[3] - 9.0) < 1e-12);
+        CHECK(std::fabs(ov.f64_data[4] - 3.0) < 1e-12);
+    }
+
+    // Positive 2: rev_min_plus_dag (CSR-only snapshot, zero CSC)
+    compile_and_exec(dag_snap,
+        "(query (let ([init (spmv :fwd :min-plus \"NEXT\" (seed \"Node\" 3) 0.0 :edge-attr \"w\")] "
+        "             [dist (spmv :rev :min-plus \"NEXT\" (domain-all \"Node\") init :edge-attr \"w\" :dag)]) "
+        "         (collect :vec \"dist\" dist)))",
+        IMPULSE_VM_OK);
+    {
+        impulse_vm_output_view_t ov{};
+        CHECK(impulse_vm_get_output(ws, 0, &ov) == 1);
+        CHECK(ov.length == 5u && ov.f64_data != nullptr);
+        CHECK(std::fabs(ov.f64_data[4] - 5.0) < 1e-12);
+        CHECK(std::fabs(ov.f64_data[3] - 10.0) < 1e-12);
+        CHECK(std::fabs(ov.f64_data[2] - 14.0) < 1e-12);
+        CHECK(std::fabs(ov.f64_data[1] - 6.0) < 1e-12);
+        CHECK(std::fabs(ov.f64_data[0] - 8.0) < 1e-12);
+    }
+
+    // Positive 3: fwd_max_plus_dag (critical path)
+    compile_and_exec(dag_snap,
+        "(query (let ([dist (spmv :fwd :max-plus \"NEXT\" (seed \"Node\" 0) 0.0 :edge-attr \"w\" :dag)]) "
+        "         (collect :vec \"dist\" dist)))",
+        IMPULSE_VM_OK);
+    {
+        impulse_vm_output_view_t ov{};
+        CHECK(impulse_vm_get_output(ws, 0, &ov) == 1);
+        CHECK(ov.length == 5u && ov.f64_data != nullptr);
+        CHECK(std::fabs(ov.f64_data[4] - 19.0) < 1e-12);
+    }
+
+    // Positive 4: :accum preserves SSA immutability of base vector
+    compile_and_exec(dag_snap,
+        "(query (let ([base (vec-fill \"Node\" f64 100.0)] "
+        "             [acc  (spmv :fwd :plus-times \"NEXT\" (seed \"Node\" 0) 1.0 :edge-attr \"w\" :accum base)]) "
+        "         (collect :vec \"base\" base) (collect :vec \"acc\" acc)))",
+        IMPULSE_VM_OK);
+    {
+        impulse_vm_output_view_t b_ov{}, a_ov{};
+        CHECK(impulse_vm_get_output(ws, 0, &b_ov) == 1);
+        CHECK(impulse_vm_get_output(ws, 1, &a_ov) == 1);
+        CHECK(std::fabs(b_ov.f64_data[1] - 100.0) < 1e-12);
+        CHECK(std::fabs(a_ov.f64_data[1] - 102.0) < 1e-12);
+        CHECK(std::fabs(a_ov.f64_data[2] - 110.0) < 1e-12);
+    }
+
+    // Negative runtime: back-edge traps with IMPULSE_VM_ERR_INVALID_OPERAND
+    compile_and_exec(cyc_snap,
+        "(query (collect :vec \"dist\" (spmv :fwd :max-plus \"NEXT\" (seed \"Node\" 0) 0.0 :dag)))",
+        IMPULSE_VM_ERR_INVALID_OPERAND);
+
+    // Negative compile rejections
+    auto expect_compile_err = [&](impulse_snapshot_t* s, const char* src, const char* substr) {
+        uint8_t* impb = nullptr;
+        size_t impb_len = 0;
+        char err[512] = {};
+        int rc = impulse_compile_impscm(src, s, 1, &impb, &impb_len, err, sizeof(err));
+        CHECK(rc != 0);
+        CHECK(std::strstr(err, substr) != nullptr);
+        if (impb) impulse_vm_free_bytes(impb);
+    };
+    expect_compile_err(bip_snap,
+        "(query (collect :vec \"o\" (spmv :fwd :min-plus \"MEMBER_OF\" (seed \"User\" 0) 0.0 :dag)))",
+        "DOMAIN_MISMATCH");
+    expect_compile_err(dag_snap,
+        "(query (collect :vec \"o\" (spmv :rev :max-plus \"NEXT\" (seed \"Node\" 0) 0.0 :dag)))",
+        "PARSE_ERROR");
+    expect_compile_err(dag_snap,
+        "(query (let ([v (vec-fill \"Node\" f64 0.0)]) (collect :vec \"o\" (spmv :fwd :min-plus \"NEXT\" (seed \"Node\" 0) v :accum v :dag))))",
+        "PARSE_ERROR");
+    expect_compile_err(dag_snap,
+        "(query (collect :vec \"o\" (spmv :fwd :min-plus \"NEXT\" (seed \"Node\" 0) 0.0 :fixpoint :dag)))",
+        "PARSE_ERROR");
+    expect_compile_err(dag_snap,
+        "(query (collect :vec \"o\" (spmv :fwd :max-plus \"NEXT\" (seed \"Node\" 0) 0 :dag)))",
+        "TYPE_MISMATCH");
+
+    impulse_snapshot_close(dag_snap);
+    impulse_snapshot_close(bip_snap);
+    impulse_snapshot_close(cyc_snap);
+    std::remove(dag_path.c_str());
+    std::remove(bip_path.c_str());
+    std::remove(cyc_path.c_str());
+    std::printf("test_impscm_spmv_dag_and_fixpoint: PASS\n");
+}
+
 int main() {
     test_xxh3_known_answers();
     test_workspace_guards_and_zero_malloc();
@@ -2197,6 +2385,7 @@ int main() {
     test_csc_edge_id_perm_and_spmv_pool_reuse();
     test_swe_sweep_spmv_fixpoint_dag_compact_and_spill();
     test_memory_planner_183_tight_and_sound();
+    test_impscm_spmv_dag_and_fixpoint();
     std::printf("test_vm: ALL PASSED\n");
     return 0;
 }
