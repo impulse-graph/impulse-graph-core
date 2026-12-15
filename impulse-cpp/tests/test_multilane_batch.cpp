@@ -159,8 +159,97 @@ static void test_boundary_129_lanes_three_chunks() {
     std::printf("[PASS] test_boundary_129_lanes_three_chunks\n");
 }
 
+static void test_subop9_fixpoint_islanding_and_heterogeneous_seeds_and_errors() {
+    // 4-node undirected chain 0 --(e0)-- 1 --(e1)-- 2 --(e2)-- 3 (with CSC + csc_edge_id)
+    const uint32_t csr_ro[5] = {0u, 1u, 2u, 3u, 3u};
+    const uint32_t csr_ct[3] = {1u, 2u, 3u};
+    const uint32_t csc_ro[5] = {0u, 0u, 1u, 2u, 3u};
+    const uint32_t csc_cs[3] = {0u, 1u, 2u};
+    const uint32_t csc_eid[3] = {0u, 1u, 2u};
+
+    VmRelView rel{};
+    rel.rel_id = 0u;
+    rel.src_dom = 0u;
+    rel.tgt_dom = 0u;
+    rel.edge_idx_width = 4u;
+    rel.node_id_width = 4u;
+    rel.src_node_width = 4u;
+    rel.tgt_node_width = 4u;
+    rel.has_csr = true;
+    rel.has_csc = true;
+    rel.csr_row_off_raw = reinterpret_cast<const uint8_t*>(csr_ro);
+    rel.csr_col_idx_raw = reinterpret_cast<const uint8_t*>(csr_ct);
+    rel.csc_row_off_raw = reinterpret_cast<const uint8_t*>(csc_ro);
+    rel.csc_col_idx_raw = reinterpret_cast<const uint8_t*>(csc_cs);
+    rel.csc_edge_id_raw = reinterpret_cast<const uint8_t*>(csc_eid);
+    rel.row_off_len = 5u;
+    rel.csc_row_off_len = 5u;
+    rel.col_tgt_len = 3u;
+
+    uint64_t dom_cards[1] = {4ULL};
+    VmSnapshotView snap{};
+    snap.domain_count = 1u;
+    snap.domain_cards = dom_cards;
+    snap.relation_count = 1u;
+    snap.relations = &rel;
+
+    // 1. Subop 9 (both_fixpoint_star_masked) across 70 lanes (2 chunks: 64 + 6):
+    //    50 positive lanes: lanes 0..39 enable candidate edge e2 (reaching node 3); lanes 40..49 don't
+    //    20 negative lanes: trip e1 (isolating {0,1} from {2,3})
+    std::vector<CounterfactualLaneSpec> lanes(70u);
+    for (uint32_t i = 0; i < 50u; ++i) {
+        lanes[i].polarity = CounterfactualPolarity::POSITIVE;
+        if (i < 40u) lanes[i].edge_ids = {2ULL};
+    }
+    for (uint32_t i = 50u; i < 70u; ++i) {
+        lanes[i].polarity = CounterfactualPolarity::NEGATIVE;
+        lanes[i].edge_ids = {1ULL};
+    }
+    MultiLaneBatchResult res{};
+    CHECK(execute_multilane_counterfactual_batch(snap, 0u, /*walk_subop=*/9u, {0ULL}, lanes, &res) == IMPULSE_VM_OK);
+    CHECK(res.lane_count == 70u && res.word_count == 2u);
+    CHECK(res.positive_count_for(0ULL) == 50u && res.negative_count_for(0ULL) == 20u);
+    CHECK(res.positive_count_for(1ULL) == 50u && res.negative_count_for(1ULL) == 20u);
+    CHECK(res.positive_count_for(2ULL) == 50u && res.negative_count_for(2ULL) == 0u); // e1 tripped in all 20 neg lanes
+    CHECK(res.positive_count_for(3ULL) == 40u && res.negative_count_for(3ULL) == 0u); // e2 enabled in 40 pos lanes
+
+    // 2. Heterogeneous per-lane seeds across N = 65 lanes (even lanes start at 0, odd lanes start at 2)
+    std::vector<CounterfactualLaneSpec> het(65u);
+    for (uint32_t i = 0; i < 65u; ++i) {
+        het[i].polarity = CounterfactualPolarity::BASELINE;
+        het[i].seed_nodes = {(i & 1u) == 0u ? 0ULL : 2ULL};
+    }
+    MultiLaneBatchResult hres{};
+    CHECK(execute_multilane_counterfactual_batch(snap, 0u, 7u, {}, het, &hres) == IMPULSE_VM_OK);
+    CHECK(hres.lane_count == 65u && hres.word_count == 2u);
+    CHECK(hres.total_count_for(1ULL) == 33u); // even lanes 0,2,...,64 -> 33 lanes reach 1
+    CHECK(hres.total_count_for(3ULL) == 32u); // odd lanes 1,3,...,63 -> 32 lanes reach 3
+    CHECK(hres.is_reached_in_lane(1ULL, 64u));
+
+    // 3. Boundary lane counts: N = 0, 1, 64, 128
+    for (uint32_t n_b : {0u, 1u, 64u, 128u}) {
+        std::vector<CounterfactualLaneSpec> bl(n_b);
+        MultiLaneBatchResult bres{};
+        CHECK(execute_multilane_counterfactual_batch(snap, 0u, 7u, {0ULL}, bl, &bres) == IMPULSE_VM_OK);
+        CHECK(bres.lane_count == n_b);
+        CHECK(bres.word_count == (n_b == 0u ? 0u : (n_b + 63u) / 64u));
+        CHECK(bres.total_count_for(1ULL) == n_b);
+    }
+
+    // 4. Negative error paths
+    CounterfactualLaneSpec bad_edge{};
+    bad_edge.polarity = CounterfactualPolarity::NEGATIVE;
+    bad_edge.edge_ids = {99ULL};
+    CHECK(execute_multilane_counterfactual_batch(snap, 0u, 7u, {0ULL}, {bad_edge}, &res) == IMPULSE_VM_ERR_OUT_OF_BOUNDS);
+    CHECK(execute_multilane_counterfactual_batch(snap, 0u, 7u, {99ULL}, {CounterfactualLaneSpec{}}, &res) == IMPULSE_VM_ERR_OUT_OF_BOUNDS);
+    CHECK(execute_multilane_counterfactual_batch(snap, 0u, 5u, {0ULL}, {CounterfactualLaneSpec{}}, &res) == IMPULSE_VM_ERR_INVALID_OPERAND);
+    CHECK(execute_multilane_counterfactual_batch(snap, 9u, 7u, {0ULL}, {CounterfactualLaneSpec{}}, &res) == IMPULSE_VM_ERR_OUT_OF_BOUNDS);
+    std::printf("[PASS] test_subop9_fixpoint_islanding_and_heterogeneous_seeds_and_errors\n");
+}
+
 int main() {
     test_asymmetric_75_pos_40_neg_115_lanes();
     test_boundary_129_lanes_three_chunks();
+    test_subop9_fixpoint_islanding_and_heterogeneous_seeds_and_errors();
     return 0;
 }
