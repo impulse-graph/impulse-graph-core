@@ -162,6 +162,12 @@ class DomainView:
     def from_keys(self, keys: List[str]) -> "Traversal":
         return self.from_nodes([self.to_dense_id(k) for k in keys])
 
+    def multi_lane(self) -> "MultiLaneTraversal":
+        """Start a bit-sliced multi-lane SIMD traversal (up to 64 concurrent scenarios per pass)."""
+        from .traversal import MultiLaneTraversal
+
+        return MultiLaneTraversal(self._snapshot, self)
+
 
 class Snapshot:
     """
@@ -698,6 +704,66 @@ class Writer:
     def set_domain_node_count(self, domain_index: int, node_count: int):
         self._native.set_domain_node_count(domain_index, node_count)
 
+    def set_domain_key_attr(self, domain_index: int, key_attr_index: int):
+        self._native.set_domain_key_attr(domain_index, key_attr_index)
+
+    def add_domain_attribute(
+        self,
+        domain_index: int,
+        name: str,
+        type_code: int,
+        dimension: int,
+        data: Union[bytes, bytearray, np.ndarray],
+        offsets: Optional[Union[bytes, bytearray, np.ndarray]] = None,
+    ):
+        data_bytes = data.tobytes() if isinstance(data, np.ndarray) else data
+        offsets_bytes = offsets.tobytes() if isinstance(offsets, np.ndarray) else offsets
+        self._native.add_domain_attribute(
+            domain_index, name, type_code, dimension, data_bytes, offsets_bytes
+        )
+
+    def add_domain_string_keys(
+        self,
+        domain_index: int,
+        keys: List[str],
+        attr_name: str = "key",
+        key_attr_index: int = 0,
+    ):
+        """
+        Store a domain's string key catalog (UTF-8 SoA + uint32 offsets) and a sorted
+        permutation index (IMP_INDEX_SORTED_PERMUTATION) so snap.domain(...).from_key()
+        and .to_key_list() operate zero-copy in O(log N).
+        """
+        encoded = [k.encode("utf-8") for k in keys]
+        offsets = np.empty(len(encoded) + 1, dtype=np.uint32)
+        pos = 0
+        for i, b in enumerate(encoded):
+            offsets[i] = pos
+            pos += len(b)
+        offsets[len(encoded)] = pos
+        blob = b"".join(encoded)
+
+        self.set_domain_node_count(domain_index, len(encoded))
+        # type_code 0x0B = UTF8_STRING
+        self.add_domain_attribute(
+            domain_index, attr_name, 0x0B, 1, blob, offsets
+        )
+        self.set_domain_key_attr(domain_index, key_attr_index)
+
+        # Build IMP_INDEX_SORTED_PERMUTATION (index_type=1) sorted lexicographically by UTF-8 bytes
+        perm = np.array(
+            sorted(range(len(encoded)), key=lambda i: encoded[i]),
+            dtype=np.uint32,
+        )
+        self.add_index(
+            domain_id=domain_index,
+            relation_id=0xFFFF,
+            attribute_index=key_attr_index,
+            index_type=1,
+            index_name=f"{attr_name}_sorted_perm",
+            index_data=perm.tobytes(),
+        )
+
     def add_domain_attribute_decimal64(
         self,
         domain_index: int,
@@ -744,6 +810,45 @@ class Writer:
             list(row_offsets),
             list(col_indices),
         )
+
+    def add_relation_ex(
+        self,
+        src_domain_id: int,
+        tgt_domain_id: int,
+        encoding_type: int,
+        node_count: int,
+        edge_count: int,
+        section_features: int,
+        csr_row_offsets: Union[List[int], np.ndarray],
+        csr_col_indices: Union[List[int], np.ndarray],
+        csc_row_offsets: Optional[Union[List[int], np.ndarray]] = None,
+        csc_col_indices: Optional[Union[List[int], np.ndarray]] = None,
+        name: str = "",
+    ) -> int:
+        if isinstance(csr_row_offsets, np.ndarray):
+            csr_row_offsets = csr_row_offsets.astype(np.uint32).tolist()
+        if isinstance(csr_col_indices, np.ndarray):
+            csr_col_indices = csr_col_indices.astype(np.uint32).tolist()
+        if isinstance(csc_row_offsets, np.ndarray):
+            csc_row_offsets = csc_row_offsets.astype(np.uint32).tolist()
+        if isinstance(csc_col_indices, np.ndarray):
+            csc_col_indices = csc_col_indices.astype(np.uint32).tolist()
+        return self._native.add_relation_ex(
+            src_domain_id,
+            tgt_domain_id,
+            encoding_type,
+            node_count,
+            edge_count,
+            section_features,
+            list(csr_row_offsets),
+            list(csr_col_indices),
+            list(csc_row_offsets) if csc_row_offsets is not None else None,
+            list(csc_col_indices) if csc_col_indices is not None else None,
+            name,
+        )
+
+    def set_relation_name(self, relation_index: int, name: str):
+        self._native.set_relation_name(relation_index, name)
 
     def add_attribute(
         self,
@@ -804,30 +909,275 @@ class Writer:
     def finalize(self):
         self._native.finalize()
 
+    @staticmethod
+    def _build_csr_csc(
+        src_ids: np.ndarray,
+        dst_ids: np.ndarray,
+        n_src: int,
+        n_tgt: int,
+        include_csc: bool = True,
+    ):
+        src_arr = np.asarray(src_ids, dtype=np.int64)
+        dst_arr = np.asarray(dst_ids, dtype=np.int64)
+        n_edges = len(src_arr)
+
+        if n_edges > 0:
+            order = np.lexsort((dst_arr, src_arr))
+            src_s = src_arr[order]
+            dst_s = dst_arr[order]
+            counts = np.bincount(src_s, minlength=n_src)
+        else:
+            dst_s = np.empty(0, dtype=np.int64)
+            counts = np.zeros(n_src, dtype=np.int64)
+
+        csr_ro = np.zeros(n_src + 1, dtype=np.uint32)
+        csr_ro[1:] = np.cumsum(counts, dtype=np.uint32)
+        csr_ci = dst_s.astype(np.uint32)
+
+        if not include_csc:
+            return csr_ro, csr_ci, None, None
+
+        if n_edges > 0:
+            rev_order = np.lexsort((src_arr, dst_arr))
+            dst_r = dst_arr[rev_order]
+            src_r = src_arr[rev_order]
+            rev_counts = np.bincount(dst_r, minlength=n_tgt)
+        else:
+            src_r = np.empty(0, dtype=np.int64)
+            rev_counts = np.zeros(n_tgt, dtype=np.int64)
+
+        csc_ro = np.zeros(n_tgt + 1, dtype=np.uint32)
+        csc_ro[1:] = np.cumsum(rev_counts, dtype=np.uint32)
+        csc_ci = src_r.astype(np.uint32)
+        return csr_ro, csr_ci, csc_ro, csc_ci
+
     @classmethod
-    def from_scipy(cls, output_path: str, matrix, domain_name: str = "Node", key_type: int = 4):
+    def from_hetero_edgelists(
+        cls,
+        output_path: str,
+        edges: Dict[tuple, object],
+        node_keys: Optional[Dict[str, List[str]]] = None,
+        include_csc: bool = True,
+    ) -> Dict[str, Dict[str, int]]:
+        """
+        Compile a heterogeneous multi-domain knowledge graph into a single .imps snapshot
+        with per-domain string key indexes and named CSR (+ optional CSC) relations.
+
+        Args:
+            output_path: Destination .imps file path.
+            edges: Mapping of ``(src_domain, rel_name, tgt_domain)`` to either:
+                   - an iterable of ``(src_key, tgt_key)`` pairs,
+                   - a 2-tuple of equal-length sequences ``(src_keys, tgt_keys)``, or
+                   - a Pandas/Polars DataFrame with 2 columns (or ``src``/``dst``).
+            node_keys: Optional explicit ordered list of string keys per domain name.
+            include_csc: If True (default), also builds 128B-aligned reverse CSC arrays
+                         so ``.in_(rel_name)`` works natively.
+
+        Returns:
+            Mapping ``{domain_name: {key_str: dense_id}}`` for convenience.
+        """
+        parsed_edges: List[tuple] = []
+        domain_order: List[str] = []
+        domain_key_sets: Dict[str, set] = {}
+
+        def _register_dom(dname: str):
+            if dname not in domain_key_sets:
+                domain_order.append(dname)
+                domain_key_sets[dname] = set()
+
+        if node_keys:
+            for dname, klist in node_keys.items():
+                _register_dom(dname)
+                domain_key_sets[dname].update(str(k) for k in klist)
+
+        for triple, payload in edges.items():
+            if not isinstance(triple, tuple) or len(triple) != 3:
+                raise ValueError(
+                    f"Edge dict key must be (src_domain, rel_name, tgt_domain); got {triple!r}"
+                )
+            src_dom, rel_name, tgt_dom = triple
+            _register_dom(src_dom)
+            _register_dom(tgt_dom)
+
+            if hasattr(payload, "to_pandas"):
+                payload = payload.to_pandas()
+            if hasattr(payload, "columns"):
+                cols = list(payload.columns)
+                sc = "src" if "src" in cols else cols[0]
+                tc = "dst" if "dst" in cols else ("tgt" if "tgt" in cols else cols[1])
+                srcs = [str(x) for x in payload[sc].tolist()]
+                tgts = [str(x) for x in payload[tc].tolist()]
+            elif (
+                isinstance(payload, tuple)
+                and len(payload) == 2
+                and not isinstance(payload[0], (str, bytes, int))
+            ):
+                srcs = [str(x) for x in payload[0]]
+                tgts = [str(x) for x in payload[1]]
+            else:
+                pairs = list(payload)
+                srcs = [str(u) for u, _ in pairs]
+                tgts = [str(v) for _, v in pairs]
+
+            domain_key_sets[src_dom].update(srcs)
+            domain_key_sets[tgt_dom].update(tgts)
+            parsed_edges.append((src_dom, rel_name, tgt_dom, srcs, tgts))
+
+        dom_name_to_id: Dict[str, int] = {d: i for i, d in enumerate(domain_order)}
+        dom_key_lists: Dict[str, List[str]] = {}
+        dom_key_maps: Dict[str, Dict[str, int]] = {}
+        for d in domain_order:
+            if node_keys and d in node_keys:
+                base = [str(k) for k in node_keys[d]]
+                seen = set(base)
+                extra = sorted(domain_key_sets[d] - seen)
+                ordered = base + extra
+            else:
+                ordered = sorted(domain_key_sets[d])
+            dom_key_lists[d] = ordered
+            dom_key_maps[d] = {k: i for i, k in enumerate(ordered)}
+
+        with cls(output_path) as writer:
+            for d in domain_order:
+                did = dom_name_to_id[d]
+                writer.add_domain(did, 1, d)
+                writer.add_domain_string_keys(did, dom_key_lists[d])
+
+            for src_dom, rel_name, tgt_dom, srcs, tgts in parsed_edges:
+                sid = dom_name_to_id[src_dom]
+                tid = dom_name_to_id[tgt_dom]
+                smap = dom_key_maps[src_dom]
+                tmap = dom_key_maps[tgt_dom]
+                s_arr = np.fromiter((smap[k] for k in srcs), dtype=np.int64, count=len(srcs))
+                t_arr = np.fromiter((tmap[k] for k in tgts), dtype=np.int64, count=len(tgts))
+                n_src = len(dom_key_lists[src_dom])
+                n_tgt = len(dom_key_lists[tgt_dom])
+                csr_ro, csr_ci, csc_ro, csc_ci = cls._build_csr_csc(
+                    s_arr, t_arr, n_src, n_tgt, include_csc=include_csc
+                )
+                writer.add_relation_ex(
+                    src_domain_id=sid,
+                    tgt_domain_id=tid,
+                    encoding_type=0,
+                    node_count=n_src,
+                    edge_count=len(s_arr),
+                    section_features=0,
+                    csr_row_offsets=csr_ro,
+                    csr_col_indices=csr_ci,
+                    csc_row_offsets=csc_ro,
+                    csc_col_indices=csc_ci,
+                    name=rel_name,
+                )
+            writer.finalize()
+
+        return dom_key_maps
+
+    @classmethod
+    def from_pyg_hetero(
+        cls,
+        output_path: str,
+        hetero_data,
+        node_keys: Optional[Dict[str, List[str]]] = None,
+        include_csc: bool = True,
+    ):
+        """
+        Compile a PyTorch Geometric ``HeteroData`` object directly into a multi-domain
+        ``.imps`` snapshot with named relations and optional reverse CSC arrays.
+        """
+        node_types = list(hetero_data.node_types)
+        dom_to_id = {nt: idx for idx, nt in enumerate(node_types)}
+        dom_counts: Dict[str, int] = {}
+        for nt in node_types:
+            store = hetero_data[nt]
+            if hasattr(store, "num_nodes") and store.num_nodes is not None:
+                dom_counts[nt] = int(store.num_nodes)
+            elif node_keys and nt in node_keys:
+                dom_counts[nt] = len(node_keys[nt])
+            else:
+                dom_counts[nt] = 0
+
+        # Ensure counts cover all edge_index endpoints
+        for et in hetero_data.edge_types:
+            src_nt, _, tgt_nt = et
+            ei = hetero_data[et].edge_index
+            arr = ei.cpu().numpy() if hasattr(ei, "cpu") else np.asarray(ei)
+            if arr.shape[1] > 0:
+                dom_counts[src_nt] = max(dom_counts[src_nt], int(arr[0].max()) + 1)
+                dom_counts[tgt_nt] = max(dom_counts[tgt_nt], int(arr[1].max()) + 1)
+
+        with cls(output_path) as writer:
+            for nt in node_types:
+                did = dom_to_id[nt]
+                has_keys = bool(node_keys and nt in node_keys)
+                writer.add_domain(did, 1 if has_keys else 4, nt)
+                if has_keys:
+                    writer.add_domain_string_keys(did, [str(k) for k in node_keys[nt]])
+                else:
+                    writer.set_domain_node_count(did, dom_counts[nt])
+
+            for et in hetero_data.edge_types:
+                src_nt, rel_name, tgt_nt = et
+                ei = hetero_data[et].edge_index
+                arr = ei.cpu().numpy() if hasattr(ei, "cpu") else np.asarray(ei)
+                csr_ro, csr_ci, csc_ro, csc_ci = cls._build_csr_csc(
+                    arr[0], arr[1], dom_counts[src_nt], dom_counts[tgt_nt], include_csc=include_csc
+                )
+                writer.add_relation_ex(
+                    src_domain_id=dom_to_id[src_nt],
+                    tgt_domain_id=dom_to_id[tgt_nt],
+                    encoding_type=0,
+                    node_count=dom_counts[src_nt],
+                    edge_count=int(arr.shape[1]),
+                    section_features=0,
+                    csr_row_offsets=csr_ro,
+                    csr_col_indices=csr_ci,
+                    csc_row_offsets=csc_ro,
+                    csc_col_indices=csc_ci,
+                    name=str(rel_name),
+                )
+            writer.finalize()
+
+    @classmethod
+    def from_scipy(
+        cls,
+        output_path: str,
+        matrix,
+        domain_name: str = "Node",
+        key_type: int = 4,
+        relation_name: str = "EDGE",
+        include_csc: bool = True,
+    ):
         """
         Convenience constructor: Compile a scipy.sparse.csr_matrix or csc_matrix into an .imps file.
         """
         import scipy.sparse as sp
 
-        if not sp.isspmatrix_csr(matrix):
-            matrix = matrix.tocsr()
+        csr = matrix if sp.isspmatrix_csr(matrix) else matrix.tocsr()
+        num_nodes = csr.shape[0]
+        num_edges = csr.nnz
 
-        num_nodes = matrix.shape[0]
-        num_edges = matrix.nnz
+        csc_ro = None
+        csc_ci = None
+        if include_csc:
+            csc = csr.tocsc()
+            csc_ro = csc.indptr
+            csc_ci = csc.indices
 
         with cls(output_path) as writer:
             writer.add_domain(0, key_type, domain_name)
-            writer.add_relation(
+            writer.set_domain_node_count(0, num_nodes)
+            writer.add_relation_ex(
                 src_domain_id=0,
                 tgt_domain_id=0,
                 encoding_type=0,
                 node_count=num_nodes,
                 edge_count=num_edges,
                 section_features=0,
-                row_offsets=matrix.indptr,
-                col_indices=matrix.indices,
+                csr_row_offsets=csr.indptr,
+                csr_col_indices=csr.indices,
+                csc_row_offsets=csc_ro,
+                csc_col_indices=csc_ci,
+                name=relation_name,
             )
             writer.finalize()
 
@@ -839,6 +1189,8 @@ class Writer:
         num_nodes: Optional[int] = None,
         domain_name: str = "Node",
         key_type: int = 4,
+        relation_name: str = "EDGE",
+        include_csc: bool = True,
     ):
         """
         Convenience constructor: Compile a PyTorch edge_index tensor (2, E) or torch.sparse_csr_tensor into an .imps file.
@@ -850,6 +1202,12 @@ class Writer:
             col = edge_index.col_indices().cpu().numpy().astype(np.uint32)
             n_nodes = num_nodes or edge_index.size(0)
             n_edges = col.shape[0]
+            if include_csc:
+                degrees = np.diff(crow)
+                src = np.repeat(np.arange(len(degrees), dtype=np.int64), degrees)
+                _, _, csc_ro, csc_ci = cls._build_csr_csc(src, col, n_nodes, n_nodes, include_csc=True)
+            else:
+                csc_ro, csc_ci = None, None
         else:
             if isinstance(edge_index, torch.Tensor):
                 ei = edge_index.cpu().numpy()
@@ -858,31 +1216,27 @@ class Writer:
 
             src = ei[0].astype(np.int64)
             dst = ei[1].astype(np.int64)
-            n_nodes = num_nodes or int(max(src.max(), dst.max()) + 1)
+            n_nodes = num_nodes or (int(max(src.max(), dst.max()) + 1) if len(src) > 0 else 0)
             n_edges = len(src)
-
-            # Sort edges by source node
-            sort_idx = np.argsort(src)
-            src_sorted = src[sort_idx]
-            dst_sorted = dst[sort_idx]
-
-            # Compute CSR offsets
-            counts = np.bincount(src_sorted, minlength=n_nodes)
-            crow = np.zeros(n_nodes + 1, dtype=np.uint32)
-            crow[1:] = np.cumsum(counts, dtype=np.uint32)
-            col = dst_sorted.astype(np.uint32)
+            crow, col, csc_ro, csc_ci = cls._build_csr_csc(
+                src, dst, n_nodes, n_nodes, include_csc=include_csc
+            )
 
         with cls(output_path) as writer:
             writer.add_domain(0, key_type, domain_name)
-            writer.add_relation(
+            writer.set_domain_node_count(0, n_nodes)
+            writer.add_relation_ex(
                 src_domain_id=0,
                 tgt_domain_id=0,
                 encoding_type=0,
                 node_count=n_nodes,
                 edge_count=n_edges,
                 section_features=0,
-                row_offsets=crow,
-                col_indices=col,
+                csr_row_offsets=crow,
+                csr_col_indices=col,
+                csc_row_offsets=csc_ro,
+                csc_col_indices=csc_ci,
+                name=relation_name,
             )
             writer.finalize()
 
@@ -895,6 +1249,8 @@ class Writer:
         tgt_col: str = "dst",
         domain_name: str = "Node",
         key_type: int = 1,  # STRING key
+        relation_name: str = "EDGE",
+        include_csc: bool = True,
     ):
         """
         Convenience constructor: Compile a Pandas/Polars DataFrame into an .imps file with automatic key mapping.
@@ -907,69 +1263,94 @@ class Writer:
         src_raw = pdf[src_col].values
         tgt_raw = pdf[tgt_col].values
 
-        # Unique key mapping
         unique_keys, inverse = np.unique(np.concatenate([src_raw, tgt_raw]), return_inverse=True)
         n_nodes = len(unique_keys)
         n_edges = len(src_raw)
 
         src_ids = inverse[:n_edges]
         dst_ids = inverse[n_edges:]
-
-        sort_idx = np.argsort(src_ids)
-        src_sorted = src_ids[sort_idx]
-        dst_sorted = dst_ids[sort_idx]
-
-        counts = np.bincount(src_sorted, minlength=n_nodes)
-        row_offsets = np.zeros(n_nodes + 1, dtype=np.uint32)
-        row_offsets[1:] = np.cumsum(counts, dtype=np.uint32)
-        col_indices = dst_sorted.astype(np.uint32)
+        row_offsets, col_indices, csc_ro, csc_ci = cls._build_csr_csc(
+            src_ids, dst_ids, n_nodes, n_nodes, include_csc=include_csc
+        )
 
         with cls(output_path) as writer:
             writer.add_domain(0, key_type, domain_name)
-            writer.add_relation(
+            if key_type == 1:
+                writer.add_domain_string_keys(0, [str(k) for k in unique_keys])
+            else:
+                writer.set_domain_node_count(0, n_nodes)
+            writer.add_relation_ex(
                 src_domain_id=0,
                 tgt_domain_id=0,
                 encoding_type=0,
                 node_count=n_nodes,
                 edge_count=n_edges,
                 section_features=0,
-                row_offsets=row_offsets,
-                col_indices=col_indices,
+                csr_row_offsets=row_offsets,
+                csr_col_indices=col_indices,
+                csc_row_offsets=csc_ro,
+                csc_col_indices=csc_ci,
+                name=relation_name,
             )
             writer.finalize()
 
     @classmethod
-    def from_networkx(cls, output_path: str, graph, domain_name: str = "Node"):
+    def from_networkx(
+        cls,
+        output_path: str,
+        graph,
+        domain_name: str = "Node",
+        relation_name: str = "EDGE",
+        include_csc: bool = True,
+    ):
         """
         Convenience constructor: Compile a NetworkX Graph / DiGraph into an .imps file.
+        Automatically indexes string node keys so ``.from_key()`` and ``.to_key_list()`` work.
         """
-        nodes = sorted(list(graph.nodes()))
+        nodes = sorted(list(graph.nodes()), key=lambda x: (str(type(x)), x))
         node_map = {n: i for i, n in enumerate(nodes)}
         n_nodes = len(nodes)
+        has_str_keys = n_nodes > 0 and all(isinstance(n, str) for n in nodes)
 
-        row_offsets = [0]
-        col_indices = []
+        src_list: List[int] = []
+        dst_list: List[int] = []
         for n in nodes:
-            nbrs = [node_map[nbr] for nbrbr in [graph.neighbors(n)] for nbr in sorted(nbrbr)]
-            col_indices.extend(nbrs)
-            row_offsets.append(len(col_indices))
+            u = node_map[n]
+            for nbr in graph.neighbors(n):
+                src_list.append(u)
+                dst_list.append(node_map[nbr])
+
+        row_offsets, col_indices, csc_ro, csc_ci = cls._build_csr_csc(
+            np.asarray(src_list, dtype=np.int64),
+            np.asarray(dst_list, dtype=np.int64),
+            n_nodes,
+            n_nodes,
+            include_csc=include_csc,
+        )
 
         with cls(output_path) as writer:
-            writer.add_domain(0, 4, domain_name)
-            writer.add_relation(
+            writer.add_domain(0, 1 if has_str_keys else 4, domain_name)
+            if has_str_keys:
+                writer.add_domain_string_keys(0, [str(n) for n in nodes])
+            else:
+                writer.set_domain_node_count(0, n_nodes)
+            writer.add_relation_ex(
                 src_domain_id=0,
                 tgt_domain_id=0,
                 encoding_type=0,
                 node_count=n_nodes,
-                edge_count=len(col_indices),
+                edge_count=len(src_list),
                 section_features=0,
-                row_offsets=np.array(row_offsets, dtype=np.uint32),
-                col_indices=np.array(col_indices, dtype=np.uint32),
+                csr_row_offsets=row_offsets,
+                csr_col_indices=col_indices,
+                csc_row_offsets=csc_ro,
+                csc_col_indices=csc_ci,
+                name=relation_name,
             )
             writer.finalize()
 
 
-from .traversal import Traversal  # noqa: E402
+from .traversal import MultiLaneTraversal, Traversal  # noqa: E402
 
 
 class CompiledProgram:
@@ -1122,5 +1503,6 @@ __all__ = [
     "DomainView",
     "Writer",
     "Traversal",
+    "MultiLaneTraversal",
     "vm",
 ]

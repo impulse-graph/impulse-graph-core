@@ -10,8 +10,8 @@ pub mod parquet_reader;
 #[command(
     name = "impulse-graph",
     author = "Impulse Graph Engine Contributors",
-    version = "0.10.0",
-    about = "Impulse Graph Engine Developer Utilities & Layout Optimizer Suite (Spec v0.10.0)",
+    version,
+    about = "Impulse Graph Engine Developer Utilities & Layout Optimizer Suite (Spec v0.11.0)",
     long_about = "Official CLI utility for inspecting, validating, compiling, optimizing, signing, comparing, exporting, and executing impulse scripts (.impscm) and binary snapshot files (.imps)."
 )]
 pub struct Cli {
@@ -97,6 +97,14 @@ pub enum Commands {
         /// Vamana ANN vector index specs (Domain.attr[:R=32][:L=64][:alpha=1.2][:metric=cosine|l2|dot][:quant=sq8|fp16|bq1|none])
         #[arg(long = "vector-index", value_name = "SPEC")]
         vector_index: Vec<String>,
+
+        /// Scratch directory for out-of-core external merge-sort temporary files (defaults to system temp dir)
+        #[arg(long = "scratch-dir", value_name = "PATH")]
+        scratch_dir: Option<PathBuf>,
+
+        /// Memory budget in MiB for in-memory edge sort chunks before spilling to disk (default: 512)
+        #[arg(long = "memory-budget-mb", value_name = "MB")]
+        memory_budget_mb: Option<usize>,
     },
 
     /// Empirical Vamana ANN vector indexing & two-stage quantized search benchmark harness
@@ -270,6 +278,14 @@ pub enum SnapshotCommands {
         /// Vamana ANN vector index specs (Domain.attr[:R=32][:L=64][:alpha=1.2][:metric=cosine|l2|dot][:quant=sq8|fp16|bq1|none])
         #[arg(long = "vector-index", value_name = "SPEC")]
         vector_index: Vec<String>,
+
+        /// Scratch directory for out-of-core external merge-sort temporary files (defaults to system temp dir)
+        #[arg(long = "scratch-dir", value_name = "PATH")]
+        scratch_dir: Option<PathBuf>,
+
+        /// Memory budget in MiB for in-memory edge sort chunks before spilling to disk (default: 512)
+        #[arg(long = "memory-budget-mb", value_name = "MB")]
+        memory_budget_mb: Option<usize>,
     },
 
     /// Attach external embedding files (.npy, .fvecs, .safetensors, .parquet, .jsonl, .csv) and optional Vamana ANN indices to an existing .imps snapshot
