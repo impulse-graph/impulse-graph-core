@@ -2244,9 +2244,12 @@ static void test_impscm_spmv_dag_and_fixpoint() {
     impulse_snapshot_t* cyc_snap = impulse_snapshot_open(cyc_path.c_str(), &open_st);
     CHECK(cyc_snap != nullptr && open_st == IMPULSE_OK);
 
-    alignas(128) std::vector<uint8_t> scratch_buf(256u * 1024u);
+    const size_t scratch_bytes = 256u * 1024u;
+    std::vector<uint8_t> scratch_raw(scratch_bytes + 128u);
+    void* scratch_ptr = reinterpret_cast<void*>(
+        (reinterpret_cast<uintptr_t>(scratch_raw.data()) + 127u) & ~static_cast<uintptr_t>(127u));
     impulse_vm_workspace_t* ws = nullptr;
-    CHECK(impulse_workspace_init(scratch_buf.data(), scratch_buf.size(), &ws) == IMPULSE_VM_OK);
+    CHECK(impulse_workspace_init(scratch_ptr, scratch_bytes, &ws) == IMPULSE_VM_OK);
 
     auto compile_and_exec = [&](impulse_snapshot_t* s, const char* src, impulse_vm_status_t expected_vm_st) {
         uint8_t* impb = nullptr;
@@ -2259,7 +2262,7 @@ static void test_impscm_spmv_dag_and_fixpoint() {
         CHECK(rc == 0 && impb != nullptr && impb_len > 0);
         impulse_vm_memory_plan_t plan{};
         CHECK(impulse_vm_plan_memory(impb, impb_len, s, 1, &plan) == IMPULSE_VM_OK);
-        CHECK(plan.guaranteed_scratch_bytes <= scratch_buf.size());
+        CHECK(plan.guaranteed_scratch_bytes <= scratch_bytes);
         impulse_vm_status_t st = impulse_vm_execute(impb, impb_len, s, nullptr, ws, nullptr, 0, nullptr);
         CHECK(st == expected_vm_st);
         impulse_vm_free_bytes(impb);
