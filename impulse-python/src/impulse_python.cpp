@@ -5,6 +5,7 @@
 #include "impulse_graph.h"
 #include "impulse_vm.h"
 #include "vm/impulse_vm_isa.hpp"
+#include "vm/impulse_bytecode_emitter.hpp"
 #include "vm/impulse_impscm.hpp"
 #include "impulse_cypher.hpp"
 #include "impulse_cel.h"
@@ -607,6 +608,45 @@ public:
         }
     }
 
+    void set_domain_key_attr(uint16_t domain_index, uint16_t key_attr_index) {
+        if (!writer_) throw std::runtime_error("Writer is destroyed");
+        impulse_status_t status = impulse_writer_set_domain_key_attr(writer_, domain_index, key_attr_index);
+        if (status != IMPULSE_OK) {
+            throw std::runtime_error("Failed to set domain key attr: " + std::string(impulse_get_last_error()));
+        }
+    }
+
+    void add_domain_attribute(
+        uint16_t domain_index,
+        const std::string& name,
+        uint8_t type_code,
+        uint32_t dimension,
+        py::object data,
+        py::object offsets = py::none()
+    ) {
+        if (!writer_) throw std::runtime_error("Writer is destroyed");
+        py::buffer_info data_info = py::buffer(data).request();
+        const void* data_ptr = data_info.ptr;
+        uint64_t data_bytes = static_cast<uint64_t>(data_info.size * data_info.itemsize);
+
+        const void* offsets_ptr = nullptr;
+        uint64_t offsets_bytes = 0;
+        py::buffer_info offsets_info;
+        if (!offsets.is_none()) {
+            offsets_info = py::buffer(offsets).request();
+            offsets_ptr = offsets_info.ptr;
+            offsets_bytes = static_cast<uint64_t>(offsets_info.size * offsets_info.itemsize);
+        }
+
+        impulse_status_t status = impulse_writer_add_domain_attribute(
+            writer_, domain_index, name.c_str(), type_code, dimension,
+            data_ptr, data_bytes, offsets_ptr, offsets_bytes
+        );
+        if (status != IMPULSE_OK) {
+            throw std::runtime_error("Failed to add domain attribute: " + std::string(impulse_get_last_error()));
+        }
+    }
+
     void add_relation(
         uint16_t src_domain_id,
         uint16_t tgt_domain_id,
@@ -626,6 +666,65 @@ public:
         );
         if (status != IMPULSE_OK) {
             throw std::runtime_error("Failed to add relation: " + std::string(impulse_get_last_error()));
+        }
+    }
+
+    uint16_t add_relation_ex(
+        uint16_t src_domain_id,
+        uint16_t tgt_domain_id,
+        uint8_t encoding_type,
+        uint64_t node_count,
+        uint64_t edge_count,
+        uint64_t section_features,
+        const std::vector<uint32_t>& csr_row_offsets,
+        const std::vector<uint32_t>& csr_col_indices,
+        py::object csc_row_offsets = py::none(),
+        py::object csc_col_indices = py::none(),
+        const std::string& name = ""
+    ) {
+        if (!writer_) throw std::runtime_error("Writer is destroyed");
+        std::vector<uint32_t> csc_ro;
+        std::vector<uint32_t> csc_ci;
+        const void* csc_ro_ptr = nullptr;
+        uint64_t csc_ro_bytes = 0;
+        const void* csc_ci_ptr = nullptr;
+        uint64_t csc_ci_bytes = 0;
+        if (!csc_row_offsets.is_none() && !csc_col_indices.is_none()) {
+            csc_ro = csc_row_offsets.cast<std::vector<uint32_t>>();
+            csc_ci = csc_col_indices.cast<std::vector<uint32_t>>();
+            csc_ro_ptr = csc_ro.data();
+            csc_ro_bytes = csc_ro.size() * sizeof(uint32_t);
+            csc_ci_ptr = csc_ci.data();
+            csc_ci_bytes = csc_ci.size() * sizeof(uint32_t);
+        }
+        impulse_status_t status = impulse_writer_add_relation_ex(
+            writer_, src_domain_id, tgt_domain_id, encoding_type,
+            4 /*node_id_width*/, 4 /*edge_index_width*/,
+            node_count, edge_count, section_features,
+            csr_row_offsets.data(), csr_row_offsets.size() * sizeof(uint32_t),
+            csr_col_indices.data(), csr_col_indices.size() * sizeof(uint32_t),
+            csc_ro_ptr, csc_ro_bytes,
+            csc_ci_ptr, csc_ci_bytes,
+            nullptr, 0, nullptr, 0, nullptr, 0, 0
+        );
+        if (status != IMPULSE_OK) {
+            throw std::runtime_error("Failed to add relation_ex: " + std::string(impulse_get_last_error()));
+        }
+        uint16_t rel_idx = relation_count_++;
+        if (!name.empty()) {
+            status = impulse_writer_set_relation_name(writer_, rel_idx, name.c_str());
+            if (status != IMPULSE_OK) {
+                throw std::runtime_error("Failed to set relation name: " + std::string(impulse_get_last_error()));
+            }
+        }
+        return rel_idx;
+    }
+
+    void set_relation_name(uint16_t relation_index, const std::string& name) {
+        if (!writer_) throw std::runtime_error("Writer is destroyed");
+        impulse_status_t status = impulse_writer_set_relation_name(writer_, relation_index, name.c_str());
+        if (status != IMPULSE_OK) {
+            throw std::runtime_error("Failed to set relation name: " + std::string(impulse_get_last_error()));
         }
     }
 
@@ -721,6 +820,7 @@ public:
 
 private:
     impulse_writer_t* writer_ = nullptr;
+    uint16_t relation_count_ = 0;
 };
 
 class PyVmWorkspace {
@@ -806,9 +906,13 @@ public:
 
         std::vector<impulse_vm_param_binding_t> bindings;
         std::vector<std::vector<uint64_t>> owned_u64_bufs;
+        std::vector<std::vector<int64_t>> owned_i64_bufs;
+        std::vector<std::vector<double>> owned_f64_bufs;
         std::vector<std::string> owned_str_bufs;
         bindings.reserve(bindings_list.size());
         owned_u64_bufs.reserve(bindings_list.size());
+        owned_i64_bufs.reserve(bindings_list.size());
+        owned_f64_bufs.reserve(bindings_list.size());
         owned_str_bufs.reserve(bindings_list.size());
 
         for (const auto& item : bindings_list) {
@@ -817,10 +921,20 @@ public:
             b.param_id = d["param_id"].cast<uint32_t>();
             b.kind = d["kind"].cast<uint32_t>();
             if (d.contains("domain_id")) b.domain_id = d["domain_id"].cast<uint16_t>();
-            if (b.kind == IMPULSE_VM_PARAM_FRONTIER_IDS) {
-                owned_u64_bufs.push_back(d["ids"].cast<std::vector<uint64_t>>());
+            if (b.kind == IMPULSE_VM_PARAM_FRONTIER_IDS || b.kind == IMPULSE_VM_PARAM_VEC_U64) {
+                const char* key = d.contains("values") ? "values" : "ids";
+                owned_u64_bufs.push_back(d[key].cast<std::vector<uint64_t>>());
                 b.count = static_cast<uint32_t>(owned_u64_bufs.back().size());
                 b.data_ptr = owned_u64_bufs.back().data();
+            } else if (b.kind == IMPULSE_VM_PARAM_VEC_I64) {
+                const char* key = d.contains("values") ? "values" : "ids";
+                owned_i64_bufs.push_back(d[key].cast<std::vector<int64_t>>());
+                b.count = static_cast<uint32_t>(owned_i64_bufs.back().size());
+                b.data_ptr = owned_i64_bufs.back().data();
+            } else if (b.kind == IMPULSE_VM_PARAM_VEC_F64) {
+                owned_f64_bufs.push_back(d["values"].cast<std::vector<double>>());
+                b.count = static_cast<uint32_t>(owned_f64_bufs.back().size());
+                b.data_ptr = owned_f64_bufs.back().data();
             } else if (b.kind == IMPULSE_VM_PARAM_SCALAR_STR) {
                 owned_str_bufs.push_back(d["str_val"].cast<std::string>());
                 b.count = static_cast<uint32_t>(owned_str_bufs.back().size());
@@ -1143,6 +1257,10 @@ PYBIND11_MODULE(_impulse_native, m) {
         .def("__exit__", [](PyImpulseWriter& self, py::object, py::object, py::object) { self.destroy(); })
         .def("add_domain", &PyImpulseWriter::add_domain, py::arg("domain_id"), py::arg("key_type"), py::arg("name"))
         .def("set_domain_node_count", &PyImpulseWriter::set_domain_node_count, py::arg("domain_index"), py::arg("node_count"))
+        .def("set_domain_key_attr", &PyImpulseWriter::set_domain_key_attr, py::arg("domain_index"), py::arg("key_attr_index"))
+        .def("add_domain_attribute", &PyImpulseWriter::add_domain_attribute,
+             py::arg("domain_index"), py::arg("name"), py::arg("type_code"),
+             py::arg("dimension"), py::arg("data"), py::arg("offsets") = py::none())
         .def("add_domain_attribute_decimal64", &PyImpulseWriter::add_domain_attribute_decimal64,
              py::arg("domain_index"), py::arg("name"), py::arg("type_code"),
              py::arg("dimension"), py::arg("precision"), py::arg("scale"), py::arg("data"))
@@ -1150,6 +1268,14 @@ PYBIND11_MODULE(_impulse_native, m) {
              py::arg("src_domain_id"), py::arg("tgt_domain_id"), py::arg("encoding_type"),
              py::arg("node_count"), py::arg("edge_count"), py::arg("section_features"),
              py::arg("row_offsets"), py::arg("col_indices"))
+        .def("add_relation_ex", &PyImpulseWriter::add_relation_ex,
+             py::arg("src_domain_id"), py::arg("tgt_domain_id"), py::arg("encoding_type"),
+             py::arg("node_count"), py::arg("edge_count"), py::arg("section_features"),
+             py::arg("csr_row_offsets"), py::arg("csr_col_indices"),
+             py::arg("csc_row_offsets") = py::none(), py::arg("csc_col_indices") = py::none(),
+             py::arg("name") = "")
+        .def("set_relation_name", &PyImpulseWriter::set_relation_name,
+             py::arg("relation_index"), py::arg("name"))
         .def("add_attribute", &PyImpulseWriter::add_attribute,
              py::arg("relation_index"), py::arg("name"), py::arg("type_code"),
              py::arg("dimension"), py::arg("data"), py::arg("offsets") = py::none())
@@ -1305,4 +1431,128 @@ PYBIND11_MODULE(_impulse_native, m) {
     }, py::arg("cypher"), py::arg("snapshot") = nullptr, py::arg("param_types") = py::dict(),
        py::arg("enable_optimizations") = true,
        "Lower openCypher (with DECIMAL64 literals, CAST, and typed $params) to ImpScheme v0.11 and compile to .impb");
+
+    m.def("compile_multilane", [](
+        uint16_t domain_id,
+        const std::string& mode,
+        const py::list& steps,
+        uint16_t min_quorum,
+        bool has_req_mask,
+        bool has_avoid_mask,
+        int extract_lane,
+        bool reduce_and
+    ) -> py::bytes {
+        using namespace impulse::vm;
+        impulse::compiler::VmProgramBuilder b;
+        // Parameter convention:
+        //   param 0: VEC_U64 seed node IDs (for "seeds" and "groups")
+        //   param 1: VEC_U64 lane IDs (for "groups" only)
+        //   param 2: SCALAR_U64 req_mask (if has_req_mask)
+        //   param 3: SCALAR_U64 avoid_mask (if has_avoid_mask)
+        //   param 4+: SCALAR_U64 masks for intermediate keep_mask/prune_mask steps
+        if (mode == "seeds") {
+            b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, 0, 0, 0, 0, 0, 2u /*U64*/);
+            b.emit_u16(Opcode::OP_LANE_INIT_SEEDS, subop::kLANE_INIT_SEEDS_AUTO_WIDTH, 0, 0, 0, 0, 0, domain_id, 0);
+        } else if (mode == "groups") {
+            b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, 0, 0, 0, 0, 0, 2u /*U64*/);
+            b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, 1, 0, 0, 0, 1, 2u /*U64*/);
+            b.emit_u16(Opcode::OP_LANE_INIT_GROUPS, subop::kLANE_INIT_GROUPS_GROUPS, 0, 0, 0, 1, 0, domain_id, 0);
+        } else {
+            throw std::invalid_argument("Unsupported multi-lane mode: " + mode);
+        }
+
+        uint8_t cur_f = 0;
+        for (const auto& item : steps) {
+            py::dict st = item.cast<py::dict>();
+            std::string op = st["op"].cast<std::string>();
+            uint8_t nxt_f = static_cast<uint8_t>(1u - (cur_f & 1u));
+            if (op == "walk") {
+                uint16_t rel_id = st["rel_id"].cast<uint16_t>();
+                std::string dir = st.contains("dir") ? st["dir"].cast<std::string>() : "fwd";
+                bool fixpoint = st.contains("fixpoint") && st["fixpoint"].cast<bool>();
+                uint8_t lwsub = subop::kLANE_WALK_FWD;
+                if (dir == "rev") {
+                    lwsub = fixpoint ? subop::kLANE_WALK_REV_FIXPOINT_STAR : subop::kLANE_WALK_REV;
+                } else if (dir == "both") {
+                    lwsub = fixpoint ? subop::kLANE_WALK_BOTH_FIXPOINT_STAR : subop::kLANE_WALK_BOTH;
+                } else {
+                    lwsub = fixpoint ? subop::kLANE_WALK_FWD_FIXPOINT_STAR : subop::kLANE_WALK_FWD;
+                }
+                b.emit_u16(Opcode::OP_LANE_WALK, lwsub, 0, nxt_f, cur_f, 0, 0, rel_id, 0);
+                cur_f = nxt_f;
+            } else if (op == "keep_mask" || op == "prune_mask") {
+                uint16_t param_id = st["param_id"].cast<uint16_t>();
+                uint8_t bsub = (op == "keep_mask") ? subop::kLANE_BITWISE_KEEP_MASK : subop::kLANE_BITWISE_PRUNE_MASK;
+                b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_SCALAR, 0, 3, 0, 0, 0, param_id, 2u /*U64*/);
+                b.emit(Opcode::OP_LANE_BITWISE, bsub, FLAG_SCALAR_RHS, nxt_f, cur_f, 3, 0, 0);
+                cur_f = nxt_f;
+            } else {
+                throw std::invalid_argument("Unsupported multi-lane step op: " + op);
+            }
+        }
+
+        // Terminal lowering from multi-lane frontier cur_f -> 1-bit frontier out_f
+        uint8_t out_f = 2;
+        if (extract_lane >= 0) {
+            b.emit_u16(Opcode::OP_LANE_BITWISE, subop::kLANE_BITWISE_EXTRACT_LANE, 0,
+                       out_f, cur_f, 0, 0, static_cast<uint16_t>(extract_lane), 0);
+        } else if (reduce_and && !has_avoid_mask) {
+            if (has_req_mask) {
+                b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_SCALAR, 0, 1, 0, 0, 0, 2, 2u /*U64*/);
+                b.emit(Opcode::OP_LANE_REDUCE_AND, subop::kLANE_REDUCE_AND_REDUCE_AND, FLAG_SCALAR_RHS,
+                       out_f, cur_f, 1, 0, 0);
+            } else {
+                b.emit(Opcode::OP_LANE_REDUCE_AND, subop::kLANE_REDUCE_AND_REDUCE_AND, 0,
+                       out_f, cur_f, 0, 0, 0);
+            }
+        } else {
+            uint8_t good_ml = cur_f;
+            if (has_req_mask) {
+                b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_SCALAR, 0, 1, 0, 0, 0, 2, 2u /*U64*/);
+                good_ml = 3;
+                b.emit(Opcode::OP_LANE_BITWISE, subop::kLANE_BITWISE_KEEP_MASK, FLAG_SCALAR_RHS,
+                       good_ml, cur_f, 1, 0, 0);
+            }
+            uint8_t good_1bit = 4;
+            if (reduce_and) {
+                if (has_req_mask) {
+                    b.emit(Opcode::OP_LANE_REDUCE_AND, subop::kLANE_REDUCE_AND_REDUCE_AND, FLAG_SCALAR_RHS,
+                           good_1bit, good_ml, 1, 0, 0);
+                } else {
+                    b.emit(Opcode::OP_LANE_REDUCE_AND, subop::kLANE_REDUCE_AND_REDUCE_AND, 0,
+                           good_1bit, good_ml, 0, 0, 0);
+                }
+            } else {
+                b.emit_u16(Opcode::OP_LANE_FILTER_QUORUM, subop::kLANE_FILTER_QUORUM_AT_LEAST, 0,
+                           good_1bit, good_ml, 0, 0, min_quorum, 0);
+            }
+            if (has_avoid_mask) {
+                b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_SCALAR, 0, 2, 0, 0, 0, 3, 2u /*U64*/);
+                uint8_t bad_ml = 5;
+                uint8_t bad_1bit = 6;
+                b.emit(Opcode::OP_LANE_BITWISE, subop::kLANE_BITWISE_KEEP_MASK, FLAG_SCALAR_RHS,
+                       bad_ml, cur_f, 2, 0, 0);
+                b.emit_u16(Opcode::OP_LANE_FILTER_QUORUM, subop::kLANE_FILTER_QUORUM_AT_LEAST, 0,
+                           bad_1bit, bad_ml, 0, 0, 1u, 0);
+                b.emit(Opcode::OP_SET_OP, subop::kSET_OP_DIFF, 0, out_f, good_1bit, bad_1bit, 0, 0);
+            } else {
+                out_f = good_1bit;
+            }
+        }
+
+        b.emit_u16(Opcode::OP_COLLECT, subop::kCOLLECT_FRONTIER_IDS, 0, 0, out_f, 0, 0, 0u, 0u);
+        b.emit(Opcode::OP_HALT, subop::kHALT_OK, 0, 0, 0, 0, 0, 0);
+        auto impb = b.build_impb(0, 0, static_cast<uint16_t>(domain_id + 1u));
+        impulse_vm_validation_t vst = impulse_vm_validate(impb.data(), impb.size());
+        if (vst.status != IMPULSE_VM_OK) {
+            throw std::runtime_error(
+                "Multi-lane bytecode validation failed: status=" + std::to_string(vst.status)
+            );
+        }
+        return py::bytes(reinterpret_cast<const char*>(impb.data()), impb.size());
+    }, py::arg("domain_id"), py::arg("mode"), py::arg("steps"),
+       py::arg("min_quorum") = 1, py::arg("has_req_mask") = false,
+       py::arg("has_avoid_mask") = false, py::arg("extract_lane") = -1,
+       py::arg("reduce_and") = false,
+       "Compile a multi-lane bit-sliced SIMD pipeline (0x60..0x66) into validated v0.11 .impb bytecode");
 }
