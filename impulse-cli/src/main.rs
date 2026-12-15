@@ -47,8 +47,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
             embeddings,
             vector_index,
+            scratch_dir,
+            memory_budget_mb,
         } => {
-            commands::compile::run_with_options(&manifest, &output, &embeddings, &vector_index)?;
+            commands::compile::run_with_build_options(
+                &manifest,
+                &output,
+                &commands::compile::BuildOptions {
+                    embeddings,
+                    vector_indices: vector_index,
+                    scratch_dir,
+                    memory_budget_mb: memory_budget_mb.unwrap_or(512),
+                    max_chunk_bytes_override: None,
+                },
+            )?;
         }
         Commands::BenchVector(args) => {
             commands::bench_vector::run(&args)?;
@@ -124,12 +136,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 output,
                 embeddings,
                 vector_index,
+                scratch_dir,
+                memory_budget_mb,
             } => {
-                commands::compile::run_with_options(
+                commands::compile::run_with_build_options(
                     &manifest,
                     &output,
-                    &embeddings,
-                    &vector_index,
+                    &commands::compile::BuildOptions {
+                        embeddings,
+                        vector_indices: vector_index,
+                        scratch_dir,
+                        memory_budget_mb: memory_budget_mb.unwrap_or(512),
+                        max_chunk_bytes_override: None,
+                    },
                 )?;
             }
             SnapshotCommands::AttachEmbeddings {
