@@ -10,8 +10,8 @@ pub mod parquet_reader;
 #[command(
     name = "impulse-graph",
     author = "Impulse Graph Engine Contributors",
-    version = "0.10.0",
-    about = "Impulse Graph Engine Developer Utilities & Layout Optimizer Suite (Spec v0.10.0)",
+    version,
+    about = "Impulse Graph Engine Developer Utilities & Layout Optimizer Suite (Spec v0.11.0)",
     long_about = "Official CLI utility for inspecting, validating, compiling, optimizing, signing, comparing, exporting, and executing impulse scripts (.impscm) and binary snapshot files (.imps)."
 )]
 pub struct Cli {
