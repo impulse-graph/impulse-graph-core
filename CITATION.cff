@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use Impulse Graph Engine in your research, please cite it using the metadata below."
+title: "Impulse Graph Engine"
+type: software
+version: "0.11.0"
+date-released: "2026-12-08"
+license: Apache-2.0
+url: "https://docs.impulsegraph.io"
+repository-code: "https://github.com/impulse-graph/impulse-graph-core"
+abstract: >-
+  Impulse Graph Engine is a zero-copy, C-ABI binary snapshot graph engine (.imps)
+  and register-based bytecode virtual machine (ImpulseVM / impOps) with native
+  C++20, Rust, Python, Go, Node.js, and .NET bindings for static graph analytics
+  and multi-domain graph traversals.
+keywords:
+  - graph-analytics
+  - binary-snapshot
+  - zero-copy
+  - virtual-machine
+  - knowledge-graphs
+  - graph-neural-networks
+authors:
+  - family-names: Granden
+    given-names: Jesse
