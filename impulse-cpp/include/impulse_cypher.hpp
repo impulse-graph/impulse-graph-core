@@ -658,12 +658,20 @@ private:
                 continue;
             }
 
-            consume(CypherTokenType::DOT, "Expected '.' after variable in WHERE predicate");
-            if (curr_.type != CypherTokenType::IDENTIFIER) {
-                throw std::runtime_error("Expected property name after '.', got: " + curr_.lexeme);
+            std::string prop;
+            if (var_lower == "id" && match(CypherTokenType::LPAREN)) {
+                var = curr_.lexeme;
+                consume(CypherTokenType::IDENTIFIER, "Expected node variable inside id(...)");
+                consume(CypherTokenType::RPAREN, "Expected ')' after id(...)");
+                prop = "id";
+            } else {
+                consume(CypherTokenType::DOT, "Expected '.' after variable in WHERE predicate");
+                if (curr_.type != CypherTokenType::IDENTIFIER) {
+                    throw std::runtime_error("Expected property name after '.', got: " + curr_.lexeme);
+                }
+                prop = curr_.lexeme;
+                advance();
             }
-            std::string prop = curr_.lexeme;
-            advance();
 
             if (match(CypherTokenType::KW_IN)) {
                 auto in_vals = parse_u64_list();
@@ -1165,17 +1173,23 @@ public:
      */
     static std::string lower_to_impscm(
         const std::string& cypher_query,
-        const std::unordered_map<std::string, ParamTypeSpec>& param_types = {}
+        const std::unordered_map<std::string, ParamTypeSpec>& param_types = {},
+        const std::string& default_start_domain = "",
+        const std::unordered_map<std::string, uint16_t>& rel_catalog = {}
     ) {
         CypherQuery query = CypherParser::parse(cypher_query);
-        return lower_to_impscm(query, param_types);
+        return lower_to_impscm(query, param_types, default_start_domain, rel_catalog);
     }
 
     static std::string lower_to_impscm(
         const CypherQuery& query,
-        const std::unordered_map<std::string, ParamTypeSpec>& param_types = {}
+        const std::unordered_map<std::string, ParamTypeSpec>& param_types = {},
+        const std::string& default_start_domain = "",
+        const std::unordered_map<std::string, uint16_t>& rel_catalog = {}
     ) {
-        const std::string& start_dom = query.path.start_node.label;
+        const std::string start_dom = !query.path.start_node.label.empty()
+            ? query.path.start_node.label
+            : default_start_domain;
         const std::string& start_var = query.path.start_node.variable;
         if (start_dom.empty()) {
             throw std::runtime_error("PARSE_ERROR: Cypher v11 lowering requires a domain label on start node (e.g. (a:Account))");
@@ -1292,10 +1306,17 @@ public:
             std::string dir = edge.is_undirected ? ":both" : (edge.is_forward ? ":fwd" : ":rev");
             std::string prev = cur_f_name();
             ++f_idx;
+            auto format_rel_ref = [&](const std::string& rname) -> std::string {
+                auto it = rel_catalog.find(rname);
+                if (it != rel_catalog.end()) {
+                    return "\"#" + std::to_string(it->second) + "\"";
+                }
+                return "\"" + escape_impscm_string(rname) + "\"";
+            };
             if (edge.is_unbounded) {
-                out << "\n        (" << cur_f_name() << " (walk " << dir << " \""
-                    << escape_impscm_string(edge.relation_name)
-                    << "\" " << prev << " :transitive+))";
+                out << "\n        (" << cur_f_name() << " (walk " << dir << " "
+                    << format_rel_ref(edge.relation_name)
+                    << " " << prev << " :transitive+))";
             } else {
                 int hops = std::max(1, edge.max_hops);
                 for (int h = 0; h < hops; ++h) {
@@ -1303,9 +1324,9 @@ public:
                         prev = cur_f_name();
                         ++f_idx;
                     }
-                    out << "\n        (" << cur_f_name() << " (walk " << dir << " \""
-                        << escape_impscm_string(edge.relation_name)
-                        << "\" " << prev << "))";
+                    out << "\n        (" << cur_f_name() << " (walk " << dir << " "
+                        << format_rel_ref(edge.relation_name)
+                        << " " << prev << "))";
                 }
             }
             cur_var = step.target_node.variable;
