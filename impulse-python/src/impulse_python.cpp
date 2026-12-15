@@ -4,6 +4,7 @@
 #include <pybind11/functional.h>
 #include "impulse_graph.h"
 #include "impulse_vm.h"
+#include "impulse_sidecar.h"
 #include "vm/impulse_vm_isa.hpp"
 #include "vm/impulse_impscm.hpp"
 #include "impulse_cypher.hpp"
@@ -723,6 +724,139 @@ private:
     impulse_writer_t* writer_ = nullptr;
 };
 
+static impulse_sidecar_dtype_t parse_sidecar_dtype(const std::string& s) {
+    if (s == "auto" || s.empty()) return IMPULSE_SIDECAR_DTYPE_AUTO;
+    if (s == "f32" || s == "float32" || s == "<f4") return IMPULSE_SIDECAR_F32;
+    if (s == "f64" || s == "float64" || s == "<f8") return IMPULSE_SIDECAR_F64;
+    if (s == "i64" || s == "int64" || s == "<i8") return IMPULSE_SIDECAR_I64;
+    if (s == "u64" || s == "uint64" || s == "<u8") return IMPULSE_SIDECAR_U64;
+    if (s == "bitset" || s == "frontier_bitset") return IMPULSE_SIDECAR_FRONTIER_BITSET;
+    if (s == "u32" || s == "frontier_u32" || s == "<u4") return IMPULSE_SIDECAR_FRONTIER_U32;
+    if (s == "frontier_u64") return IMPULSE_SIDECAR_FRONTIER_U64;
+    throw std::invalid_argument("Unsupported sidecar dtype: " + s);
+}
+
+static std::string sidecar_dtype_name(impulse_sidecar_dtype_t dt) {
+    switch (dt) {
+        case IMPULSE_SIDECAR_F32:             return "f32";
+        case IMPULSE_SIDECAR_F64:             return "f64";
+        case IMPULSE_SIDECAR_I64:             return "i64";
+        case IMPULSE_SIDECAR_U64:             return "u64";
+        case IMPULSE_SIDECAR_FRONTIER_BITSET: return "frontier_bitset";
+        case IMPULSE_SIDECAR_FRONTIER_U32:    return "frontier_u32";
+        case IMPULSE_SIDECAR_FRONTIER_U64:    return "frontier_u64";
+        default:                              return "auto";
+    }
+}
+
+class PySidecar {
+public:
+    PySidecar(impulse_sidecar_t* handle) : handle_(handle) {}
+    ~PySidecar() { close(); }
+
+    PySidecar(const PySidecar&) = delete;
+    PySidecar& operator=(const PySidecar&) = delete;
+
+    static std::shared_ptr<PySidecar> open_raw(
+        const std::string& path,
+        const std::string& dtype_str,
+        const PyImpulseSnapshot* snapshot = nullptr,
+        uint16_t domain_id = IMPULSE_SIDECAR_DOMAIN_UNBOUND,
+        const std::string& io_mode = "mmap",
+        const std::string& nan_policy = "as_null",
+        const std::optional<std::string>& valid_bits_path = std::nullopt
+    ) {
+        impulse_sidecar_dtype_t dt = parse_sidecar_dtype(dtype_str);
+        impulse_sidecar_open_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        if (io_mode == "mmap") opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        else if (io_mode == "read") opts.io_mode = IMPULSE_SIDECAR_IO_READ;
+        else throw std::invalid_argument("io_mode must be 'mmap' or 'read'");
+
+        if (nan_policy == "as_null") opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+        else if (nan_policy == "reject") opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_REJECT;
+        else throw std::invalid_argument("nan_policy must be 'as_null' or 'reject'");
+
+        opts.domain_id = domain_id;
+        opts.valid_bits_path = valid_bits_path.has_value() ? valid_bits_path->c_str() : nullptr;
+
+        auto lease = snapshot ? snapshot->lease() : nullptr;
+        const impulse_snapshot_t* s_ptr = lease ? lease->handle : nullptr;
+
+        impulse_sidecar_t* sc = nullptr;
+        impulse_vm_status_t st;
+        {
+            py::gil_scoped_release release;
+            st = impulse_sidecar_open_raw(path.c_str(), dt, s_ptr, &opts, &sc);
+        }
+        if (st != IMPULSE_VM_OK || !sc) {
+            throw std::runtime_error(std::string("impulse_sidecar_open_raw failed: ") + impulse_vm_status_string(st));
+        }
+        return std::make_shared<PySidecar>(sc);
+    }
+
+    static std::shared_ptr<PySidecar> open_npy(
+        const std::string& path,
+        const PyImpulseSnapshot* snapshot = nullptr,
+        uint16_t domain_id = IMPULSE_SIDECAR_DOMAIN_UNBOUND,
+        const std::string& io_mode = "mmap",
+        const std::string& nan_policy = "as_null",
+        const std::optional<std::string>& valid_bits_path = std::nullopt
+    ) {
+        impulse_sidecar_open_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        if (io_mode == "mmap") opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        else if (io_mode == "read") opts.io_mode = IMPULSE_SIDECAR_IO_READ;
+        else throw std::invalid_argument("io_mode must be 'mmap' or 'read'");
+
+        if (nan_policy == "as_null") opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+        else if (nan_policy == "reject") opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_REJECT;
+        else throw std::invalid_argument("nan_policy must be 'as_null' or 'reject'");
+
+        opts.domain_id = domain_id;
+        opts.valid_bits_path = valid_bits_path.has_value() ? valid_bits_path->c_str() : nullptr;
+
+        auto lease = snapshot ? snapshot->lease() : nullptr;
+        const impulse_snapshot_t* s_ptr = lease ? lease->handle : nullptr;
+
+        impulse_sidecar_t* sc = nullptr;
+        impulse_vm_status_t st;
+        {
+            py::gil_scoped_release release;
+            st = impulse_sidecar_open_npy(path.c_str(), s_ptr, &opts, &sc);
+        }
+        if (st != IMPULSE_VM_OK || !sc) {
+            throw std::runtime_error(std::string("impulse_sidecar_open_npy failed: ") + impulse_vm_status_string(st));
+        }
+        return std::make_shared<PySidecar>(sc);
+    }
+
+    void close() {
+        if (handle_) {
+            impulse_sidecar_close(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    std::string dtype() const {
+        if (!handle_) throw std::runtime_error("Sidecar is closed");
+        return sidecar_dtype_name(impulse_sidecar_dtype(handle_));
+    }
+
+    uint64_t count() const {
+        if (!handle_) throw std::runtime_error("Sidecar is closed");
+        return impulse_sidecar_count(handle_);
+    }
+
+    const impulse_sidecar_t* handle() const {
+        if (!handle_) throw std::runtime_error("Sidecar is closed");
+        return handle_;
+    }
+
+private:
+    impulse_sidecar_t* handle_ = nullptr;
+};
+
 class PyVmWorkspace {
 public:
     explicit PyVmWorkspace(size_t scratch_bytes = 4 * 1024 * 1024) {
@@ -807,16 +941,69 @@ public:
         std::vector<impulse_vm_param_binding_t> bindings;
         std::vector<std::vector<uint64_t>> owned_u64_bufs;
         std::vector<std::string> owned_str_bufs;
+        std::vector<py::buffer_info> pinned_buffers;
         bindings.reserve(bindings_list.size());
         owned_u64_bufs.reserve(bindings_list.size());
         owned_str_bufs.reserve(bindings_list.size());
+        pinned_buffers.reserve(bindings_list.size());
 
         for (const auto& item : bindings_list) {
             py::dict d = item.cast<py::dict>();
+            uint32_t param_id = d["param_id"].cast<uint32_t>();
+            if (d.contains("sidecar")) {
+                auto sc = d["sidecar"].cast<std::shared_ptr<PySidecar>>();
+                impulse_vm_param_binding_t b{};
+                impulse_vm_status_t st = impulse_sidecar_as_binding(sc->handle(), param_id, &b);
+                if (st != IMPULSE_VM_OK) {
+                    throw std::runtime_error(std::string("impulse_sidecar_as_binding failed: ") + impulse_vm_status_string(st));
+                }
+                if (d.contains("domain_id")) b.domain_id = d["domain_id"].cast<uint16_t>();
+                if (d.contains("flags")) b.flags = d["flags"].cast<uint16_t>();
+                bindings.push_back(b);
+                continue;
+            }
+            if (d.contains("array")) {
+                py::buffer buf = d["array"].cast<py::buffer>();
+                py::buffer_info info = buf.request(false);
+                if (info.ndim != 1) {
+                    throw std::invalid_argument("array parameter must be 1-D");
+                }
+                if (info.size > 1 && info.strides[0] != info.itemsize) {
+                    throw std::invalid_argument("array parameter must be C-contiguous");
+                }
+                impulse_vm_param_binding_t b{};
+                b.param_id = param_id;
+                if (d.contains("domain_id")) b.domain_id = d["domain_id"].cast<uint16_t>();
+                b.flags = d.contains("flags")
+                              ? d["flags"].cast<uint16_t>()
+                              : static_cast<uint16_t>(IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY | IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL);
+                b.count = static_cast<uint32_t>(info.size);
+                b.data_ptr = info.ptr;
+                if (d.contains("kind")) {
+                    b.kind = d["kind"].cast<uint32_t>();
+                    if (b.kind == IMPULSE_VM_PARAM_FRONTIER_BITSET && d.contains("domain_card")) {
+                        b.count = d["domain_card"].cast<uint32_t>();
+                    }
+                } else if (info.format == py::format_descriptor<float>::format()) {
+                    b.kind = IMPULSE_VM_PARAM_VEC_F32;
+                } else if (info.format == py::format_descriptor<double>::format()) {
+                    b.kind = IMPULSE_VM_PARAM_VEC_F64;
+                } else if (info.format == py::format_descriptor<int64_t>::format() || info.format == "q" || (info.format == "l" && info.itemsize == 8)) {
+                    b.kind = IMPULSE_VM_PARAM_VEC_I64;
+                } else if (info.format == py::format_descriptor<uint64_t>::format() || info.format == "Q" || (info.format == "L" && info.itemsize == 8)) {
+                    b.kind = IMPULSE_VM_PARAM_VEC_U64;
+                } else {
+                    throw std::invalid_argument("Unsupported array dtype format: " + info.format);
+                }
+                pinned_buffers.push_back(std::move(info));
+                bindings.push_back(b);
+                continue;
+            }
             impulse_vm_param_binding_t b{};
-            b.param_id = d["param_id"].cast<uint32_t>();
+            b.param_id = param_id;
             b.kind = d["kind"].cast<uint32_t>();
             if (d.contains("domain_id")) b.domain_id = d["domain_id"].cast<uint16_t>();
+            if (d.contains("flags")) b.flags = d["flags"].cast<uint16_t>();
             if (b.kind == IMPULSE_VM_PARAM_FRONTIER_IDS) {
                 owned_u64_bufs.push_back(d["ids"].cast<std::vector<uint64_t>>());
                 b.count = static_cast<uint32_t>(owned_u64_bufs.back().size());
@@ -929,6 +1116,64 @@ public:
         return {d.logical_hash, d.physical_hash};
     }
 
+    void export_output_vec(
+        uint32_t output_index,
+        const std::string& path,
+        const std::string& format = "raw",
+        const std::string& dtype = "auto",
+        bool atomic = true,
+        bool strict_no_nulls = false,
+        int64_t int_null_sentinel = 0,
+        const std::optional<std::string>& valid_bits_path = std::nullopt
+    ) const {
+        if (!ws_) throw std::runtime_error("VmWorkspace has been destroyed");
+        impulse_sidecar_export_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        if (format == "raw") opts.format = IMPULSE_SIDECAR_FMT_RAW;
+        else if (format == "npy") opts.format = IMPULSE_SIDECAR_FMT_NPY;
+        else throw std::invalid_argument("format must be 'raw' or 'npy'");
+        opts.target_dtype = static_cast<uint32_t>(parse_sidecar_dtype(dtype));
+        if (atomic) opts.flags |= IMPULSE_SIDECAR_EXPORT_ATOMIC;
+        if (strict_no_nulls) opts.flags |= IMPULSE_SIDECAR_EXPORT_STRICT_NO_NULLS;
+        opts.int_null_sentinel = int_null_sentinel;
+        opts.valid_bits_path = valid_bits_path.has_value() ? valid_bits_path->c_str() : nullptr;
+
+        impulse_vm_status_t st;
+        {
+            py::gil_scoped_release release;
+            st = impulse_vm_export_output_vec(ws_, output_index, path.c_str(), &opts);
+        }
+        if (st != IMPULSE_VM_OK) {
+            throw std::runtime_error(std::string("impulse_vm_export_output_vec failed: ") + impulse_vm_status_string(st));
+        }
+    }
+
+    void export_frontier(
+        uint8_t f_reg,
+        const std::string& path,
+        const std::string& format = "raw",
+        const std::string& dtype = "auto",
+        bool atomic = true
+    ) const {
+        if (!ws_) throw std::runtime_error("VmWorkspace has been destroyed");
+        impulse_sidecar_export_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        if (format == "raw") opts.format = IMPULSE_SIDECAR_FMT_RAW;
+        else if (format == "npy") opts.format = IMPULSE_SIDECAR_FMT_NPY;
+        else throw std::invalid_argument("format must be 'raw' or 'npy'");
+        opts.target_dtype = static_cast<uint32_t>(parse_sidecar_dtype(dtype));
+        if (atomic) opts.flags |= IMPULSE_SIDECAR_EXPORT_ATOMIC;
+
+        impulse_vm_status_t st;
+        {
+            py::gil_scoped_release release;
+            st = impulse_vm_export_frontier(ws_, f_reg, path.c_str(), &opts);
+        }
+        if (st != IMPULSE_VM_OK) {
+            throw std::runtime_error(std::string("impulse_vm_export_frontier failed: ") + impulse_vm_status_string(st));
+        }
+    }
+
 private:
     void* buf_ = nullptr;
     size_t cap_ = 0;
@@ -1028,12 +1273,20 @@ PYBIND11_MODULE(_impulse_native, m) {
         .value("ERR_VALIDATION_FAILED", impulse::vm::Status::IMPULSE_VM_ERR_VALIDATION_FAILED)
         .value("ERR_ARITHMETIC_OVERFLOW", impulse::vm::Status::IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW)
         .value("ERR_DIV_BY_ZERO", impulse::vm::Status::IMPULSE_VM_ERR_DIV_BY_ZERO)
+        .value("ERR_IO", impulse::vm::Status::IMPULSE_VM_ERR_IO)
         .export_values();
 
     m.attr("ATTR_TYPE_BOOL") = static_cast<uint8_t>(0x0F);
     m.attr("ATTR_TYPE_DECIMAL64") = static_cast<uint8_t>(0x15);
     m.attr("IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW") = static_cast<uint32_t>(IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW);
     m.attr("IMPULSE_VM_ERR_DIV_BY_ZERO") = static_cast<uint32_t>(IMPULSE_VM_ERR_DIV_BY_ZERO);
+    m.attr("IMPULSE_VM_ERR_IO") = static_cast<uint32_t>(IMPULSE_VM_ERR_IO);
+    m.attr("IMPULSE_VM_PARAM_VEC_F32") = static_cast<uint32_t>(IMPULSE_VM_PARAM_VEC_F32);
+    m.attr("IMPULSE_VM_PARAM_FRONTIER_BITSET") = static_cast<uint32_t>(IMPULSE_VM_PARAM_FRONTIER_BITSET);
+    m.attr("IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND") = static_cast<uint32_t>(IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND);
+    m.attr("IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY") = static_cast<uint32_t>(IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY);
+    m.attr("IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL") = static_cast<uint32_t>(IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL);
+    m.attr("IMPULSE_VM_PARAM_FLAG_NAN_REJECT") = static_cast<uint32_t>(IMPULSE_VM_PARAM_FLAG_NAN_REJECT);
     m.attr("OP_SCALAR_DECIMAL_ALU") = static_cast<uint8_t>(0x15);
     m.attr("OP_VEC_DECIMAL_ALU") = static_cast<uint8_t>(0x58);
 
@@ -1073,7 +1326,37 @@ PYBIND11_MODULE(_impulse_native, m) {
              py::arg("gas_limit") = UINT64_MAX)
         .def("output_count", &PyVmWorkspace::output_count)
         .def("get_output", &PyVmWorkspace::get_output, py::arg("slot"))
-        .def("compute_ictx_v2", &PyVmWorkspace::compute_ictx_v2);
+        .def("compute_ictx_v2", &PyVmWorkspace::compute_ictx_v2)
+        .def("export_output_vec", &PyVmWorkspace::export_output_vec,
+             py::arg("output_index"), py::arg("path"),
+             py::arg("format") = "raw", py::arg("dtype") = "auto",
+             py::arg("atomic") = true, py::arg("strict_no_nulls") = false,
+             py::arg("int_null_sentinel") = 0, py::arg("valid_bits_path") = std::nullopt)
+        .def("export_frontier", &PyVmWorkspace::export_frontier,
+             py::arg("f_reg"), py::arg("path"),
+             py::arg("format") = "raw", py::arg("dtype") = "auto",
+             py::arg("atomic") = true);
+
+    py::class_<PySidecar, std::shared_ptr<PySidecar>>(m, "Sidecar")
+        .def_static("open_raw", &PySidecar::open_raw,
+                    py::arg("path"), py::arg("dtype"),
+                    py::arg("snapshot") = nullptr,
+                    py::arg("domain_id") = IMPULSE_SIDECAR_DOMAIN_UNBOUND,
+                    py::arg("io_mode") = "mmap",
+                    py::arg("nan_policy") = "as_null",
+                    py::arg("valid_bits_path") = std::nullopt)
+        .def_static("open_npy", &PySidecar::open_npy,
+                    py::arg("path"),
+                    py::arg("snapshot") = nullptr,
+                    py::arg("domain_id") = IMPULSE_SIDECAR_DOMAIN_UNBOUND,
+                    py::arg("io_mode") = "mmap",
+                    py::arg("nan_policy") = "as_null",
+                    py::arg("valid_bits_path") = std::nullopt)
+        .def_property_readonly("dtype", &PySidecar::dtype)
+        .def_property_readonly("count", &PySidecar::count)
+        .def("close", &PySidecar::close)
+        .def("__enter__", [](std::shared_ptr<PySidecar> self) { return self; })
+        .def("__exit__", [](PySidecar& self, py::object, py::object, py::object) { self.close(); });
 
     py::class_<PyStatement>(m, "Statement")
         .def(py::init<const PyImpulseSnapshot&, const std::string&>(), py::arg("snapshot"), py::arg("query_text"))

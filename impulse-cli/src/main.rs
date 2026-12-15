@@ -20,6 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fault_delay,
             fault_repeat,
             branch_cov,
+            param_files,
+            export_vecs,
+            export_frontiers,
         } => {
             commands::run::run_with_options(
                 &snapshot,
@@ -32,6 +35,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     diff_opt,
                     fault_sim: fault_delay.map(|d| (d, fault_repeat)),
                     branch_cov,
+                    param_files,
+                    export_vecs,
+                    export_frontiers,
                 },
             )?;
         }

@@ -1105,6 +1105,8 @@ try:
 except Exception:
     __version__ = "0.11.0"
 
+Sidecar = getattr(_impulse_native, "Sidecar", None)
+
 __all__ = [
     "ATTR_TYPE_BOOL",
     "ATTR_TYPE_DECIMAL64",
@@ -1118,6 +1120,7 @@ __all__ = [
     "CompiledProgram",
     "compile_impscm",
     "compile_cypher",
+    "Sidecar",
     "Snapshot",
     "DomainView",
     "Writer",

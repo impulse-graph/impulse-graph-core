@@ -8,6 +8,7 @@ import numpy as np
 
 try:
     from ._impulse_native import (
+        Sidecar,
         Statement,
         VmStatus,
         VmWorkspace,
@@ -20,6 +21,7 @@ try:
 except ImportError:
     try:
         from _impulse_native import (
+            Sidecar,
             Statement,
             VmStatus,
             VmWorkspace,
@@ -30,6 +32,7 @@ except ImportError:
             validate_bytecode,
         )
     except ImportError:
+        Sidecar = None
         Statement = None
         VmWorkspace = None
         VmStatus = None

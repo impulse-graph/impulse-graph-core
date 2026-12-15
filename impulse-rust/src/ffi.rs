@@ -336,6 +336,60 @@ pub struct impulse_vm_output_view_t {
 }
 
 pub const IMPULSE_VM_PARAM_FRONTIER_IDS: u32 = 6;
+pub const IMPULSE_VM_PARAM_VEC_I64: u32 = 7;
+pub const IMPULSE_VM_PARAM_VEC_U64: u32 = 8;
+pub const IMPULSE_VM_PARAM_VEC_F64: u32 = 9;
+pub const IMPULSE_VM_PARAM_VEC_F32: u32 = 10;
+pub const IMPULSE_VM_PARAM_FRONTIER_BITSET: u32 = 11;
+
+pub const IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND: u16 = 0x0001;
+pub const IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY: u16 = 0x0002;
+pub const IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL: u16 = 0x0004;
+pub const IMPULSE_VM_PARAM_FLAG_NAN_REJECT: u16 = 0x0008;
+
+pub const IMPULSE_SIDECAR_DTYPE_AUTO: u32 = 0;
+pub const IMPULSE_SIDECAR_F32: u32 = 1;
+pub const IMPULSE_SIDECAR_F64: u32 = 2;
+pub const IMPULSE_SIDECAR_I64: u32 = 3;
+pub const IMPULSE_SIDECAR_U64: u32 = 4;
+pub const IMPULSE_SIDECAR_FRONTIER_BITSET: u32 = 5;
+pub const IMPULSE_SIDECAR_FRONTIER_U32: u32 = 6;
+pub const IMPULSE_SIDECAR_FRONTIER_U64: u32 = 7;
+
+pub const IMPULSE_SIDECAR_IO_MMAP: u32 = 0;
+pub const IMPULSE_SIDECAR_IO_READ: u32 = 1;
+pub const IMPULSE_SIDECAR_FMT_RAW: u32 = 0;
+pub const IMPULSE_SIDECAR_FMT_NPY: u32 = 1;
+pub const IMPULSE_SIDECAR_EXPORT_ATOMIC: u32 = 0x0001;
+pub const IMPULSE_SIDECAR_EXPORT_STRICT_NO_NULLS: u32 = 0x0002;
+pub const IMPULSE_SIDECAR_DOMAIN_UNBOUND: u16 = 0xFFFF;
+
+#[repr(C)]
+pub struct impulse_sidecar_t {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct impulse_sidecar_open_opts_t {
+    pub struct_size: u32,
+    pub io_mode: u32,
+    pub flags: u32,
+    pub domain_id: u16,
+    pub reserved: u16,
+    pub valid_bits_path: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct impulse_sidecar_export_opts_t {
+    pub struct_size: u32,
+    pub format: u32,
+    pub target_dtype: u32,
+    pub flags: u32,
+    pub int_null_sentinel: i64,
+    pub valid_bits_path: *const c_char,
+}
 
 extern "C" {
     pub fn impulse_vm_validate(
@@ -567,4 +621,39 @@ extern "C" {
     ) -> i32;
 
     pub fn impulse_index_free(ptr: *mut std::ffi::c_void);
+
+    // Sidecar Vector & Frontier I/O (v0.12)
+    pub fn impulse_sidecar_open_raw(
+        path: *const c_char,
+        dtype: u32,
+        snapshot: *const impulse_snapshot_t,
+        opts: *const impulse_sidecar_open_opts_t,
+        out_sidecar: *mut *mut impulse_sidecar_t,
+    ) -> u32;
+    pub fn impulse_sidecar_open_npy(
+        path: *const c_char,
+        snapshot: *const impulse_snapshot_t,
+        opts: *const impulse_sidecar_open_opts_t,
+        out_sidecar: *mut *mut impulse_sidecar_t,
+    ) -> u32;
+    pub fn impulse_sidecar_as_binding(
+        sidecar: *const impulse_sidecar_t,
+        param_id: u32,
+        out_binding: *mut impulse_vm_param_binding_t,
+    ) -> u32;
+    pub fn impulse_sidecar_dtype(sidecar: *const impulse_sidecar_t) -> u32;
+    pub fn impulse_sidecar_count(sidecar: *const impulse_sidecar_t) -> u64;
+    pub fn impulse_sidecar_close(sidecar: *mut impulse_sidecar_t);
+    pub fn impulse_vm_export_output_vec(
+        ws: *const impulse_vm_workspace_t,
+        output_index: u32,
+        path: *const c_char,
+        opts: *const impulse_sidecar_export_opts_t,
+    ) -> u32;
+    pub fn impulse_vm_export_frontier(
+        ws: *const impulse_vm_workspace_t,
+        f_reg: u8,
+        path: *const c_char,
+        opts: *const impulse_sidecar_export_opts_t,
+    ) -> u32;
 }
