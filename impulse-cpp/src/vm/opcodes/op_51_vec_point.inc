@@ -66,8 +66,20 @@ VM_OP_CASE(VEC_POINT) {
                     double* arr = ws.arena.alloc_array<double>(n, 8);
                     uint64_t* valid = vd->valid_bits ? ws.arena.alloc_array<uint64_t>(vwords, 8) : p4_alloc_valid_all_true(ws.arena, n);
                     if (!arr || !valid) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-                    std::memcpy(arr, vd->f64_data, static_cast<size_t>(n) * sizeof(double));
-                    if (vd->valid_bits) std::memcpy(valid, vd->valid_bits, vwords * sizeof(uint64_t));
+                    if (vd->f64_data) {
+                        std::memcpy(arr, vd->f64_data, static_cast<size_t>(n) * sizeof(double));
+                        if (vd->valid_bits) std::memcpy(valid, vd->valid_bits, vwords * sizeof(uint64_t));
+                    } else {
+                        std::memset(valid, 0, vwords * sizeof(uint64_t));
+                        for (uint32_t i = 0; i < n; ++i) {
+                            if (vd->is_valid_at(i)) {
+                                arr[i] = vd->read_f64_at(i);
+                                valid[i >> 6] |= (1ULL << (i & 63u));
+                            } else {
+                                arr[i] = 0.0;
+                            }
+                        }
+                    }
                     if (val_valid && p4_is_scalar_f64_valid(ws, s2)) {
                         arr[idx] = p4_read_scalar_f64(ws, s2);
                         valid[idx >> 6] |= (1ULL << (idx & 63u));
@@ -137,7 +149,7 @@ VM_OP_CASE(VEC_POINT) {
                         if (!v->is_valid_at(i)) continue;
                         int64_t val = 0;
                         if (v->elem_tag == kVecTagF64) {
-                            double f = v->f64_data[i];
+                            double f = v->read_f64_at(i);
                             if (std::isnan(f)) continue;
                             if (f >= 9223372036854775808.0) val = INT64_MAX;
                             else if (f <= -9223372036854775808.0) val = INT64_MIN;
@@ -160,7 +172,7 @@ VM_OP_CASE(VEC_POINT) {
                         if (!v->is_valid_at(i)) continue;
                         uint64_t val = 0ULL;
                         if (v->elem_tag == kVecTagF64) {
-                            double f = v->f64_data[i];
+                            double f = v->read_f64_at(i);
                             if (std::isnan(f)) continue;
                             if (f <= 0.0) val = 0ULL;
                             else if (f >= 18446744073709551616.0) val = UINT64_MAX;

@@ -356,6 +356,7 @@ extern "C" IMPULSE_API const char* impulse_vm_status_string(impulse_vm_status_t 
         case IMPULSE_VM_ERR_VALIDATION_FAILED:   return "IMPULSE_VM_ERR_VALIDATION_FAILED";
         case IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW: return "IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW";
         case IMPULSE_VM_ERR_DIV_BY_ZERO:         return "IMPULSE_VM_ERR_DIV_BY_ZERO";
+        case IMPULSE_VM_ERR_IO:                  return "IMPULSE_VM_ERR_IO";
         default:                                 return "UNKNOWN_VM_STATUS";
     }
 }
@@ -897,15 +898,22 @@ bool decode_impb_const_pool(const uint8_t* ptr,
     return off <= len;
 }
 
-bool bind_c_abi_params(const impulse_vm_params_t* params,
-                       impulse_vm_workspace_t& ws) noexcept {
-    if (!params || !params->bindings || params->binding_count == 0u) return true;
-    if (params->binding_count > kMaxParams) return false;
+impulse_vm_status_t bind_c_abi_params(const impulse_vm_params_t* params,
+                                      const VmSnapshotView* snap,
+                                      impulse_vm_workspace_t& ws) noexcept {
+    if (!params || !params->bindings || params->binding_count == 0u) return IMPULSE_VM_OK;
+    if (params->binding_count > kMaxParams) return IMPULSE_VM_ERR_INVALID_OPERAND;
     for (uint32_t i = 0; i < params->binding_count; ++i) {
         const auto& b = params->bindings[i];
         VmParamEntry& e = ws.params[ws.param_count];
         e = VmParamEntry{};
         e.id = b.param_id;
+        const bool domain_bound = (b.flags & IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND) != 0u;
+        const bool borrow_zc    = (b.flags & IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY) != 0u;
+        const bool nan_as_null  = (b.flags & IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL) != 0u;
+        const bool nan_reject   = (b.flags & IMPULSE_VM_PARAM_FLAG_NAN_REJECT) != 0u;
+        if (nan_as_null && nan_reject) return IMPULSE_VM_ERR_INVALID_OPERAND;
+
         switch (b.kind) {
             case IMPULSE_VM_PARAM_SCALAR_NULL:
                 e.kind = ParamKind::Scalar;
@@ -940,7 +948,7 @@ bool bind_c_abi_params(const impulse_vm_params_t* params,
             case IMPULSE_VM_PARAM_SCALAR_STR: {
                 e.kind = ParamKind::Str;
                 char* sbuf = (b.count > 0u) ? ws.arena.alloc_array<char>(b.count, 1) : nullptr;
-                if (b.count > 0u && (!sbuf || !b.data_ptr)) return false;
+                if (b.count > 0u && (!sbuf || !b.data_ptr)) return !b.data_ptr ? IMPULSE_VM_ERR_INVALID_OPERAND : IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 if (b.count > 0u) std::memcpy(sbuf, b.data_ptr, b.count);
                 e.str = {sbuf, b.count, 1u};
                 break;
@@ -949,49 +957,153 @@ bool bind_c_abi_params(const impulse_vm_params_t* params,
                 e.kind = ParamKind::Frontier;
                 e.dom_id = b.domain_id;
                 uint64_t* ids = (b.count > 0u) ? ws.arena.alloc_array<uint64_t>(b.count, 8) : nullptr;
-                if (b.count > 0u && (!ids || !b.data_ptr)) return false;
+                if (b.count > 0u && (!ids || !b.data_ptr)) return !b.data_ptr ? IMPULSE_VM_ERR_INVALID_OPERAND : IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 if (b.count > 0u) std::memcpy(ids, b.data_ptr, static_cast<size_t>(b.count) * sizeof(uint64_t));
                 e.f_ids = ids;
                 e.f_len = b.count;
                 break;
             }
+            case IMPULSE_VM_PARAM_FRONTIER_BITSET: {
+                if (domain_bound || snap != nullptr) {
+                    uint64_t dom_card = 0;
+                    impulse_vm_status_t dst = vm_lookup_domain_card(snap, b.domain_id, &dom_card);
+                    if (dst != IMPULSE_VM_OK) return dst;
+                    if (static_cast<uint64_t>(b.count) != dom_card) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                }
+                const uint32_t nw = (b.count > 0u) ? static_cast<uint32_t>((static_cast<size_t>(b.count) + 63u) >> 6) : 0u;
+                if (nw > 0u && !b.data_ptr) return IMPULSE_VM_ERR_INVALID_OPERAND;
+                const auto* src_words = static_cast<const uint64_t*>(b.data_ptr);
+                if (nw > 0u && (b.count & 63u) != 0u) {
+                    const uint64_t tail_mask = ~((1ULL << (b.count & 63u)) - 1ULL);
+                    if ((src_words[nw - 1u] & tail_mask) != 0ULL) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                }
+                e.kind = ParamKind::FrontierBitset;
+                e.dom_id = b.domain_id;
+                e.f_len = b.count;
+                if (borrow_zc && (nw == 0u || (reinterpret_cast<uintptr_t>(src_words) & 7u) == 0u)) {
+                    e.f_ids = const_cast<uint64_t*>(src_words);
+                    e.scalar_valid = true;
+                } else {
+                    uint64_t* words = (nw > 0u) ? ws.arena.alloc_array<uint64_t>(nw, 64) : nullptr;
+                    if (nw > 0u && !words) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (nw > 0u) std::memcpy(words, src_words, static_cast<size_t>(nw) * sizeof(uint64_t));
+                    e.f_ids = words;
+                    e.scalar_valid = false;
+                }
+                break;
+            }
             case IMPULSE_VM_PARAM_VEC_I64:
             case IMPULSE_VM_PARAM_VEC_U64:
-            case IMPULSE_VM_PARAM_VEC_F64: {
+            case IMPULSE_VM_PARAM_VEC_F64:
+            case IMPULSE_VM_PARAM_VEC_F32: {
+                if (domain_bound) {
+                    uint64_t dom_card = 0;
+                    impulse_vm_status_t dst = vm_lookup_domain_card(snap, b.domain_id, &dom_card);
+                    if (dst != IMPULSE_VM_OK) return dst;
+                    if (static_cast<uint64_t>(b.count) != dom_card) return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+                }
+                if (b.count > 0u && !b.data_ptr) return IMPULSE_VM_ERR_INVALID_OPERAND;
                 auto* vec = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-                if (!vec) return false;
+                if (!vec) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 new (vec) VmVector();
                 vec->length = b.count;
                 if (b.valid_bits && b.count > 0u) {
                     size_t nw = (static_cast<size_t>(b.count) + 63u) >> 6;
-                    uint64_t* vb = ws.arena.alloc_array<uint64_t>(nw, 8);
-                    if (!vb) return false;
-                    std::memcpy(vb, b.valid_bits, nw * sizeof(uint64_t));
-                    vec->valid_bits = vb;
+                    if (borrow_zc && ((reinterpret_cast<uintptr_t>(b.valid_bits) & 7u) == 0u)) {
+                        vec->valid_bits = const_cast<uint64_t*>(b.valid_bits);
+                    } else {
+                        uint64_t* vb = ws.arena.alloc_array<uint64_t>(nw, 8);
+                        if (!vb) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        std::memcpy(vb, b.valid_bits, nw * sizeof(uint64_t));
+                        vec->valid_bits = vb;
+                    }
+                    vec->nullable = true;
                 }
-                if (b.kind == IMPULSE_VM_PARAM_VEC_F64) {
+                if (b.kind == IMPULSE_VM_PARAM_VEC_F32) {
+                    // Option B: mmap-friendly read-only float* (zero-copy, widens on read)
                     vec->elem_tag = kVecTagF64;
-                    double* d = (b.count > 0u) ? ws.arena.alloc_array<double>(b.count, 8) : nullptr;
-                    if (b.count > 0u && (!d || !b.data_ptr)) return false;
-                    if (b.count > 0u) std::memcpy(d, b.data_ptr, static_cast<size_t>(b.count) * sizeof(double));
-                    vec->f64_data = d;
+                    const auto* src_f32 = static_cast<const float*>(b.data_ptr);
+                    if (nan_reject && b.count > 0u) {
+                        for (uint32_t k = 0; k < b.count; ++k) {
+                            if (std::isnan(src_f32[k])) return IMPULSE_VM_ERR_INVALID_OPERAND;
+                        }
+                    }
+                    const bool aligned4 = (b.count == 0u) || ((reinterpret_cast<uintptr_t>(src_f32) & 3u) == 0u);
+                    if (aligned4) {
+                        vec->f32_ro_data = (b.count > 0u) ? src_f32 : nullptr;
+                        vec->f32_nan_as_null = !nan_reject;
+                        if (vec->f32_nan_as_null) vec->nullable = true;
+                    } else {
+                        float* fbuf = ws.arena.alloc_array<float>(b.count, 64);
+                        if (!fbuf) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        std::memcpy(fbuf, src_f32, static_cast<size_t>(b.count) * sizeof(float));
+                        vec->f32_ro_data = fbuf;
+                        vec->f32_nan_as_null = !nan_reject;
+                        if (vec->f32_nan_as_null) vec->nullable = true;
+                    }
+                } else if (b.kind == IMPULSE_VM_PARAM_VEC_F64) {
+                    vec->elem_tag = kVecTagF64;
+                    const auto* src_f64 = static_cast<const double*>(b.data_ptr);
+                    bool any_nan = false;
+                    if ((nan_reject || nan_as_null) && b.count > 0u) {
+                        for (uint32_t k = 0; k < b.count; ++k) {
+                            if (std::isnan(src_f64[k])) {
+                                if (nan_reject) return IMPULSE_VM_ERR_INVALID_OPERAND;
+                                any_nan = true;
+                                break;
+                            }
+                        }
+                    }
+                    const bool aligned8 = (b.count == 0u) || ((reinterpret_cast<uintptr_t>(src_f64) & 7u) == 0u);
+                    if (borrow_zc && aligned8 && !any_nan) {
+                        vec->f64_data = (b.count > 0u) ? const_cast<double*>(src_f64) : nullptr;
+                    } else {
+                        double* d = (b.count > 0u) ? ws.arena.alloc_array<double>(b.count, 8) : nullptr;
+                        if (b.count > 0u && !d) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (b.count > 0u) std::memcpy(d, src_f64, static_cast<size_t>(b.count) * sizeof(double));
+                        if (any_nan && nan_as_null) {
+                            size_t nw = (static_cast<size_t>(b.count) + 63u) >> 6;
+                            uint64_t* vb = ws.arena.alloc_array<uint64_t>(nw, 8);
+                            if (!vb) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                            if (vec->valid_bits) {
+                                std::memcpy(vb, vec->valid_bits, nw * sizeof(uint64_t));
+                            } else {
+                                std::memset(vb, 0xFF, nw * sizeof(uint64_t));
+                                if ((b.count & 63u) != 0u) vb[nw - 1u] = (1ULL << (b.count & 63u)) - 1ULL;
+                            }
+                            for (uint32_t k = 0; k < b.count; ++k) {
+                                if (std::isnan(d[k])) {
+                                    vb[k >> 6] &= ~(1ULL << (k & 63u));
+                                    d[k] = 0.0;
+                                }
+                            }
+                            vec->valid_bits = vb;
+                            vec->nullable = true;
+                        }
+                        vec->f64_data = d;
+                    }
                 } else {
                     vec->elem_tag = (b.kind == IMPULSE_VM_PARAM_VEC_U64) ? kVecTagU64 : kVecTagI64;
-                    int64_t* d = (b.count > 0u) ? ws.arena.alloc_array<int64_t>(b.count, 8) : nullptr;
-                    if (b.count > 0u && (!d || !b.data_ptr)) return false;
-                    if (b.count > 0u) std::memcpy(d, b.data_ptr, static_cast<size_t>(b.count) * sizeof(int64_t));
-                    vec->i64_data = d;
+                    const bool aligned8 = (b.count == 0u) || ((reinterpret_cast<uintptr_t>(b.data_ptr) & 7u) == 0u);
+                    if (borrow_zc && aligned8) {
+                        vec->i64_data = (b.count > 0u) ? const_cast<int64_t*>(static_cast<const int64_t*>(b.data_ptr)) : nullptr;
+                    } else {
+                        int64_t* d = (b.count > 0u) ? ws.arena.alloc_array<int64_t>(b.count, 8) : nullptr;
+                        if (b.count > 0u && !d) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (b.count > 0u) std::memcpy(d, b.data_ptr, static_cast<size_t>(b.count) * sizeof(int64_t));
+                        vec->i64_data = d;
+                    }
                 }
                 e.kind = ParamKind::Vec;
                 e.vec = vec;
                 break;
             }
             default:
-                return false;
+                return IMPULSE_VM_ERR_INVALID_OPERAND;
         }
         ws.param_count += 1u;
     }
-    return true;
+    return IMPULSE_VM_OK;
 }
 
 impulse_vm_status_t serialize_outputs_to_result_buf(
@@ -1055,6 +1167,12 @@ impulse_vm_status_t serialize_outputs_to_result_buf(
             pos += static_cast<size_t>(n) * 8u;
         } else if (tag == kVecTagF64 && n > 0u && v->f64_data) {
             std::memcpy(dst + pos, v->f64_data, static_cast<size_t>(n) * 8u);
+            pos += static_cast<size_t>(n) * 8u;
+        } else if (tag == kVecTagF64 && n > 0u && v->f32_ro_data) {
+            for (uint32_t k = 0; k < n; ++k) {
+                double d = v->read_f64_at(k);
+                std::memcpy(dst + pos + static_cast<size_t>(k) * 8u, &d, 8u);
+            }
             pos += static_cast<size_t>(n) * 8u;
         } else if (tag == kVecTagBool3vl && nw > 0u && v->bool_data_bits) {
             std::memcpy(dst + pos, v->bool_data_bits, nw * 8u);
@@ -1319,12 +1437,6 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
         }
     }
 
-    if (!bind_c_abi_params(params, *scratch_ws)) {
-        scratch_ws->status = IMPULSE_VM_ERR_INVALID_OPERAND;
-        impulse_set_last_error("impulse_vm_execute: invalid host parameter binding");
-        return IMPULSE_VM_ERR_INVALID_OPERAND;
-    }
-
     VmSnapshotView view{};
     const VmSnapshotView* view_ptr = nullptr;
     if (snapshot != nullptr) {
@@ -1339,6 +1451,14 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
             }
             view_ptr = &view;
         }
+    }
+
+    impulse_vm_status_t bind_st = bind_c_abi_params(params, view_ptr, *scratch_ws);
+    if (bind_st != IMPULSE_VM_OK) {
+        scratch_ws->status = bind_st;
+        impulse_set_last_error(std::string("impulse_vm_execute: invalid host parameter binding (") +
+                               impulse_vm_status_string(bind_st) + ")");
+        return bind_st;
     }
 
     impulse_vm_status_t st = run_words_unlocked(words, hdr.code_word_count, view_ptr, *scratch_ws, gas, hdr.entry_pc, true);

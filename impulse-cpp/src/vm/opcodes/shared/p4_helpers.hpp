@@ -40,7 +40,7 @@ inline bool p4_is_numeric_vec(const VmVector* v) noexcept {
 }
 
 inline double p4_vec_to_f64(const VmVector& v, uint32_t i) noexcept {
-    if (v.elem_tag == kVecTagF64) return v.f64_data[i];
+    if (v.elem_tag == kVecTagF64) return v.read_f64_at(i);
     if (v.elem_tag == kVecTagU64) return static_cast<double>(static_cast<uint64_t>(v.i64_data[i]));
     return static_cast<double>(v.i64_data[i]);
 }
@@ -229,7 +229,7 @@ inline void p4_write_vec_elem_to_scalar(impulse_vm_workspace_t& ws,
             break;
         }
         case kVecTagF64: {
-            p4_write_f64_scalar(ws, dst, true, col.f64_data[idx]);
+            p4_write_f64_scalar(ws, dst, true, col.read_f64_at(idx));
             break;
         }
         case kVecTagBool3vl: {
@@ -310,7 +310,7 @@ IMPULSE_VM_NOINLINE inline VmVector* p4_gather_from_vec(
                 if (idx_valid && !idx_valid[i]) continue;
                 uint32_t idx = indices[i];
                 if (idx < col.length && col.is_valid_at(idx)) {
-                    out[i] = col.f64_data[idx];
+                    out[i] = col.read_f64_at(idx);
                     valid[i >> 6] |= (1ULL << (i & 63u));
                 }
             }

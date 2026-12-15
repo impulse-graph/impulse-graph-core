@@ -142,7 +142,7 @@ VM_OP_CASE(VEC_DECIMAL_ALU) {
                 if (!va->is_valid_at(i)) continue;
                 int64_t res = 0LL;
                 bool lane_ok = false;
-                impulse_vm_status_t st = dec_f64_to_dec(va->f64_data[i], lo, hi, &res, &lane_ok);
+                impulse_vm_status_t st = dec_f64_to_dec(va->read_f64_at(i), lo, hi, &res, &lane_ok);
                 if (st != IMPULSE_VM_OK) { ws.status = st; VM_DISPATCH(); }
                 if (lane_ok) {
                     out[i] = res;

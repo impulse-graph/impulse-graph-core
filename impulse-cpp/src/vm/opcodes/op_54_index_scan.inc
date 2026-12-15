@@ -132,7 +132,7 @@ VM_OP_CASE(INDEX_SCAN) {
                             while (l < r) {
                                 uint32_t mid = l + ((r - l) >> 1);
                                 uint32_t u = read_perm_u(mid);
-                                if (u < n && col->is_valid_at(u) && !std::isnan(col->f64_data[u]) && col->f64_data[u] < key) l = mid + 1u;
+                                if (u < n && col->is_valid_at(u) && !std::isnan(col->read_f64_at(u)) && col->read_f64_at(u) < key) l = mid + 1u;
                                 else r = mid;
                             }
                             return l;
@@ -142,7 +142,7 @@ VM_OP_CASE(INDEX_SCAN) {
                             while (l < r) {
                                 uint32_t mid = l + ((r - l) >> 1);
                                 uint32_t u = read_perm_u(mid);
-                                if (u < n && col->is_valid_at(u) && !std::isnan(col->f64_data[u]) && col->f64_data[u] <= key) l = mid + 1u;
+                                if (u < n && col->is_valid_at(u) && !std::isnan(col->read_f64_at(u)) && col->read_f64_at(u) <= key) l = mid + 1u;
                                 else r = mid;
                             }
                             return l;
@@ -152,7 +152,7 @@ VM_OP_CASE(INDEX_SCAN) {
                             while (l < r) {
                                 uint32_t mid = l + ((r - l) >> 1);
                                 uint32_t u = read_perm_u(mid);
-                                if (u < n && col->is_valid_at(u) && !std::isnan(col->f64_data[u])) l = mid + 1u;
+                                if (u < n && col->is_valid_at(u) && !std::isnan(col->read_f64_at(u))) l = mid + 1u;
                                 else r = mid;
                             }
                             return l;
@@ -174,7 +174,7 @@ VM_OP_CASE(INDEX_SCAN) {
                             if (!kept) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
                             for (uint32_t pos = start_pos; pos < end_pos; ++pos) {
                                 uint32_t u = read_perm_u(pos);
-                                if (u < n && col->is_valid_at(u) && !std::isnan(col->f64_data[u])) kept[kept_cnt++] = u;
+                                if (u < n && col->is_valid_at(u) && !std::isnan(col->read_f64_at(u))) kept[kept_cnt++] = u;
                             }
                             if (kept_cnt > 1u) std::sort(kept, kept + kept_cnt);
                         }
@@ -303,7 +303,7 @@ VM_OP_CASE(INDEX_SCAN) {
                 break;
             }
             case kVecTagF64: {
-                double x = col->f64_data[u];
+                double x = col->read_f64_at(u);
                 if (!std::isnan(lo_f)) {
                     switch (subop) {
                         case 0: keep = (x == lo_f); break;

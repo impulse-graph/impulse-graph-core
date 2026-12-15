@@ -64,7 +64,7 @@ VM_OP_CASE(COALESCE) {
             for (uint32_t i = 0; i < n; ++i) {
                 if (!p4_lane_active(mask, i)) continue;
                 if (va->is_valid_at(i)) {
-                    out[i] = va->f64_data[i]; out_valid[i >> 6] |= (1ULL << (i & 63u));
+                    out[i] = va->read_f64_at(i); out_valid[i >> 6] |= (1ULL << (i & 63u));
                 } else if (scalar_rhs) {
                     if (sv) { out[i] = sr; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
                 } else if (vb->is_valid_at(i)) {

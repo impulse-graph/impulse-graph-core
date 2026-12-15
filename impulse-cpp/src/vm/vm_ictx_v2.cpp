@@ -98,8 +98,9 @@ void serialize_vec(ByteBuf& b, const VmVector& v) {
                     b.add_u8(0u);
                 } else {
                     b.add_u8(1u);
+                    double val = v.read_f64_at(i);
                     uint64_t bits = 0;
-                    std::memcpy(&bits, &v.f64_data[i], 8);
+                    std::memcpy(&bits, &val, 8);
                     b.add_u64_le(bits);
                 }
             }

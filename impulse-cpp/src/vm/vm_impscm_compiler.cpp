@@ -6521,6 +6521,55 @@ ImpScmCompileResult ImpScmCompiler::compile_with_flags(
                                static_cast<uint16_t>(pid), dom);
                 ctx.env[pname] = TypedVal::frontier(f, dom);
                 ctx.param_schema.push_back({pname, pid, "FRONTIER", false, 0, 0, dom});
+            } else if (ty->kind == SExprKind::List &&
+                       (ty->elems.size() == 2 || ty->elems.size() == 3) &&
+                       ty->elems[0]->kind == SExprKind::Symbol && ty->elems[0]->text == "vec") {
+                // Accept (vec f32), (vec f32 "Domain"), or (vec "Domain" f32)
+                std::string elem_sym;
+                uint16_t dom = 0xFFFFu;
+                if (ty->elems.size() == 2) {
+                    if (ty->elems[1]->kind != SExprKind::Symbol) {
+                        throw std::runtime_error("PARSE_ERROR: malformed (vec elem_type [\"Domain\"])");
+                    }
+                    elem_sym = ty->elems[1]->text;
+                } else {
+                    if (ty->elems[1]->kind == SExprKind::Symbol && ty->elems[2]->kind == SExprKind::String) {
+                        elem_sym = ty->elems[1]->text;
+                        dom = ctx.resolve_domain(ty->elems[2]->text);
+                    } else if (ty->elems[1]->kind == SExprKind::String && ty->elems[2]->kind == SExprKind::Symbol) {
+                        dom = ctx.resolve_domain(ty->elems[1]->text);
+                        elem_sym = ty->elems[2]->text;
+                    } else {
+                        throw std::runtime_error("PARSE_ERROR: malformed (vec elem_type \"Domain\")");
+                    }
+                }
+                ValBank vb = ValBank::VecF64;
+                uint16_t vtag = 3u; // F64
+                std::string ptype = "VEC<F64>";
+                if (elem_sym == "f32" || elem_sym == "f64") {
+                    vb = ValBank::VecF64;
+                    vtag = 3u;
+                    ptype = (elem_sym == "f32") ? "VEC<F32>" : "VEC<F64>";
+                } else if (elem_sym == "i64" || elem_sym == "i32") {
+                    vb = ValBank::VecI64;
+                    vtag = 1u;
+                    ptype = "VEC<I64>";
+                } else if (elem_sym == "u64" || elem_sym == "u32") {
+                    vb = ValBank::VecU64;
+                    vtag = 2u;
+                    ptype = "VEC<U64>";
+                } else if (elem_sym == "bool") {
+                    vb = ValBank::VecBool;
+                    vtag = 4u;
+                    ptype = "VEC<BOOL>";
+                } else {
+                    throw std::runtime_error("PARSE_ERROR: unsupported vec element type '" + elem_sym + "'");
+                }
+                uint8_t v = ctx.alloc_v();
+                ctx.b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, v, 0, 0, 0,
+                               static_cast<uint16_t>(pid), vtag);
+                ctx.env[pname] = TypedVal::vec(vb, v, dom);
+                ctx.param_schema.push_back({pname, pid, ptype, false, 0, 0, dom});
             } else if (ty->kind == SExprKind::List && ty->elems.size() == 3 &&
                        ty->elems[0]->kind == SExprKind::Symbol && ty->elems[0]->text == "decimal") {
                 TypeSpec ts = CompilerCtx::parse_scalar_type_spec(ty);

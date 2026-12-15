@@ -130,15 +130,17 @@ struct VmStrSlice {
 
 /** Typed nullable vector (V0..V15, const pool, params, outputs). */
 struct VmVector {
-    uint8_t  elem_tag = kVecTagI64;
-    bool     nullable = false;
-    uint32_t length   = 0;
+    uint8_t  elem_tag        = kVecTagI64;
+    bool     nullable        = false;
+    bool     f32_nan_as_null = false;   // Treat NaN in f32_ro_data as Kleene NULL
+    uint32_t length          = 0;
 
-    int64_t*     i64_data       = nullptr; // TAG_I64, TAG_U64
-    double*      f64_data       = nullptr; // TAG_F64
-    uint64_t*    valid_bits     = nullptr; // nullptr => all valid
-    uint64_t*    bool_data_bits = nullptr; // TAG_BOOL_3VL (data & ~valid == 0)
-    VmStrSlice* str_data       = nullptr; // TAG_STR
+    int64_t*     i64_data        = nullptr; // TAG_I64, TAG_U64
+    double*      f64_data        = nullptr; // TAG_F64 (owned/borrowed double*)
+    const float* f32_ro_data     = nullptr; // TAG_F64 Option B: read-only mmap/caller float* (widened on read)
+    uint64_t*    valid_bits      = nullptr; // nullptr => all valid
+    uint64_t*    bool_data_bits  = nullptr; // TAG_BOOL_3VL (data & ~valid == 0)
+    VmStrSlice*  str_data        = nullptr; // TAG_STR
 
     uint32_t     emb_dim        = 0;
     double**     emb_rows       = nullptr; // TAG_EMB (nullptr row => NULL)
@@ -158,10 +160,25 @@ struct VmVector {
         if (elem_tag == kVecTagEmb) {
             return emb_rows != nullptr && emb_rows[idx] != nullptr;
         }
-        if (valid_bits == nullptr) {
-            return true;
+        if (valid_bits != nullptr && (((valid_bits[idx >> 6] >> (idx & 63u)) & 1ULL) == 0ULL)) {
+            return false;
         }
-        return ((valid_bits[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL;
+        if (f32_ro_data != nullptr && f32_nan_as_null) {
+            return !std::isnan(f32_ro_data[idx]);
+        }
+        return true;
+    }
+
+    inline bool has_f64_backing() const noexcept {
+        return f64_data != nullptr || f32_ro_data != nullptr;
+    }
+
+    inline double read_f64_at(uint32_t idx) const noexcept {
+        if (f32_ro_data != nullptr) {
+            double d = static_cast<double>(f32_ro_data[idx]);
+            return (f32_nan_as_null && std::isnan(d)) ? 0.0 : d;
+        }
+        return f64_data[idx];
     }
 
     inline bool bool_data_at(uint32_t idx) const noexcept {
@@ -328,6 +345,47 @@ struct VmFrontier {
         return true;
     }
 
+    bool init_from_dense_bitset(VmArena& arena,
+                                uint16_t dom_id,
+                                uint64_t dom_card,
+                                const uint64_t* words,
+                                uint32_t nwords,
+                                bool borrow_zero_copy,
+                                const impulse_vm_geometry_t& geom) noexcept {
+        const uint32_t expected_words = (dom_card > 0u) ? static_cast<uint32_t>((dom_card + 63ULL) >> 6) : 0u;
+        if (nwords != expected_words) return false;
+        if (expected_words > 0u && !words) return false;
+        if (expected_words > 0u && (dom_card & 63ULL) != 0ULL) {
+            const uint64_t tail_mask = ~((1ULL << (dom_card & 63ULL)) - 1ULL);
+            if ((words[expected_words - 1u] & tail_mask) != 0ULL) return false;
+        }
+        uint64_t card = 0ULL;
+        for (uint32_t wi = 0u; wi < expected_words; ++wi) {
+            card += static_cast<uint64_t>(std::popcount(words[wi]));
+        }
+        if (card == 0ULL) {
+            reset_empty(dom_id, dom_card);
+            return true;
+        }
+        uint64_t* bits_ptr = nullptr;
+        if (borrow_zero_copy && ((reinterpret_cast<uintptr_t>(words) & 7u) == 0u)) {
+            bits_ptr = const_cast<uint64_t*>(words);
+        } else {
+            bits_ptr = arena.alloc_array<uint64_t>(expected_words, 64);
+            if (!bits_ptr) return false;
+            std::memcpy(bits_ptr, words, static_cast<size_t>(expected_words) * sizeof(uint64_t));
+        }
+        reset_empty(dom_id, dom_card);
+        node_count = static_cast<uint32_t>(card);
+        cached_card = static_cast<int64_t>(card);
+        nodes = nullptr;
+        dense_bits = bits_ptr;
+        dense_words = expected_words;
+        tier = compute_tier(geom, dom_card, node_count, false);
+        if (tier == kTier0Inline || tier == kTier1Paged) tier = kTier2Dense;
+        return true;
+    }
+
     bool init_multi_lane(VmArena& arena,
                          uint16_t dom_id,
                          uint64_t dom_card,
@@ -421,18 +479,18 @@ struct VmConstPoolEntry {
     VmStrSlice   str{};
 };
 
-enum class ParamKind : uint8_t { Empty = 0, Scalar = 1, Str = 2, Frontier = 3, MultiLane = 4, Vec = 5 };
+enum class ParamKind : uint8_t { Empty = 0, Scalar = 1, Str = 2, Frontier = 3, MultiLane = 4, Vec = 5, FrontierBitset = 6 };
 
 struct VmParamEntry {
     ParamKind   kind         = ParamKind::Empty;
     uint32_t    id           = 0;
     uint8_t     scalar_type  = 0;
-    bool        scalar_valid = false;
+    bool        scalar_valid = false;   // also f_bitset_borrow when kind == FrontierBitset
     uint64_t    scalar_bits  = 0;
-    VmStrSlice str{};
+    VmStrSlice  str{};
     uint16_t    dom_id       = 0;
-    uint64_t*   f_ids        = nullptr;
-    uint32_t    f_len        = 0;
+    uint64_t*   f_ids        = nullptr; // also f_bitset_words when kind == FrontierBitset
+    uint32_t    f_len        = 0;       // also f_bitset_card when kind == FrontierBitset
     uint8_t     ml_width     = 64;
     uint8_t     ml_active    = 0;
     uint64_t*   ml_nodes     = nullptr;

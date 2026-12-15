@@ -32,9 +32,9 @@ VM_OP_CASE(VEC_MATH_ARITH) {
     if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(double));
     std::memset(out_valid, 0, vwords * sizeof(uint64_t));
 
-    if (!mask && va->elem_tag == kVecTagF64 && n > 0u &&
+    if (!mask && va->elem_tag == kVecTagF64 && va->f64_data != nullptr && n > 0u &&
         (subop <= 3u || subop == 8u || subop == 9u || subop == 10u || subop == 12u || subop == 13u) &&
-        (!is_binary || scalar_rhs || (vb && vb->elem_tag == kVecTagF64))) {
+        (!is_binary || scalar_rhs || (vb && vb->elem_tag == kVecTagF64 && vb->f64_data != nullptr))) {
         if (!is_binary) {
             simd::f64_arith_unary(subop, va->f64_data, out, n);
             simd::f64_pack_valid_words(out, va->valid_bits, nullptr, false, false, out_valid, n);
