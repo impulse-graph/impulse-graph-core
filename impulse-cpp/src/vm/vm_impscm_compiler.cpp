@@ -3845,6 +3845,244 @@ struct CompilerCtx {
             return TypedVal::frontier(dst, out_dom);
         }
 
+        if (head == "spmv") {
+            // Canonical: (spmv :fwd|:rev semiring "REL" f [rhs] [:edge-attr "w"] [:mask m] [:accum init] [:fixpoint|:dag])
+            // Legacy ImpK shorthand: (spmv :fwd|:rev "REL" f rhs ["edge-attr"])
+            if (e->elems.size() < 5u || e->elems[1]->kind != SExprKind::Keyword) {
+                throw std::runtime_error("PARSE_ERROR: spmv expects (spmv :fwd|:rev [semiring] \"REL\" f [rhs] [options...])");
+            }
+            const std::string& dir = e->elems[1]->text;
+            const bool is_rev = (dir == ":rev");
+            if (!is_rev && dir != ":fwd") {
+                throw std::runtime_error("PARSE_ERROR: spmv expects :fwd or :rev");
+            }
+
+            std::string semiring;
+            std::string rel_name;
+            SExprPtr src_f_expr;
+            SExprPtr rhs_expr;
+            std::string edge_attr_name;
+            bool has_edge_attr = false;
+            SExprPtr mask_expr;
+            SExprPtr accum_expr;
+            bool is_fixpoint = false;
+            bool is_dag = false;
+
+            const auto& arg2 = e->elems[2];
+            if (arg2->kind == SExprKind::Keyword) {
+                semiring = arg2->text;
+                if (e->elems[3]->kind != SExprKind::String) {
+                    throw std::runtime_error("PARSE_ERROR: spmv expects relation string");
+                }
+                rel_name = e->elems[3]->text;
+                src_f_expr = e->elems[4];
+                size_t opt_idx = 5u;
+                if (semiring != ":first-src") {
+                    if (e->elems.size() < 6u) {
+                        throw std::runtime_error("PARSE_ERROR: spmv '" + semiring + "' requires rhs argument");
+                    }
+                    rhs_expr = e->elems[5];
+                    opt_idx = 6u;
+                }
+                for (size_t i = opt_idx; i < e->elems.size(); ++i) {
+                    if (e->elems[i]->kind != SExprKind::Keyword) {
+                        throw std::runtime_error("PARSE_ERROR: expected spmv option keyword");
+                    }
+                    const std::string& kw = e->elems[i]->text;
+                    if (kw == ":edge-attr") {
+                        if (i + 1u >= e->elems.size() || e->elems[i + 1u]->kind != SExprKind::String) {
+                            throw std::runtime_error("PARSE_ERROR: spmv :edge-attr requires attribute name");
+                        }
+                        if (has_edge_attr) {
+                            throw std::runtime_error("PARSE_ERROR: duplicate spmv :edge-attr");
+                        }
+                        edge_attr_name = e->elems[++i]->text;
+                        has_edge_attr = true;
+                    } else if (kw == ":mask") {
+                        if (i + 1u >= e->elems.size()) {
+                            throw std::runtime_error("PARSE_ERROR: spmv :mask requires frontier argument");
+                        }
+                        if (mask_expr) {
+                            throw std::runtime_error("PARSE_ERROR: duplicate spmv :mask");
+                        }
+                        mask_expr = e->elems[++i];
+                    } else if (kw == ":accum") {
+                        if (i + 1u >= e->elems.size()) {
+                            throw std::runtime_error("PARSE_ERROR: spmv :accum requires vector argument");
+                        }
+                        if (accum_expr) {
+                            throw std::runtime_error("PARSE_ERROR: duplicate spmv :accum");
+                        }
+                        accum_expr = e->elems[++i];
+                    } else if (kw == ":fixpoint") {
+                        is_fixpoint = true;
+                    } else if (kw == ":dag") {
+                        is_dag = true;
+                    } else {
+                        throw std::runtime_error("PARSE_ERROR: unknown spmv option '" + kw + "'");
+                    }
+                }
+            } else if (arg2->kind == SExprKind::String) {
+                // Backward-compatible ImpK shorthand: (spmv :fwd|:rev "REL" f rhs ["edge-attr"])
+                if (e->elems.size() > 6u) {
+                    throw std::runtime_error("PARSE_ERROR: spmv shorthand expects 5 or 6 elements");
+                }
+                semiring = ":plus-times";
+                rel_name = arg2->text;
+                src_f_expr = e->elems[3];
+                rhs_expr = e->elems[4];
+                if (e->elems.size() == 6u) {
+                    if (e->elems[5]->kind != SExprKind::String) {
+                        throw std::runtime_error("PARSE_ERROR: spmv edge attr must be string");
+                    }
+                    edge_attr_name = e->elems[5]->text;
+                    has_edge_attr = true;
+                }
+            } else {
+                throw std::runtime_error("PARSE_ERROR: spmv expects semiring keyword or relation string as 2nd argument");
+            }
+
+            if (is_fixpoint && is_dag) {
+                throw std::runtime_error("PARSE_ERROR: spmv :fixpoint and :dag are mutually exclusive");
+            }
+
+            uint8_t sub = 0u;
+            if (is_dag) {
+                if (!is_rev && semiring == ":min-plus") sub = subop::kSPMV_FWD_MIN_PLUS_DAG;
+                else if (is_rev && semiring == ":min-plus") sub = subop::kSPMV_REV_MIN_PLUS_DAG;
+                else if (!is_rev && semiring == ":max-plus") sub = subop::kSPMV_FWD_MAX_PLUS_DAG;
+                else {
+                    throw std::runtime_error("PARSE_ERROR: unsupported spmv :dag combination (" + dir + " " + semiring + ")");
+                }
+            } else if (is_fixpoint) {
+                if (!is_rev && semiring == ":min-plus") sub = subop::kSPMV_FWD_MIN_PLUS_FIXPOINT;
+                else if (is_rev && semiring == ":min-plus") sub = subop::kSPMV_REV_MIN_PLUS_FIXPOINT;
+                else if (!is_rev && semiring == ":max-plus") sub = subop::kSPMV_FWD_MAX_PLUS_FIXPOINT;
+                else if (is_rev && semiring == ":max-plus") sub = subop::kSPMV_REV_MAX_PLUS_FIXPOINT;
+                else {
+                    throw std::runtime_error("PARSE_ERROR: unsupported spmv :fixpoint combination (" + dir + " " + semiring + ")");
+                }
+            } else {
+                if (!is_rev && semiring == ":plus-times") sub = subop::kSPMV_FWD_PLUS_TIMES;
+                else if (is_rev && semiring == ":plus-times") sub = subop::kSPMV_REV_PLUS_TIMES;
+                else if (!is_rev && semiring == ":min-plus") sub = subop::kSPMV_FWD_MIN_PLUS;
+                else if (is_rev && semiring == ":min-plus") sub = subop::kSPMV_REV_MIN_PLUS;
+                else if (!is_rev && semiring == ":max-plus") sub = subop::kSPMV_FWD_MAX_PLUS;
+                else if (!is_rev && semiring == ":max-times") sub = subop::kSPMV_FWD_MAX_TIMES;
+                else if (!is_rev && semiring == ":min-max") sub = subop::kSPMV_FWD_MIN_MAX;
+                else if (!is_rev && semiring == ":first-src") sub = subop::kSPMV_FWD_FIRST_SRC;
+                else if (!is_rev && semiring == ":argmin-plus") sub = subop::kSPMV_FWD_ARGMIN_PLUS;
+                else {
+                    throw std::runtime_error("PARSE_ERROR: unsupported spmv combination (" + dir + " " + semiring + ")");
+                }
+            }
+
+            if (accum_expr && sub >= subop::kSPMV_FWD_FIRST_SRC) {
+                throw std::runtime_error("PARSE_ERROR: spmv :accum is forbidden on :first-src, :argmin-plus, :fixpoint, and :dag");
+            }
+            if (has_edge_attr && sub == subop::kSPMV_FWD_FIRST_SRC) {
+                throw std::runtime_error("PARSE_ERROR: spmv :first-src forbids :edge-attr");
+            }
+
+            RelInfo rel = resolve_rel(rel_name);
+            if ((is_fixpoint || is_dag) && rel.src_dom != rel.tgt_dom) {
+                throw std::runtime_error("DOMAIN_MISMATCH: spmv " + std::string(is_dag ? ":dag" : ":fixpoint") +
+                                         " requires endo-relation (src_dom == tgt_dom) on '" + rel_name + "'");
+            }
+            // Note: rev_min_plus_dag (subop 14) executes via CSR pull (zero CSC required).
+            const bool uses_csc = is_rev && (sub != subop::kSPMV_REV_MIN_PLUS_DAG);
+            if (snap && rel.rel_idx < snap->relations.size()) {
+                const auto& rd = snap->relations[rel.rel_idx];
+                if (uses_csc && rd.csc_row_off_bytes == 0u) {
+                    throw std::runtime_error("MISSING_TOPOLOGY: relation '" + rel_name + "' does not have reverse CSC topology");
+                }
+                if (!uses_csc && rd.csr_row_off_bytes == 0u) {
+                    throw std::runtime_error("MISSING_TOPOLOGY: relation '" + rel_name + "' does not have forward CSR topology");
+                }
+            }
+
+            const uint16_t expected_src_dom = is_rev ? rel.tgt_dom : rel.src_dom;
+            const uint16_t out_dom = is_rev ? rel.src_dom : rel.tgt_dom;
+
+            uint16_t attr_id = 0xFFFFu;
+            if (has_edge_attr) {
+                AttrInfo ai = resolve_edge_attr(rel, edge_attr_name);
+                attr_id = ai.attr_id;
+            }
+
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal src_f = eval_expr(src_f_expr);
+            if (src_f.bank != ValBank::Frontier) {
+                throw std::runtime_error("TYPE_MISMATCH: spmv expects 1-bit FRONTIER");
+            }
+            if (src_f.dom_id != expected_src_dom) {
+                throw std::runtime_error("DOMAIN_MISMATCH: spmv source frontier domain mismatch on '" + rel_name + "'");
+            }
+            pin_f(src_f);
+
+            uint8_t flags = 0u;
+            uint8_t s2 = 0u;
+            if (rhs_expr) {
+                TypedVal rhs = eval_expr(rhs_expr);
+                if (is_vec_bank(rhs.bank)) {
+                    if (rhs.bank == ValBank::VecDecimal || (!is_float_bank(rhs.bank) && !is_int_bank(rhs.bank))) {
+                        throw std::runtime_error("TYPE_MISMATCH: spmv expects numeric non-decimal vector");
+                    }
+                    if (rhs.dom_id != 0xFFFFu && rhs.dom_id != expected_src_dom) {
+                        throw std::runtime_error("DOMAIN_MISMATCH: spmv vector domain mismatch on '" + rel_name + "'");
+                    }
+                    pin_v(rhs);
+                    s2 = rhs.reg;
+                } else if (rhs.bank == ValBank::ScalarF64) {
+                    pin_r(rhs);
+                    s2 = rhs.reg;
+                    flags |= FLAG_SCALAR_RHS;
+                } else {
+                    throw std::runtime_error("TYPE_MISMATCH: spmv expects numeric vector or f64 scalar rhs");
+                }
+            }
+
+            uint8_t s3 = 0u;
+            if (mask_expr) {
+                TypedVal mask_f = eval_expr(mask_expr);
+                if (mask_f.bank != ValBank::Frontier) {
+                    throw std::runtime_error("TYPE_MISMATCH: spmv :mask expects 1-bit FRONTIER");
+                }
+                if (mask_f.dom_id != out_dom) {
+                    throw std::runtime_error("DOMAIN_MISMATCH: spmv :mask domain mismatch on '" + rel_name + "'");
+                }
+                pin_f(mask_f);
+                s3 = mask_f.reg;
+                flags |= FLAG_MASKED_S3;
+            }
+
+            bool has_accum = false;
+            TypedVal accum_v{};
+            if (accum_expr) {
+                accum_v = eval_expr(accum_expr);
+                if (!is_vec_bank(accum_v.bank) || accum_v.bank == ValBank::VecDecimal ||
+                    (!is_float_bank(accum_v.bank) && !is_int_bank(accum_v.bank))) {
+                    throw std::runtime_error("TYPE_MISMATCH: spmv :accum expects numeric non-decimal vector");
+                }
+                if (accum_v.dom_id != 0xFFFFu && accum_v.dom_id != out_dom) {
+                    throw std::runtime_error("DOMAIN_MISMATCH: spmv :accum domain mismatch on '" + rel_name + "'");
+                }
+                pin_v(accum_v);
+                flags |= FLAG_ACCUM;
+                has_accum = true;
+            }
+
+            uint8_t dst_v = alloc_v();
+            if (has_accum) {
+                b.emit(Opcode::OP_MOV, subop::kMOV_V, 0, dst_v, accum_v.reg, 0, 0, 0);
+            }
+            b.emit_u16(Opcode::OP_SPMV, sub, flags, dst_v, src_f.reg, s2, s3, rel.rel_id, attr_id);
+            ValBank out_bank = (sub == subop::kSPMV_FWD_FIRST_SRC || sub == subop::kSPMV_FWD_ARGMIN_PLUS)
+                                   ? ValBank::VecU64
+                                   : ValBank::VecF64;
+            return TypedVal::vec(out_bank, dst_v, out_dom);
+        }
+
         if (head == "set-union" || head == "set-intersect" || head == "set-diff" || head == "set-sym-diff") {
             if (e->elems.size() != 3) throw std::runtime_error("PARSE_ERROR: set-op requires 2 frontiers");
             PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
