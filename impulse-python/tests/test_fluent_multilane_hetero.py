@@ -8,10 +8,8 @@ import os
 import tempfile
 import types
 
-import networkx as nx
 import numpy as np
 import pytest
-import scipy.sparse as sp
 
 from impulse_graph import Snapshot, Writer
 
@@ -169,6 +167,7 @@ def test_multilane_groups_and_reduce_and():
 
 
 def test_networkx_string_keys_fluent_and_fixpoint():
+    nx = pytest.importorskip("networkx")
     G = nx.DiGraph()
     G.add_edges_from([
         ("A", "B"),
@@ -207,7 +206,8 @@ def test_networkx_string_keys_fluent_and_fixpoint():
             assert common == {"C", "D"}
 
 
-def test_scipy_and_pyg_hetero_mock_and_bounds():
+def test_scipy_named_relation_and_csc():
+    sp = pytest.importorskip("scipy.sparse")
     # SciPy with named relation + reverse CSC
     A = sp.csr_matrix(
         ([1, 1, 1], ([0, 1, 2], [1, 2, 3])),
@@ -221,6 +221,9 @@ def test_scipy_and_pyg_hetero_mock_and_bounds():
             assert snap.domain("Node").from_node(0).out("LINK").out("LINK").to_list() == [2]
             assert snap.domain("Node").from_node(3).in_("LINK").in_("LINK").to_list() == [1]
 
+
+def test_pyg_hetero_mock_and_bounds():
+    with tempfile.TemporaryDirectory() as d:
         # Mock PyG HeteroData
         class _MockStore:
             def __init__(self, num_nodes=None, edge_index=None):
