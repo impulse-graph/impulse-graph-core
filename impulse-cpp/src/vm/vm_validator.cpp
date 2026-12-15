@@ -126,6 +126,9 @@ impulse_vm_status_t validate_word(uint64_t w) noexcept {
                 mbz_ok = mask || s3 == 0;
             }
             break;
+        case Opcode::OP_VEC_LUT2D:
+            mbz_ok = ext && (mask || s3 == 0) && (imm_hi == 0u) && (subop < 2u || imm_lo == 0u);
+            break;
         case Opcode::OP_VEC_INIT:
             mbz_ok = (s1 == 0);
             break;
@@ -200,6 +203,7 @@ WriteBank writes_bank_inside_morsel(uint8_t op, uint8_t subop) noexcept {
         case Opcode::OP_VEC_POINT:
         case Opcode::OP_VECTOR_RERANK:
         case Opcode::OP_VEC_DECIMAL_ALU:
+        case Opcode::OP_VEC_LUT2D:
             return kWriteV;
         default:
             return kWriteNone;
@@ -258,6 +262,8 @@ bool has_uninitialized_morsel_v_read(uint8_t op, uint8_t subop, bool scalar,
                 || (has_s2 && !scalar && check_uninit(s2, wv))
                 || (subop == 4u && check_uninit(s3, wv));
         }
+        case Opcode::OP_VEC_LUT2D:
+            return check_uninit(s1, wv) || (!scalar && check_uninit(s2, wv));
         case Opcode::OP_VEC_BLEND:
             return check_uninit(s1, wv)
                 || (!scalar && check_uninit(s2, wv))
@@ -435,6 +441,12 @@ impulse_vm_validation_t validate_words_in_arena(
             }
             if (IMP_OPCODE(w2) != static_cast<uint8_t>(Opcode::OP_EXTENSION_PAYLOAD)) {
                 return {IMPULSE_VM_ERR_VALIDATION_FAILED, static_cast<uint32_t>(pc + 1)};
+            }
+            if (IMP_OPCODE(w) == static_cast<uint8_t>(Opcode::OP_VEC_LUT2D)) {
+                uint32_t ehi = IMP_IMM32(w2);
+                if ((ehi >> 8) != 0u || (IMP_SUBOP(w) < 2u && ((ehi >> 4) & 0xFu) != 0u)) {
+                    return {IMPULSE_VM_ERR_VALIDATION_FAILED, static_cast<uint32_t>(pc + 1)};
+                }
             }
             pc += 2;
         } else {

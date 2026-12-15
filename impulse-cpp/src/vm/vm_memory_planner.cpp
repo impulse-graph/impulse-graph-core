@@ -1015,7 +1015,8 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 case Opcode::OP_VEC_TERNARY:
                 case Opcode::OP_VEC_BLEND:
                 case Opcode::OP_COALESCE:
-                case Opcode::OP_VEC_DECIMAL_ALU: {
+                case Opcode::OP_VEC_DECIMAL_ALU:
+                case Opcode::OP_VEC_LUT2D: {
                     if (in_morsel && dst >= 8u) {
                         mark_v_card(dst, static_cast<uint64_t>(kMorselMax), true, changed);
                     } else {
@@ -1744,6 +1745,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 case Opcode::OP_VEC_BLEND:
                 case Opcode::OP_COALESCE:
                 case Opcode::OP_VEC_DECIMAL_ALU:
+                case Opcode::OP_VEC_LUT2D:
                 case Opcode::OP_VEC_INIT:
                 case Opcode::OP_LANE_REDUCE_ATTR:
                 case Opcode::OP_LANE_STATE_REDUCE: {

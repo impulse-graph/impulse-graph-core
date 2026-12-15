@@ -261,6 +261,7 @@ static impulse_vm_status_t run_words_unlocked(
     #include "opcodes/op_56_map_dense_to_keys.inc"
     #include "opcodes/op_57_collect.inc"
     #include "opcodes/op_58_vec_decimal_alu.inc"
+    #include "opcodes/op_59_vec_lut2d.inc"
 
     // --- Pillar 5: Multi-Lane, Vector ANN/Rerank/Pool & MITra LANE_STATE (0x60..0x6F) ---
     #include "opcodes/op_60_lane_init_seeds.inc"

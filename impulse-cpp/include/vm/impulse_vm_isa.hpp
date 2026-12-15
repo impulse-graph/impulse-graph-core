@@ -77,6 +77,7 @@
   X(OP_MAP_DENSE_TO_KEYS, 0x56, MAP_DENSE_TO_KEYS, 4, 0x0, 0x0007, Forbidden) \
   X(OP_COLLECT, 0x57, COLLECT, 4, 0x1, 0x001F, Forbidden) \
   X(OP_VEC_DECIMAL_ALU, 0x58, VEC_DECIMAL_ALU, 4, 0x3, 0xFFFF, BodyOk) \
+  X(OP_VEC_LUT2D, 0x59, VEC_LUT2D, 4, 0xB, 0x000F, BodyOk) \
   X(OP_LANE_INIT_SEEDS, 0x60, LANE_INIT_SEEDS, 5, 0x0, 0x0003, Forbidden) \
   X(OP_LANE_INIT_GROUPS, 0x61, LANE_INIT_GROUPS, 5, 0x4, 0x0001, Forbidden) \
   X(OP_LANE_WALK, 0x63, LANE_WALK, 5, 0x5, 0x03FF, Forbidden) \
@@ -114,7 +115,7 @@ namespace impulse::vm {
 
 inline constexpr uint32_t kImpbMagic = 0x494D5042u;
 inline constexpr uint16_t kImpbVersion = 11u;
-inline constexpr std::size_t kActiveOpcodeCount = 80u;
+inline constexpr std::size_t kActiveOpcodeCount = 81u;
 
 enum ModifierFlag : uint8_t {
   FLAG_MASKED_S3  = 0x1u,
@@ -618,6 +619,10 @@ inline constexpr uint8_t kVEC_DECIMAL_ALU_DEC_TO_F64 = 12u;
 inline constexpr uint8_t kVEC_DECIMAL_ALU_ROUND_SCALE = 13u;
 inline constexpr uint8_t kVEC_DECIMAL_ALU_TRUNC_SCALE = 14u;
 inline constexpr uint8_t kVEC_DECIMAL_ALU_MUL_DIV_SAFE_R = 15u;
+inline constexpr uint8_t kVEC_LUT2D_SINGLE_CLAMP = 0u;
+inline constexpr uint8_t kVEC_LUT2D_SINGLE_EXTRAP = 1u;
+inline constexpr uint8_t kVEC_LUT2D_INDEXED_CLAMP = 2u;
+inline constexpr uint8_t kVEC_LUT2D_INDEXED_EXTRAP = 3u;
 inline constexpr uint8_t kLANE_INIT_SEEDS_AUTO_WIDTH = 0u;
 inline constexpr uint8_t kLANE_INIT_SEEDS_FORCE_W64 = 1u;
 inline constexpr uint8_t kLANE_INIT_GROUPS_GROUPS = 0u;
