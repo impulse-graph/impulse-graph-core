@@ -282,6 +282,18 @@ impulse_status_t impulse_writer_set_relation_csc_edge_ids(
     } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_IO_FAILURE)
 }
 
+impulse_status_t impulse_writer_set_relation_name(
+    impulse_writer_t* writer,
+    uint16_t relation_index,
+    const char* name
+) {
+    if (!writer || relation_index >= writer->relations.size()) return IMPULSE_ERR_INVALID_ARGUMENT;
+    try {
+        writer->relations[relation_index].name = name ? name : "";
+        return IMPULSE_OK;
+    } IMPULSE_C_ABI_CATCH_STATUS(IMPULSE_ERR_BUFFER_OVERFLOW, IMPULSE_ERR_IO_FAILURE)
+}
+
 impulse_status_t impulse_writer_add_attribute(
     impulse_writer_t* writer,
     uint16_t relation_index,
