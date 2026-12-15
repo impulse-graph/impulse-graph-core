@@ -1535,8 +1535,9 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 case Opcode::OP_VEC_BLEND:
                 case Opcode::OP_VEC_POINT:
                 case Opcode::OP_VEC_DECIMAL_ALU:
+                case Opcode::OP_VEC_LUT2D:
                 case Opcode::OP_VECTOR_RERANK:
-                    vm_exec_morsel_p4_op(ws, &view, bw);
+                    vm_exec_morsel_p4_op(ws, &view, bw, program, word_count);
                     break;
                 default:
                     ws.status = IMPULSE_VM_ERR_INVALID_OPCODE;

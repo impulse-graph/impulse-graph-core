@@ -299,8 +299,13 @@ static impulse_vm_status_t run_words_unlocked(
 bool vm_exec_morsel_p4_op(
     impulse_vm_workspace_t& ws,
     const VmSnapshotView* snap,
-    uint64_t w
+    uint64_t w,
+    const uint64_t* words,
+    size_t word_count
 ) noexcept {
+    (void)snap;
+    (void)words;
+    (void)word_count;
     const uint8_t _dop = IMP_OPCODE(w);
 #define VM_OP_CASE(NAME) case static_cast<uint8_t>(Opcode::OP_##NAME):
 #define VM_DISPATCH() return true
@@ -321,6 +326,7 @@ bool vm_exec_morsel_p4_op(
         #include "opcodes/op_4f_coalesce.inc"
         #include "opcodes/op_51_vec_point.inc"
         #include "opcodes/op_58_vec_decimal_alu.inc"
+        #include "opcodes/op_59_vec_lut2d.inc"
         #include "opcodes/op_6a_vector_rerank.inc"
         default:
             ws.status = IMPULSE_VM_ERR_INVALID_OPCODE;
