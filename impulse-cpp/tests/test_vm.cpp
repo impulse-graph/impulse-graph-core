@@ -41,7 +41,15 @@ static std::atomic<bool>   g_track_allocs{false};
 #endif
 #endif
 
-#if !defined(IMPULSE_TEST_TSAN)
+#if defined(__SANITIZE_ADDRESS__)
+#define IMPULSE_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define IMPULSE_TEST_ASAN 1
+#endif
+#endif
+
+#if !defined(IMPULSE_TEST_TSAN) && !defined(IMPULSE_TEST_ASAN)
 void* operator new(size_t sz) {
     if (g_track_allocs.load(std::memory_order_relaxed)) {
         g_alloc_count.fetch_add(1, std::memory_order_relaxed);
