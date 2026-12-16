@@ -476,10 +476,15 @@ struct VmRelView {
     bool       has_csc      = false;
     bool       has_coo      = false;
     bool       has_dense    = false;
+    uint64_t   section_features = 0ULL;
     // Edge attributes (indexed by attr_id)
     const uint32_t*  edge_attr_ids  = nullptr;
     VmVector* const* edge_attrs    = nullptr;
     uint32_t   edge_attr_count = 0;
+
+    inline bool is_simple_undirected_csr() const noexcept {
+        return has_csr && ((section_features & IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED) == IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED);
+    }
 
     inline uint32_t csr_row_off(uint32_t u) const noexcept {
         if (csr_row_off_raw) {

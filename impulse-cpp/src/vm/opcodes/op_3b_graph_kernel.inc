@@ -11,6 +11,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
     if (!rel) VM_DISPATCH();
     if (rel->src_dom != rel->tgt_dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; VM_DISPATCH(); }
     if (subop > 4u) { ws.status = IMPULSE_VM_ERR_INVALID_OPCODE; VM_DISPATCH(); }
+    if (!rel->has_csr) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
 
     const uint16_t dom = rel->src_dom;
     const uint64_t n64 = (dom < snap->domain_count) ? snap->domain_cards[dom] : 0ULL;
@@ -27,55 +28,24 @@ VM_OP_CASE(GRAPH_KERNEL) {
         return f_mask == nullptr || f_mask->contains_1bit(u);
     };
 
-    // Build simple undirected deduplicated CSR adjacency list on induced subgraph in ws.arena
-    uint32_t* raw_deg = ws.arena.alloc_array<uint32_t>(static_cast<size_t>(n) + 1u, 8);
-    if (!raw_deg) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-    std::memset(raw_deg, 0, (static_cast<size_t>(n) + 1u) * sizeof(uint32_t));
-    uint64_t total_raw = 0ULL;
-    for (uint32_t u = 0; u < n; ++u) {
-        if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-        for (uint32_t e = rel->csr_row_off(u); e < rel->csr_row_off(u + 1u); ++e) {
-            uint64_t v64 = rel->csr_col_tgt(e);
-            if (v64 < n && static_cast<uint32_t>(v64) != u && node_in(static_cast<uint32_t>(v64))) {
-                uint32_t v = static_cast<uint32_t>(v64);
-                raw_deg[u + 1u]++;
-                raw_deg[v + 1u]++;
-                total_raw += 2ULL;
-            }
-        }
-    }
-    if (total_raw > UINT32_MAX) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-    for (uint32_t u = 0; u < n; ++u) raw_deg[u + 1u] += raw_deg[u];
-
-    uint32_t* adj_nbrs = (total_raw > 0ULL) ? ws.arena.alloc_array<uint32_t>(static_cast<size_t>(total_raw), 8) : nullptr;
-    uint32_t* cur = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
-    uint32_t* adj_len = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
-    if ((total_raw > 0ULL && !adj_nbrs) || (n > 0u && (!cur || !adj_len))) {
-        ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
-    }
-    if (n > 0u) std::memcpy(cur, raw_deg, static_cast<size_t>(n) * sizeof(uint32_t));
-    for (uint32_t u = 0; u < n; ++u) {
-        if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-        for (uint32_t e = rel->csr_row_off(u); e < rel->csr_row_off(u + 1u); ++e) {
-            uint64_t v64 = rel->csr_col_tgt(e);
-            if (v64 < n && static_cast<uint32_t>(v64) != u && node_in(static_cast<uint32_t>(v64))) {
-                uint32_t v = static_cast<uint32_t>(v64);
-                adj_nbrs[cur[u]++] = v;
-                adj_nbrs[cur[v]++] = u;
-            }
-        }
-    }
-    for (uint32_t u = 0; u < n; ++u) {
-        uint32_t start = raw_deg[u];
-        uint32_t count = raw_deg[u + 1u] - start;
-        adj_len[u] = (count > 0u) ? p2_dedupe_sorted_inplace(adj_nbrs + start, count) : 0u;
-    }
-
+    // -------------------------------------------------------------------------
+    // Subop 0: .cc_afforest — Zero-copy direct-CSR Afforest with neighbor
+    // sampling + giant-component mode skip (on symmetric CSR) and exact min-ID
+    // canonicalization. Strictly O(V) scratch (zero 2*E undirected copy!).
+    // -------------------------------------------------------------------------
     if (subop == 0u) {
-        // .cc_afforest with min-ID component canonicalization
+        size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
+        if (vwords == 0u) vwords = 1u;
+        int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
+        uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+
+        const size_t tmp_mark = ws.arena.pos;
         uint32_t* parent = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
-        if (n > 0u && !parent) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if (n > 0u && !parent) { ws.arena.pos = tmp_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
         for (uint32_t i = 0; i < n; ++i) parent[i] = i;
+
         auto uf_find = [&](uint32_t x) noexcept -> uint32_t {
             while (parent[x] != x) {
                 parent[x] = parent[parent[x]];
@@ -83,24 +53,80 @@ VM_OP_CASE(GRAPH_KERNEL) {
             }
             return x;
         };
-        for (uint32_t u = 0; u < n; ++u) {
-            if (!node_in(u)) continue;
-            uint32_t start = raw_deg[u], cnt = adj_len[u];
-            for (uint32_t k = 0; k < cnt; ++k) {
-                uint32_t v = adj_nbrs[start + k];
-                uint32_t ra = uf_find(u), rb = uf_find(v);
-                if (ra != rb) {
-                    if (ra < rb) parent[rb] = ra;
-                    else parent[ra] = rb;
+        auto uf_link = [&](uint32_t u, uint32_t v) noexcept {
+            uint32_t ra = uf_find(u), rb = uf_find(v);
+            if (ra != rb) {
+                if (ra < rb) parent[rb] = ra;
+                else parent[ra] = rb;
+            }
+        };
+
+        const bool is_sym = ((rel->section_features & IMPULSE_SECTION_FEAT_SYMMETRIC) != 0ULL);
+        // Afforest Phase 1: sample first k = 2 neighbors per vertex + compress
+        constexpr uint32_t kNeighborRounds = 2u;
+        for (uint32_t r = 0u; r < kNeighborRounds; ++r) {
+            for (uint32_t u = 0; u < n; ++u) {
+                if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                const uint32_t e0 = rel->csr_row_off(u);
+                const uint32_t e1 = rel->csr_row_off(u + 1u);
+                if (e0 + r < e1) {
+                    const uint64_t v64 = rel->csr_col_tgt(e0 + r);
+                    if (v64 < n) {
+                        const uint32_t v = static_cast<uint32_t>(v64);
+                        if (v != u && node_in(v)) uf_link(u, v);
+                    }
+                }
+            }
+            for (uint32_t u = 0; u < n; ++u) parent[u] = uf_find(u);
+        }
+
+        // Afforest Phase 2: on symmetric CSR with large V, sample 1024 vertices to skip modal giant component
+        bool skip_modal = false;
+        uint32_t modal_root = 0u;
+        if (is_sym && n >= 2048u) {
+            constexpr uint32_t kSamples = 1024u;
+            uint32_t sample_roots[kSamples];
+            uint32_t sample_cnt = 0u;
+            const uint32_t step = n / kSamples;
+            for (uint32_t i = 0; i < kSamples; ++i) {
+                uint32_t u = i * step;
+                if (u < n && node_in(u)) sample_roots[sample_cnt++] = parent[u];
+            }
+            if (sample_cnt >= 64u) {
+                // Boyer-Moore majority/mode candidate check
+                uint32_t cand = 0u, votes = 0u;
+                for (uint32_t i = 0; i < sample_cnt; ++i) {
+                    if (votes == 0u) { cand = sample_roots[i]; votes = 1u; }
+                    else if (sample_roots[i] == cand) { ++votes; }
+                    else { --votes; }
+                }
+                uint32_t freq = 0u;
+                for (uint32_t i = 0; i < sample_cnt; ++i) {
+                    if (sample_roots[i] == cand) ++freq;
+                }
+                if (freq * 4u >= sample_cnt) {
+                    skip_modal = true;
+                    modal_root = cand;
                 }
             }
         }
-        size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
-        if (vwords == 0u) vwords = 1u;
-        int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
-        uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
-        auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+
+        // Afforest Phase 3: scan remaining edges (e >= e0 + kNeighborRounds), skipping modal component on symmetric CSR
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+            if (skip_modal && parent[u] == modal_root) continue;
+            const uint32_t e0 = rel->csr_row_off(u);
+            const uint32_t e1 = rel->csr_row_off(u + 1u);
+            const uint32_t e_start = (e0 + kNeighborRounds < e1) ? (e0 + kNeighborRounds) : e1;
+            for (uint32_t e = e_start; e < e1; ++e) {
+                const uint64_t v64 = rel->csr_col_tgt(e);
+                if (v64 < n) {
+                    const uint32_t v = static_cast<uint32_t>(v64);
+                    if (v != u && node_in(v)) uf_link(u, v);
+                }
+            }
+        }
+
         if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(int64_t));
         std::memset(vbits, 0, vwords * sizeof(uint64_t));
         bool any = false;
@@ -111,132 +137,374 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 any = true;
             }
         }
+        ws.arena.pos = tmp_mark; // Rewind transient parent[]
         new (ov) VmVector();
         ov->elem_tag = kVecTagU64; ov->length = n; ov->i64_data = out; ov->valid_bits = vbits;
         ws.v_regs[dst] = ov;
         ws.set_zf(!any);
         ws.state.pc += 1u;
-    } else if (subop == 1u || subop == 2u) {
-        // .kcore_nums / .kcore_frontier
-        int32_t* deg = (n > 0u) ? ws.arena.alloc_array<int32_t>(n, 8) : nullptr;
-        int32_t* core = (n > 0u) ? ws.arena.alloc_array<int32_t>(n, 8) : nullptr;
-        uint8_t* removed = (n > 0u) ? ws.arena.alloc_array<uint8_t>(n, 8) : nullptr;
-        if (n > 0u && (!deg || !core || !removed)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-        uint32_t remaining = 0u;
+        VM_DISPATCH();
+    }
+
+    // -------------------------------------------------------------------------
+    // Subops 1..4 (.kcore_nums, .kcore_frontier, .tri_count_total, .tri_count_vec):
+    // Fast path: when relation declares IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED
+    // (CSR_SORTED | NO_SELF_LOOPS | SYMMETRIC) and unmasked, operate ZERO-COPY
+    // directly on mmap'd CSR with O(V) scratch.
+    // Fallback: for directed/unsorted/multi-edge/masked subgraphs, build
+    // deduplicated simple undirected adjacency in transient ws.arena and rewind.
+    // -------------------------------------------------------------------------
+    const bool direct_csr = rel->is_simple_undirected_csr() && (f_mask == nullptr);
+
+    // Pre-allocate persistent output buffers BEFORE transient scratch so we can
+    // cleanly rewind ws.arena.pos to tmp_mark on completion!
+    size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
+    if (vwords == 0u) vwords = 1u;
+    int64_t* out_vec_data = nullptr;
+    uint64_t* out_vec_vbits = nullptr;
+    VmVector* out_vec_hdr = nullptr;
+    if (subop == 1u || subop == 4u) {
+        out_vec_data = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
+        out_vec_vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        out_vec_hdr = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        if ((n > 0u && !out_vec_data) || !out_vec_vbits || !out_vec_hdr) {
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+    }
+
+    const size_t tmp_mark = ws.arena.pos;
+
+    uint32_t* raw_deg = nullptr;
+    uint32_t* adj_nbrs = nullptr;
+    uint32_t* adj_len = nullptr;
+    if (!direct_csr) {
+        raw_deg = ws.arena.alloc_array<uint32_t>(static_cast<size_t>(n) + 1u, 8);
+        if (!raw_deg) { ws.arena.pos = tmp_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        std::memset(raw_deg, 0, (static_cast<size_t>(n) + 1u) * sizeof(uint32_t));
+        uint64_t total_raw = 0ULL;
         for (uint32_t u = 0; u < n; ++u) {
-            core[u] = 0;
+            if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+            const uint32_t e0 = rel->csr_row_off(u);
+            const uint32_t e1 = rel->csr_row_off(u + 1u);
+            for (uint32_t e = e0; e < e1; ++e) {
+                uint64_t v64 = rel->csr_col_tgt(e);
+                if (v64 < n && static_cast<uint32_t>(v64) != u && node_in(static_cast<uint32_t>(v64))) {
+                    uint32_t v = static_cast<uint32_t>(v64);
+                    raw_deg[u + 1u]++;
+                    raw_deg[v + 1u]++;
+                    total_raw += 2ULL;
+                }
+            }
+        }
+        if (total_raw > UINT32_MAX) { ws.arena.pos = tmp_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        for (uint32_t u = 0; u < n; ++u) raw_deg[u + 1u] += raw_deg[u];
+
+        adj_nbrs = (total_raw > 0ULL) ? ws.arena.alloc_array<uint32_t>(static_cast<size_t>(total_raw), 8) : nullptr;
+        uint32_t* cur = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        adj_len = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        if ((total_raw > 0ULL && !adj_nbrs) || (n > 0u && (!cur || !adj_len))) {
+            ws.arena.pos = tmp_mark;
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+        if (n > 0u) std::memcpy(cur, raw_deg, static_cast<size_t>(n) * sizeof(uint32_t));
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+            const uint32_t e0 = rel->csr_row_off(u);
+            const uint32_t e1 = rel->csr_row_off(u + 1u);
+            for (uint32_t e = e0; e < e1; ++e) {
+                uint64_t v64 = rel->csr_col_tgt(e);
+                if (v64 < n && static_cast<uint32_t>(v64) != u && node_in(static_cast<uint32_t>(v64))) {
+                    uint32_t v = static_cast<uint32_t>(v64);
+                    adj_nbrs[cur[u]++] = v;
+                    adj_nbrs[cur[v]++] = u;
+                }
+            }
+        }
+        for (uint32_t u = 0; u < n; ++u) {
+            uint32_t start = raw_deg[u];
+            uint32_t count = raw_deg[u + 1u] - start;
+            adj_len[u] = (count > 0u) ? p2_dedupe_sorted_inplace(adj_nbrs + start, count) : 0u;
+        }
+    }
+
+    auto row_start = [&](uint32_t u) noexcept -> uint32_t {
+        if (direct_csr) return (u + 1u < rel->row_off_len) ? rel->csr_row_off(u) : 0u;
+        return raw_deg[u];
+    };
+    auto row_len = [&](uint32_t u) noexcept -> uint32_t {
+        if (direct_csr) return (u + 1u < rel->row_off_len) ? (rel->csr_row_off(u + 1u) - rel->csr_row_off(u)) : 0u;
+        return adj_len[u];
+    };
+    auto nbr_at = [&](uint32_t idx) noexcept -> uint32_t {
+        if (direct_csr) return static_cast<uint32_t>(rel->csr_col_tgt(idx));
+        return adj_nbrs[idx];
+    };
+
+    if (subop == 1u) {
+        // ---------------------------------------------------------------------
+        // Subop 1: .kcore_nums — Batagelj-Zaversnik O(V + E) bucket-queue peeling
+        // ---------------------------------------------------------------------
+        uint32_t* deg = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t* core = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint8_t* removed = (n > 0u) ? ws.arena.alloc_array<uint8_t>(n, 8) : nullptr;
+        if (n > 0u && (!deg || !core || !removed)) {
+            ws.arena.pos = tmp_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
+        }
+        uint32_t active_cnt = 0u;
+        uint32_t max_deg = 0u;
+        for (uint32_t u = 0; u < n; ++u) {
+            core[u] = 0u;
             if (!node_in(u)) {
-                deg[u] = -1;
+                deg[u] = 0u;
                 removed[u] = 1u;
             } else {
-                deg[u] = static_cast<int32_t>(adj_len[u]);
+                const uint32_t du = row_len(u);
+                deg[u] = du;
+                if (du > max_deg) max_deg = du;
                 removed[u] = 0u;
-                remaining++;
+                active_cnt++;
             }
         }
-        int32_t cur_k = 0;
-        while (remaining > 0u) {
-            uint32_t min_u = 0u;
-            int32_t min_d = INT32_MAX;
-            for (uint32_t u = 0; u < n; ++u) {
-                if (!removed[u] && deg[u] < min_d) {
-                    min_d = deg[u];
-                    min_u = u;
-                }
-            }
-            if (min_d > cur_k) cur_k = min_d;
-            removed[min_u] = 1u;
-            core[min_u] = cur_k;
-            remaining--;
-            uint32_t start = raw_deg[min_u], cnt = adj_len[min_u];
-            for (uint32_t k = 0; k < cnt; ++k) {
-                uint32_t v = adj_nbrs[start + k];
-                if (!removed[v] && deg[v] > cur_k) deg[v]--;
-            }
+
+        uint32_t* bin = ws.arena.alloc_array<uint32_t>(static_cast<size_t>(max_deg) + 1u, 8);
+        uint32_t* pos = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t* vert = (active_cnt > 0u) ? ws.arena.alloc_array<uint32_t>(active_cnt, 8) : nullptr;
+        if (!bin || (n > 0u && !pos) || (active_cnt > 0u && !vert)) {
+            ws.arena.pos = tmp_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
         }
-        if (subop == 1u) {
-            size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
-            if (vwords == 0u) vwords = 1u;
-            int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
-            uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
-            auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-            if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-            if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(int64_t));
-            std::memset(vbits, 0, vwords * sizeof(uint64_t));
-            bool any_pos = false;
-            for (uint32_t u = 0; u < n; ++u) {
-                if (node_in(u)) {
-                    out[u] = static_cast<int64_t>(core[u]);
-                    vbits[u >> 6] |= (1ULL << (u & 63u));
-                    if (core[u] > 0) any_pos = true;
-                }
-            }
-            new (ov) VmVector();
-            ov->elem_tag = kVecTagU64; ov->length = n; ov->i64_data = out; ov->valid_bits = vbits;
-            ws.v_regs[dst] = ov;
-            ws.set_zf(!any_pos);
-            ws.state.pc += 1u;
-        } else {
-            int32_t k_thresh = static_cast<int32_t>(imm_hi);
-            uint32_t* buf = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
-            if (n > 0u && !buf) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-            uint32_t cnt = 0u;
-            for (uint32_t u = 0; u < n; ++u) {
-                if (node_in(u) && core[u] >= k_thresh) buf[cnt++] = u;
-            }
-            if (!ws.f_regs[dst].init_from_sorted_ids(ws.arena, dom, n64, buf, cnt, ws.geometry, true)) {
-                ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
-            }
-            ws.set_f_init(dst, true);
-            ws.set_zf(cnt == 0u);
-            ws.state.pc += 1u;
-        }
-    } else {
-        // .tri_count_total (3) / .tri_count_vec (4)
-        uint64_t* tri_u = (n > 0u) ? ws.arena.alloc_array<uint64_t>(n, 8) : nullptr;
-        if (n > 0u && !tri_u) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-        if (n > 0u) std::memset(tri_u, 0, static_cast<size_t>(n) * sizeof(uint64_t));
-        uint64_t total_tri = 0ULL;
+        std::memset(bin, 0, (static_cast<size_t>(max_deg) + 1u) * sizeof(uint32_t));
         for (uint32_t u = 0; u < n; ++u) {
-            if (!node_in(u)) continue;
-            uint32_t su = raw_deg[u], lu = adj_len[u];
-            for (uint32_t iv = 0; iv < lu; ++iv) {
-                uint32_t v = adj_nbrs[su + iv];
-                if (v <= u) continue;
-                uint32_t sv = raw_deg[v], lv = adj_len[v];
-                for (uint32_t iw = iv + 1u; iw < lu; ++iw) {
-                    uint32_t wn = adj_nbrs[su + iw];
-                    if (wn > v && p3_sorted_contains(adj_nbrs + sv, lv, wn)) {
-                        total_tri++;
-                        tri_u[u]++;
-                        tri_u[v]++;
-                        tri_u[wn]++;
+            if (!removed[u]) bin[deg[u]]++;
+        }
+        uint32_t start_pos = 0u;
+        for (uint32_t d = 0u; d <= max_deg; ++d) {
+            uint32_t num = bin[d];
+            bin[d] = start_pos;
+            start_pos += num;
+        }
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!removed[u]) {
+                uint32_t du = deg[u];
+                uint32_t p = bin[du]++;
+                pos[u] = p;
+                vert[p] = u;
+            }
+        }
+        for (uint32_t d = max_deg; d >= 1u; --d) bin[d] = bin[d - 1u];
+        bin[0] = 0u;
+
+        for (uint32_t idx = 0u; idx < active_cnt; ++idx) {
+            const uint32_t v = vert[idx];
+            const uint32_t dv = deg[v];
+            core[v] = dv;
+            removed[v] = 1u;
+            const uint32_t sv = row_start(v), lv = row_len(v);
+            for (uint32_t k = 0u; k < lv; ++k) {
+                const uint32_t u = nbr_at(sv + k);
+                if (u < n && !removed[u] && deg[u] > dv) {
+                    const uint32_t du = deg[u];
+                    const uint32_t pu = pos[u];
+                    const uint32_t pw = bin[du];
+                    const uint32_t wv = vert[pw];
+                    if (u != wv) {
+                        pos[u] = pw;
+                        vert[pu] = wv;
+                        pos[wv] = pu;
+                        vert[pw] = u;
+                    }
+                    bin[du]++;
+                    deg[u] = du - 1u;
+                }
+            }
+        }
+
+        if (n > 0u) std::memset(out_vec_data, 0, static_cast<size_t>(n) * sizeof(int64_t));
+        std::memset(out_vec_vbits, 0, vwords * sizeof(uint64_t));
+        bool any_pos = false;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (node_in(u)) {
+                out_vec_data[u] = static_cast<int64_t>(core[u]);
+                out_vec_vbits[u >> 6] |= (1ULL << (u & 63u));
+                if (core[u] > 0u) any_pos = true;
+            }
+        }
+        ws.arena.pos = tmp_mark;
+        new (out_vec_hdr) VmVector();
+        out_vec_hdr->elem_tag = kVecTagU64;
+        out_vec_hdr->length = n;
+        out_vec_hdr->i64_data = out_vec_data;
+        out_vec_hdr->valid_bits = out_vec_vbits;
+        ws.v_regs[dst] = out_vec_hdr;
+        ws.set_zf(!any_pos);
+        ws.state.pc += 1u;
+    } else if (subop == 2u) {
+        // ---------------------------------------------------------------------
+        // Subop 2: .kcore_frontier — O(V + E) threshold queue peeling (no full
+        // core decomposition when only core[u] >= k_thresh is requested!).
+        // ---------------------------------------------------------------------
+        const uint32_t k_thresh = static_cast<uint32_t>(imm_hi);
+        uint32_t* deg = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t* queue = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint8_t* removed = (n > 0u) ? ws.arena.alloc_array<uint8_t>(n, 8) : nullptr;
+        if (n > 0u && (!deg || !queue || !removed)) {
+            ws.arena.pos = tmp_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
+        }
+        uint32_t q_head = 0u, q_tail = 0u;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!node_in(u)) {
+                deg[u] = 0u;
+                removed[u] = 1u;
+            } else {
+                const uint32_t du = row_len(u);
+                deg[u] = du;
+                if (du < k_thresh) {
+                    removed[u] = 1u;
+                    queue[q_tail++] = u;
+                } else {
+                    removed[u] = 0u;
+                }
+            }
+        }
+        while (q_head < q_tail) {
+            const uint32_t u = queue[q_head++];
+            const uint32_t su = row_start(u), lu = row_len(u);
+            for (uint32_t i = 0u; i < lu; ++i) {
+                const uint32_t v = nbr_at(su + i);
+                if (v < n && !removed[v]) {
+                    if (deg[v] > 0u) deg[v]--;
+                    if (deg[v] < k_thresh) {
+                        removed[v] = 1u;
+                        queue[q_tail++] = v;
                     }
                 }
             }
         }
+        // Reuse queue[] to compact surviving vertex IDs in ascending order, then rewind
+        uint32_t cnt = 0u;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!removed[u]) queue[cnt++] = u;
+        }
+        // Copy survivors into a tiny stack/arena slice after rewinding? Better: init_from_sorted_ids copies into ws.arena;
+        // if we copy queue[0..cnt) to a temporary or just move it down before init:
+        if (cnt > 0u) {
+            const size_t aligned_mark = (tmp_mark + 7u) & ~size_t(7u);
+            std::memmove(ws.arena.base + aligned_mark, queue, static_cast<size_t>(cnt) * sizeof(uint32_t));
+            const uint32_t* surv = reinterpret_cast<const uint32_t*>(ws.arena.base + aligned_mark);
+            ws.arena.pos = aligned_mark + ((static_cast<size_t>(cnt) * sizeof(uint32_t) + 7u) & ~size_t(7u));
+            if (!ws.f_regs[dst].init_from_sorted_ids(ws.arena, dom, n64, surv, cnt, ws.geometry, true)) {
+                ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                VM_DISPATCH();
+            }
+        } else {
+            ws.arena.pos = tmp_mark;
+            if (!ws.f_regs[dst].init_from_sorted_ids(ws.arena, dom, n64, nullptr, 0u, ws.geometry, true)) {
+                ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                VM_DISPATCH();
+            }
+        }
+        ws.set_f_init(dst, true);
+        ws.set_zf(cnt == 0u);
+        ws.state.pc += 1u;
+    } else {
+        // ---------------------------------------------------------------------
+        // Subop 3 (.tri_count_total) & Subop 4 (.tri_count_vec):
+        // Degree-Oriented (DODG) orientation + hybrid sorted merge-join /
+        // binary-search intersection in O(E^1.5). Zero tri_u allocation for subop 3!
+        // ---------------------------------------------------------------------
+        uint64_t* tri_u = nullptr;
+        if (subop == 4u && n > 0u) {
+            tri_u = ws.arena.alloc_array<uint64_t>(n, 8);
+            if (!tri_u) { ws.arena.pos = tmp_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+            std::memset(tri_u, 0, static_cast<size_t>(n) * sizeof(uint64_t));
+        }
+
+        auto higher = [&](uint32_t a, uint32_t b) noexcept -> bool {
+            const uint32_t da = row_len(a), db = row_len(b);
+            return (da < db) || (da == db && a < b);
+        };
+        auto sorted_contains_row = [&](uint32_t base_off, uint32_t len, uint32_t target) noexcept -> bool {
+            if (!direct_csr) {
+                return p3_sorted_contains(adj_nbrs + base_off, len, target);
+            }
+            uint32_t lo = 0u, hi = len;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                uint32_t mv = static_cast<uint32_t>(rel->csr_col_tgt(base_off + mid));
+                if (mv < target) lo = mid + 1u;
+                else if (mv > target) hi = mid;
+                else return true;
+            }
+            return false;
+        };
+
+        uint64_t total_tri = 0ULL;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!node_in(u)) continue;
+            const uint32_t su = row_start(u), lu = row_len(u);
+            if (lu < 2u) continue;
+            for (uint32_t iv = 0u; iv < lu; ++iv) {
+                const uint32_t v = nbr_at(su + iv);
+                if (v >= n || !higher(u, v)) continue;
+                const uint32_t sv = row_start(v), lv = row_len(v);
+                if (lv < 2u) continue;
+
+                // Intersect sorted N(u) and N(v); count w with higher(v, w)
+                // Because higher(u, v), lu <= lv always holds!
+                if (lv > lu * 16u) {
+                    // Skewed degrees: iterate smaller N(u), binary search into larger N(v)
+                    for (uint32_t iu = 0u; iu < lu; ++iu) {
+                        const uint32_t wn = nbr_at(su + iu);
+                        if (wn < n && higher(v, wn) && sorted_contains_row(sv, lv, wn)) {
+                            total_tri++;
+                            if (tri_u) { tri_u[u]++; tri_u[v]++; tri_u[wn]++; }
+                        }
+                    }
+                } else {
+                    // Comparable degrees: linear two-pointer sorted merge-join
+                    uint32_t iu = 0u, jv = 0u;
+                    while (iu < lu && jv < lv) {
+                        const uint32_t wu = nbr_at(su + iu);
+                        const uint32_t wv = nbr_at(sv + jv);
+                        if (wu < wv) {
+                            ++iu;
+                        } else if (wv < wu) {
+                            ++jv;
+                        } else {
+                            if (wu < n && higher(v, wu)) {
+                                total_tri++;
+                                if (tri_u) { tri_u[u]++; tri_u[v]++; tri_u[wu]++; }
+                            }
+                            ++iu;
+                            ++jv;
+                        }
+                    }
+                }
+            }
+        }
+
         if (subop == 3u) {
+            ws.arena.pos = tmp_mark;
             ws.write_r(dst, static_cast<uint8_t>(ScalarType::SCALAR_U64), total_tri);
             p1_set_scalar_flags(ws, true, total_tri);
             ws.state.pc += 1u;
         } else {
-            size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
-            if (vwords == 0u) vwords = 1u;
-            int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
-            uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
-            auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-            if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-            if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(int64_t));
-            std::memset(vbits, 0, vwords * sizeof(uint64_t));
+            if (n > 0u) std::memset(out_vec_data, 0, static_cast<size_t>(n) * sizeof(int64_t));
+            std::memset(out_vec_vbits, 0, vwords * sizeof(uint64_t));
             for (uint32_t u = 0; u < n; ++u) {
                 if (node_in(u)) {
-                    out[u] = static_cast<int64_t>(tri_u[u]);
-                    vbits[u >> 6] |= (1ULL << (u & 63u));
+                    out_vec_data[u] = static_cast<int64_t>(tri_u[u]);
+                    out_vec_vbits[u >> 6] |= (1ULL << (u & 63u));
                 }
             }
-            new (ov) VmVector();
-            ov->elem_tag = kVecTagU64; ov->length = n; ov->i64_data = out; ov->valid_bits = vbits;
-            ws.v_regs[dst] = ov;
+            ws.arena.pos = tmp_mark;
+            new (out_vec_hdr) VmVector();
+            out_vec_hdr->elem_tag = kVecTagU64;
+            out_vec_hdr->length = n;
+            out_vec_hdr->i64_data = out_vec_data;
+            out_vec_hdr->valid_bits = out_vec_vbits;
+            ws.v_regs[dst] = out_vec_hdr;
             ws.set_zf(total_tri == 0ULL);
             ws.state.pc += 1u;
         }
