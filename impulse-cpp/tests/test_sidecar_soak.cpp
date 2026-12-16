@@ -183,19 +183,89 @@ static void test_pathological_aliased_500_refs_and_param_boundaries(const impuls
     check(impulse_vm_execute(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, &params, ws, nullptr, 0, nullptr) == IMPULSE_VM_ERR_INVALID_OPERAND,
           "T1 257 params rejected cleanly");
 
-    // Subtest 1C: 40 simultaneously live vector params -> clean REGISTER_EXHAUSTION (not crash)
+    // Subtest 1C: 256 distinct watermarked vector $params in ONE query (full kMaxParams ceiling)
+    //             via lazy OP_LOAD_PARAM, verifying exact sum with zero register exhaustion.
+    {
+        constexpr uint32_t kMaxVecParams = 256u;
+        std::vector<std::vector<float>>    f32_vecs(kMaxVecParams / 4u, std::vector<float>(N));
+        std::vector<std::vector<double>>   f64_vecs(kMaxVecParams / 4u, std::vector<double>(N));
+        std::vector<std::vector<uint64_t>> u64_vecs(kMaxVecParams / 4u, std::vector<uint64_t>(N));
+        std::vector<std::vector<int64_t>>  i64_vecs(kMaxVecParams / 4u, std::vector<int64_t>(N));
+        std::vector<double> expected_256(N, 0.0);
+
+        std::vector<impulse_vm_param_binding_t> b256(kMaxVecParams);
+        std::string q256 = "(query\n";
+        for (uint32_t i = 0; i < kMaxVecParams; ++i) {
+            const uint32_t slot = i / 4u;
+            const uint32_t kind = i % 4u;
+            const char* dt = (kind == 0u) ? "f32" : (kind == 1u) ? "f64" : (kind == 2u) ? "u64" : "i64";
+            q256 += "  (param $p" + std::to_string(i) + " (vec " + dt + " \"Cell\"))\n";
+            auto& b = b256[i];
+            b.param_id = i;
+            b.domain_id = 0;
+            b.count = N;
+            b.flags = IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY | IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND;
+            for (uint32_t u = 0; u < N; ++u) {
+                const uint32_t noise = wm_noise(1000u + i, u);
+                if (kind == 0u) {
+                    f32_vecs[slot][u] = static_cast<float>((i + 1u) * 100u + noise);
+                    expected_256[u] += static_cast<double>(f32_vecs[slot][u]);
+                } else if (kind == 1u) {
+                    f64_vecs[slot][u] = static_cast<double>((i + 1u) * 100u + noise);
+                    expected_256[u] += f64_vecs[slot][u];
+                } else if (kind == 2u) {
+                    u64_vecs[slot][u] = static_cast<uint64_t>((i + 1u) * 100u + noise);
+                    expected_256[u] += static_cast<double>(u64_vecs[slot][u]);
+                } else {
+                    i64_vecs[slot][u] = -static_cast<int64_t>((i + 1u) * 100u + noise);
+                    expected_256[u] += static_cast<double>(i64_vecs[slot][u]);
+                }
+            }
+            if (kind == 0u)      { b.kind = IMPULSE_VM_PARAM_VEC_F32; b.data_ptr = f32_vecs[slot].data(); b.flags |= IMPULSE_VM_PARAM_FLAG_NAN_REJECT; }
+            else if (kind == 1u) { b.kind = IMPULSE_VM_PARAM_VEC_F64; b.data_ptr = f64_vecs[slot].data(); b.flags |= IMPULSE_VM_PARAM_FLAG_NAN_REJECT; }
+            else if (kind == 2u) { b.kind = IMPULSE_VM_PARAM_VEC_U64; b.data_ptr = u64_vecs[slot].data(); }
+            else                 { b.kind = IMPULSE_VM_PARAM_VEC_I64; b.data_ptr = i64_vecs[slot].data(); }
+        }
+        q256 += "  (let (\n    [acc $p0]\n";
+        for (uint32_t i = 1u; i < kMaxVecParams; ++i) {
+            const uint32_t kind = i % 4u;
+            std::string term = (kind == 0u || kind == 1u)
+                ? ("$p" + std::to_string(i))
+                : ("(cast $p" + std::to_string(i) + " f64)");
+            q256 += "    [acc (+ acc " + term + ")]\n";
+        }
+        q256 += "  ) (collect :vec \"sum256\" acc)))\n";
+
+        auto comp256 = impulse::compiler::ImpScmCompiler::compile(q256, snap, true);
+        impulse_vm_memory_plan_t plan256{};
+        check(impulse_vm_plan_memory(comp256.impb_bytes.data(), comp256.impb_bytes.size(), snap, 1u, &plan256) == IMPULSE_VM_OK,
+              "T1 256-param plan_memory");
+        impulse_vm_params_t p256{};
+        p256.binding_count = kMaxVecParams;
+        p256.bindings = b256.data();
+        check(impulse_vm_execute(comp256.impb_bytes.data(), comp256.impb_bytes.size(), snap, &p256, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+              "T1 256-param execute");
+        impulse_vm_output_view_t ov256{};
+        check(impulse_vm_get_output(ws, 0, &ov256) == 1 && ov256.length == N && ov256.f64_data != nullptr,
+              "T1 256-param output view");
+        for (uint32_t u = 0; u < N; ++u) {
+            check(std::fabs(ov256.f64_data[u] - expected_256[u]) < 1e-3, "T1 256-param exact watermarked sum mismatch");
+        }
+    }
+
+    // Subtest 1D: Unoptimized (kOPT_NONE) >16 vector params still fails cleanly with REGISTER_EXHAUSTION
     std::string q_exhaust = "(query ";
-    for (uint32_t i = 0; i < 40u; ++i) q_exhaust += "(param $p" + std::to_string(i) + " (vec f32 \"Cell\")) ";
+    for (uint32_t i = 0; i < 20u; ++i) q_exhaust += "(param $p" + std::to_string(i) + " (vec f32 \"Cell\")) ";
     q_exhaust += "(collect :vec \"o\" $p0))";
     bool got_reg_exhaust = false;
     try {
-        (void)impulse::compiler::ImpScmCompiler::compile(q_exhaust, snap, true);
+        (void)impulse::compiler::ImpScmCompiler::compile(q_exhaust, snap, false);
     } catch (const std::runtime_error& e) {
         got_reg_exhaust = (std::string(e.what()).find("REGISTER_EXHAUSTION") != std::string::npos);
     }
-    check(got_reg_exhaust, "T1 >32 live vector params fails cleanly with REGISTER_EXHAUSTION");
+    check(got_reg_exhaust, "T1 unoptimized >16 vector params fails cleanly with REGISTER_EXHAUSTION");
 
-    std::cout << "  [PASS] T1: 500 aliased mixed-type refs (f32/f64/u64/i64) + 257-param & reg-exhaust boundaries\n";
+    std::cout << "  [PASS] T1: 500 aliased mixed-type refs + 256 distinct lazy vector $params + 257-param & reg-exhaust boundaries\n";
 }
 
 // ============================================================================

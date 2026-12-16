@@ -312,6 +312,9 @@ struct TypedVal {
     bool is_null_lit = false;
     bool is_spilled = false;
     uint8_t spill_slot = 0;
+    bool is_lazy_param = false;
+    uint16_t lazy_param_id = 0;
+    uint16_t lazy_param_tag = 0;
 
     static TypedVal scalar(ValBank bank, uint8_t reg) noexcept {
         return {bank, reg, 0xFFFFu, 0, 0, false, 0, false, false, false};
@@ -353,6 +356,13 @@ struct TypedVal {
     }
     static TypedVal vec_decimal(uint8_t reg, uint16_t dom_id, uint16_t precision, uint8_t scale) noexcept {
         return {ValBank::VecDecimal, reg, dom_id, precision, scale, false, 0, false, false, false};
+    }
+    static TypedVal lazy_vec_param(ValBank bank, uint16_t dom_id, uint16_t pid, uint16_t vtag) noexcept {
+        TypedVal tv = vec(bank, 0xFFu, dom_id);
+        tv.is_lazy_param = true;
+        tv.lazy_param_id = pid;
+        tv.lazy_param_tag = vtag;
+        return tv;
     }
 
     OutputColumnMeta to_output_meta(const std::string& name, const std::string& collect_kind) const {
@@ -3550,6 +3560,15 @@ struct CompilerCtx {
                 throw std::runtime_error("UNBOUND_SYMBOL: '" + e->text + "'");
             }
             TypedVal& v = it->second;
+            if (v.is_lazy_param) {
+                const uint8_t vreg = alloc_v();
+                b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, vreg, 0, 0, 0,
+                           v.lazy_param_id, v.lazy_param_tag);
+                TypedVal loaded = v;
+                loaded.reg = vreg;
+                loaded.is_lazy_param = false;
+                return loaded;
+            }
             if (v.is_spilled) {
                 const uint8_t slot = v.spill_slot;
                 const uint8_t sub = (v.bank == ValBank::Frontier) ? 1u
@@ -6605,10 +6624,14 @@ ImpScmCompileResult ImpScmCompiler::compile_with_flags(
                 } else {
                     throw std::runtime_error("PARSE_ERROR: unsupported vec element type '" + elem_sym + "'");
                 }
-                uint8_t v = ctx.alloc_v();
-                ctx.b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, v, 0, 0, 0,
-                               static_cast<uint16_t>(pid), vtag);
-                ctx.env[pname] = TypedVal::vec(vb, v, dom);
+                if (ctx.has_opt(kOPT_REGISTER_REUSE)) {
+                    ctx.env[pname] = TypedVal::lazy_vec_param(vb, dom, static_cast<uint16_t>(pid), vtag);
+                } else {
+                    uint8_t v = ctx.alloc_v();
+                    ctx.b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, v, 0, 0, 0,
+                                   static_cast<uint16_t>(pid), vtag);
+                    ctx.env[pname] = TypedVal::vec(vb, v, dom);
+                }
                 ctx.param_schema.push_back({pname, pid, ptype, false, 0, 0, dom});
             } else if (ty->kind == SExprKind::List && ty->elems.size() == 3 &&
                        ty->elems[0]->kind == SExprKind::Symbol && ty->elems[0]->text == "decimal") {
