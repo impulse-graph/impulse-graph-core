@@ -224,9 +224,30 @@ struct impulse_writer_attr {
     std::vector<uint8_t> offsets;
 };
 
+struct impulse_external_attr_backing {
+    const void* data_ptr = nullptr;
+    const uint64_t* valid_bits = nullptr;
+    uint8_t type_code = 0; // .imps AttrType code (1..4, 6..9, 10)
+    uint32_t count = 0;
+    bool nan_as_null = true;
+};
+
+struct impulse_external_rel_backing {
+    const uint8_t* csr_off = nullptr;
+    const uint8_t* csr_col = nullptr;
+    const uint8_t* csc_off = nullptr;
+    const uint8_t* csc_col = nullptr;
+    const uint8_t* csc_eid = nullptr;
+    uint8_t node_id_width = 4;
+    uint8_t edge_idx_width = 4;
+    uint64_t node_count = 0;
+    uint64_t edge_count = 0;
+};
+
 struct impulse_snapshot {
     void* mmap_ptr = nullptr;
     size_t file_size = 0;
+    bool owns_mmap = true;
     impulse_snapshot_header_t header;
     std::vector<impulse_domain_catalog_entry_t> domains;
     std::vector<std::string> domain_names;
@@ -239,6 +260,10 @@ struct impulse_snapshot {
     std::vector<std::vector<std::string>> relation_attribute_names;
     std::vector<impulse_index_directory_entry_t> indexes;
     std::vector<std::string> index_names;
+    // Lifecycle-1 CompositeSnapshot external overlay backing maps (empty on plain .imps snapshots)
+    std::unordered_map<uint32_t, impulse_external_attr_backing> overlay_domain_attrs;
+    std::unordered_map<uint32_t, impulse_external_attr_backing> overlay_edge_attrs;
+    std::unordered_map<uint16_t, impulse_external_rel_backing> overlay_relations;
     // Sorted lexicographically by key at open time (zero-allocation binary search + O(1) indexed enumeration)
     std::vector<std::pair<std::string, std::string>> metadata_entries;
     mutable std::mutex vm_view_mutex;
@@ -266,7 +291,7 @@ struct impulse_snapshot {
             vm_cached_view_dtor(v);
             vm_cached_view_dtor = nullptr;
         }
-        if (mmap_ptr && file_size > 0) {
+        if (owns_mmap && mmap_ptr && file_size > 0) {
 #ifdef _WIN32
             UnmapViewOfFile(mmap_ptr);
 #else

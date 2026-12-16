@@ -149,6 +149,7 @@ enum class Status : uint32_t {
   IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW = 16u,
   IMPULSE_VM_ERR_DIV_BY_ZERO = 17u,
   IMPULSE_VM_ERR_IO = 18u,
+  IMPULSE_VM_ERR_ALIGNMENT = 19u,
 };
 
 enum class ScalarType : uint8_t {

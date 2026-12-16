@@ -51,7 +51,8 @@ enum {
     IMPULSE_VM_ERR_VALIDATION_FAILED   = 15u,
     IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW = 16u,
     IMPULSE_VM_ERR_DIV_BY_ZERO         = 17u,
-    IMPULSE_VM_ERR_IO                  = 18u
+    IMPULSE_VM_ERR_IO                  = 18u,
+    IMPULSE_VM_ERR_ALIGNMENT           = 19u
 };
 
 /**
@@ -164,6 +165,8 @@ IMPULSE_STATIC_ASSERT(sizeof(impulse_vm_validation_t) == 8, "impulse_vm_validati
 #define IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY 0x0002u /* Borrow caller/mmap data_ptr directly (no arena copy) */
 #define IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL      0x0004u /* Treat IEEE-754 NaN as Kleene NULL (VEC_F32/F64) */
 #define IMPULSE_VM_PARAM_FLAG_NAN_REJECT       0x0008u /* Fail fast with INVALID_OPERAND on NaN (VEC_F32/F64) */
+#define IMPULSE_VM_PARAM_FLAG_RELATION_BOUND   0x0010u /* Enforce count == edge_count(domain_id as relation_id); mutually exclusive with DOMAIN_BOUND */
+#define IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64  0x0020u /* Require 64-byte alignment on data_ptr (fails with ERR_ALIGNMENT) */
 
 /** Host-bound query parameter entry passed via impulse_vm_params_t. */
 typedef struct impulse_vm_param_binding {
@@ -285,6 +288,30 @@ IMPULSE_API uint32_t impulse_vm_get_output_count(
 
 IMPULSE_API int impulse_vm_get_output(
     const impulse_vm_workspace_t* ws,
+    uint32_t index,
+    impulse_vm_output_view_t* out
+);
+
+/**
+ * 7c. Serialize collected workspace outputs into a caller-owned 64-byte-aligned buffer
+ *     (e.g. RAM slice or MAP_SHARED mmap) with every output vector payload 64-byte aligned.
+ *     Additive v0.12 API; does not alter impulse_vm_execute's default result_buf wire format.
+ *     Pass out_buf == NULL to query required byte size via out_bytes.
+ */
+IMPULSE_API impulse_vm_status_t impulse_vm_serialize_outputs_aligned(
+    const impulse_vm_workspace_t* ws,
+    void* out_buf,
+    size_t out_cap,
+    size_t* out_bytes
+);
+
+/**
+ * 7d. Zero-copy view into a 64-byte-aligned result buffer produced by
+ *     impulse_vm_serialize_outputs_aligned(). Returns 1 on success, 0 if out of range/invalid.
+ */
+IMPULSE_API int impulse_vm_result_buf_get_output(
+    const void* aligned_buf,
+    size_t buf_bytes,
     uint32_t index,
     impulse_vm_output_view_t* out
 );

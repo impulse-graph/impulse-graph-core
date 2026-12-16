@@ -369,6 +369,32 @@ pub struct impulse_sidecar_t {
     _private: [u8; 0],
 }
 
+pub const IMPULSE_SIDECAR_I8: u32 = 8;
+pub const IMPULSE_SIDECAR_I16: u32 = 9;
+pub const IMPULSE_SIDECAR_I32: u32 = 10;
+pub const IMPULSE_SIDECAR_U8: u32 = 11;
+pub const IMPULSE_SIDECAR_U16: u32 = 12;
+pub const IMPULSE_SIDECAR_U32: u32 = 13;
+
+#[repr(C)]
+pub struct impulse_composite_builder_t {
+    _private: [u8; 0],
+}
+
+pub const IMPULSE_VM_ERR_ALIGNMENT: u32 = 19;
+pub const IMPULSE_VM_PARAM_FLAG_RELATION_BOUND: u16 = 0x0010;
+pub const IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64: u16 = 0x0020;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct impulse_slice_view_t {
+    pub struct_size: u32,
+    pub dtype: u32,
+    pub count: u64,
+    pub data_ptr: *const std::ffi::c_void,
+    pub valid_bits_ptr: *const u64,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct impulse_sidecar_open_opts_t {
@@ -630,6 +656,33 @@ extern "C" {
         opts: *const impulse_sidecar_open_opts_t,
         out_sidecar: *mut *mut impulse_sidecar_t,
     ) -> u32;
+    pub fn impulse_sidecar_open_raw_range(
+        path: *const c_char,
+        byte_offset: u64,
+        byte_len: u64,
+        dtype: u32,
+        snapshot: *const impulse_snapshot_t,
+        opts: *const impulse_sidecar_open_opts_t,
+        out_sidecar: *mut *mut impulse_sidecar_t,
+    ) -> u32;
+    pub fn impulse_sidecar_from_slice(
+        slice: *const impulse_slice_view_t,
+        snapshot: *const impulse_snapshot_t,
+        opts: *const impulse_sidecar_open_opts_t,
+        out_sidecar: *mut *mut impulse_sidecar_t,
+    ) -> u32;
+    pub fn impulse_vm_serialize_outputs_aligned(
+        ws: *const impulse_vm_workspace_t,
+        out_buf: *mut std::ffi::c_void,
+        out_cap: usize,
+        out_bytes: *mut usize,
+    ) -> u32;
+    pub fn impulse_vm_result_buf_get_output(
+        aligned_buf: *const std::ffi::c_void,
+        buf_bytes: usize,
+        index: u32,
+        out: *mut impulse_vm_output_view_t,
+    ) -> i32;
     pub fn impulse_sidecar_open_npy(
         path: *const c_char,
         snapshot: *const impulse_snapshot_t,
@@ -656,4 +709,51 @@ extern "C" {
         path: *const c_char,
         opts: *const impulse_sidecar_export_opts_t,
     ) -> u32;
+    pub fn impulse_composite_builder_create(
+        base_snapshot: *const impulse_snapshot_t,
+        out_builder: *mut *mut impulse_composite_builder_t,
+    ) -> u32;
+    pub fn impulse_composite_attach_domain_attr(
+        builder: *mut impulse_composite_builder_t,
+        domain_id: u16,
+        attr_name: *const c_char,
+        slice: *const impulse_slice_view_t,
+        flags: u32,
+    ) -> u32;
+    pub fn impulse_composite_attach_edge_attr(
+        builder: *mut impulse_composite_builder_t,
+        relation_id: u16,
+        attr_name: *const c_char,
+        slice: *const impulse_slice_view_t,
+        flags: u32,
+    ) -> u32;
+    pub fn impulse_composite_attach_domain_sidecar(
+        builder: *mut impulse_composite_builder_t,
+        domain_id: u16,
+        attr_name: *const c_char,
+        sidecar: *const impulse_sidecar_t,
+    ) -> u32;
+    pub fn impulse_composite_attach_edge_sidecar(
+        builder: *mut impulse_composite_builder_t,
+        relation_id: u16,
+        attr_name: *const c_char,
+        sidecar: *const impulse_sidecar_t,
+    ) -> u32;
+    pub fn impulse_composite_attach_relation_csr(
+        builder: *mut impulse_composite_builder_t,
+        relation_name: *const c_char,
+        src_domain_id: u16,
+        tgt_domain_id: u16,
+        csr_off: *const impulse_slice_view_t,
+        csr_col: *const impulse_slice_view_t,
+        csc_off: *const impulse_slice_view_t,
+        csc_col: *const impulse_slice_view_t,
+        csc_edge_ids: *const impulse_slice_view_t,
+        out_relation_id: *mut u16,
+    ) -> u32;
+    pub fn impulse_composite_build(
+        builder: *mut impulse_composite_builder_t,
+        out_composite: *mut *mut impulse_snapshot_t,
+    ) -> u32;
+    pub fn impulse_composite_builder_destroy(builder: *mut impulse_composite_builder_t);
 }

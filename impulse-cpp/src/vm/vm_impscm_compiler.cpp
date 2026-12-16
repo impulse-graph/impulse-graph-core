@@ -3863,6 +3863,7 @@ struct CompilerCtx {
             SExprPtr rhs_expr;
             std::string edge_attr_name;
             bool has_edge_attr = false;
+            SExprPtr weight_vec_expr;
             SExprPtr mask_expr;
             SExprPtr accum_expr;
             bool is_fixpoint = false;
@@ -3898,6 +3899,14 @@ struct CompilerCtx {
                         }
                         edge_attr_name = e->elems[++i]->text;
                         has_edge_attr = true;
+                    } else if (kw == ":weight-vec") {
+                        if (i + 1u >= e->elems.size()) {
+                            throw std::runtime_error("PARSE_ERROR: spmv :weight-vec requires vector expression");
+                        }
+                        if (weight_vec_expr) {
+                            throw std::runtime_error("PARSE_ERROR: duplicate spmv :weight-vec");
+                        }
+                        weight_vec_expr = e->elems[++i];
                     } else if (kw == ":mask") {
                         if (i + 1u >= e->elems.size()) {
                             throw std::runtime_error("PARSE_ERROR: spmv :mask requires frontier argument");
@@ -3980,8 +3989,11 @@ struct CompilerCtx {
             if (accum_expr && sub >= subop::kSPMV_FWD_FIRST_SRC) {
                 throw std::runtime_error("PARSE_ERROR: spmv :accum is forbidden on :first-src, :argmin-plus, :fixpoint, and :dag");
             }
-            if (has_edge_attr && sub == subop::kSPMV_FWD_FIRST_SRC) {
-                throw std::runtime_error("PARSE_ERROR: spmv :first-src forbids :edge-attr");
+            if (has_edge_attr && weight_vec_expr) {
+                throw std::runtime_error("PARSE_ERROR: spmv :edge-attr and :weight-vec are mutually exclusive");
+            }
+            if ((has_edge_attr || weight_vec_expr) && sub == subop::kSPMV_FWD_FIRST_SRC) {
+                throw std::runtime_error("PARSE_ERROR: spmv :first-src forbids :edge-attr / :weight-vec");
             }
 
             RelInfo rel = resolve_rel(rel_name);
@@ -4011,6 +4023,15 @@ struct CompilerCtx {
             }
 
             PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            if (weight_vec_expr) {
+                TypedVal wv = eval_expr(weight_vec_expr);
+                if (!is_vec_bank(wv.bank) || wv.bank == ValBank::VecDecimal ||
+                    (!is_float_bank(wv.bank) && !is_int_bank(wv.bank))) {
+                    throw std::runtime_error("TYPE_MISMATCH: spmv :weight-vec expects numeric non-decimal vector");
+                }
+                pin_v(wv);
+                attr_id = static_cast<uint16_t>(0xFFE0u | (wv.reg & 0xFu));
+            }
             TypedVal src_f = eval_expr(src_f_expr);
             if (src_f.bank != ValBank::Frontier) {
                 throw std::runtime_error("TYPE_MISMATCH: spmv expects 1-bit FRONTIER");
@@ -4957,6 +4978,12 @@ uint32_t read_rv_masks(uint64_t w) noexcept {
                 if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
                 else v_mask |= static_cast<uint16_t>(1u << s2);
             }
+            {
+                const uint16_t spmv_attr = IMP_IMM16_HI(w);
+                if (spmv_attr >= 0xFFE0u && spmv_attr <= 0xFFEFu) {
+                    v_mask |= static_cast<uint16_t>(1u << (spmv_attr & 0xFu));
+                }
+            }
             break;
         case Opcode::OP_GATHER_NODE_ATTR:
             if (subop == subop::kGATHER_NODE_ATTR_VEC) {
@@ -5270,6 +5297,13 @@ uint64_t rewrite_src_operands(
         case Opcode::OP_SPMV:
             if (subop != subop::kSPMV_FWD_FIRST_SRC) {
                 w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            {
+                const uint16_t spmv_attr = IMP_IMM16_HI(w);
+                if (spmv_attr >= 0xFFE0u && spmv_attr <= 0xFFEFu) {
+                    const uint16_t mapped_attr = static_cast<uint16_t>(0xFFE0u | (map_v(static_cast<uint8_t>(spmv_attr & 0xFu)) & 0xFu));
+                    w = (w & 0x0000FFFFFFFFFFFFULL) | (static_cast<uint64_t>(mapped_attr) << 48);
+                }
             }
             return w;
         case Opcode::OP_GATHER_NODE_ATTR:
@@ -5841,6 +5875,12 @@ bool mark_insn_reads(
             if (subop != subop::kSPMV_FWD_FIRST_SRC) {
                 if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
                 else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            {
+                const uint16_t spmv_attr = IMP_IMM16_HI(w);
+                if (spmv_attr >= 0xFFE0u && spmv_attr <= 0xFFEFu) {
+                    v_mask |= static_cast<uint16_t>(1u << (spmv_attr & 0xFu));
+                }
             }
             if (masked) f_mask |= static_cast<uint16_t>(1u << s3);
             return true;

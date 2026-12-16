@@ -443,6 +443,994 @@ static void test_negative_and_hardening(const std::string& dir, impulse_snapshot
     impulse_sidecar_close(sc);
 }
 
+static std::vector<uint8_t> make_npy_bytes(const std::string& descr, size_t count, const void* payload, size_t plen) {
+    std::string dict = "{'descr': '" + descr + "', 'fortran_order': False, 'shape': (" + std::to_string(count) + ",), }\n";
+    // Pad header so 10 + header_len is 64-byte aligned
+    size_t raw_h = 10u + dict.size();
+    size_t pad = (64u - (raw_h % 64u)) % 64u;
+    if (pad > 0) {
+        dict.pop_back(); // remove '\n'
+        dict.append(pad, ' ');
+        dict.push_back('\n');
+    }
+    std::vector<uint8_t> raw;
+    raw.push_back(0x93u);
+    for (char c : std::string("NUMPY")) raw.push_back(static_cast<uint8_t>(c));
+    raw.push_back(1u);
+    raw.push_back(0u);
+    uint16_t hl = static_cast<uint16_t>(dict.size());
+    raw.push_back(static_cast<uint8_t>(hl & 0xFFu));
+    raw.push_back(static_cast<uint8_t>((hl >> 8u) & 0xFFu));
+    for (char c : dict) raw.push_back(static_cast<uint8_t>(c));
+    const auto* p = static_cast<const uint8_t*>(payload);
+    raw.insert(raw.end(), p, p + plen);
+    return raw;
+}
+
+static void test_all_dtypes_size_nullability_matrix(const std::string& dir, impulse_snapshot_t* snap) {
+    constexpr uint32_t N = 65; // domain "Cell" cardinality
+    constexpr uint32_t sizes[3] = {N - 1u, N, N + 1u}; // <, =, > domain
+
+    struct DtypeSpec {
+        impulse_sidecar_dtype_t dtype;
+        uint32_t vm_param_kind;
+        const char* impscm_type;
+        const char* npy_descr;
+        const char* ext;
+        bool is_float;
+        const char* add_lit;
+    };
+
+    const DtypeSpec specs[] = {
+        {IMPULSE_SIDECAR_F32, IMPULSE_VM_PARAM_VEC_F32, "f32", "<f4", "f32", true,  "2.5"},
+        {IMPULSE_SIDECAR_F64, IMPULSE_VM_PARAM_VEC_F64, "f64", "<f8", "f64", true,  "2.5"},
+        {IMPULSE_SIDECAR_I64, IMPULSE_VM_PARAM_VEC_I64, "i64", "<i8", "i64", false, "10"},
+        {IMPULSE_SIDECAR_U64, IMPULSE_VM_PARAM_VEC_U64, "u64", "<u8", "u64", false, "10"},
+    };
+
+    // Valid bits for N=65: 2 words (16 bytes), mark index 7 and 64 as NULL (bit = 0)
+    uint64_t valid_65[2] = {~0ULL, 1ULL};
+    valid_65[0] &= ~(1ULL << 7);
+    valid_65[1] &= ~1ULL; // bit 64 = 0
+    std::string vb_65_path = dir + "/valid_65.bits";
+    write_bytes(vb_65_path, valid_65, sizeof(valid_65));
+
+    // Wrong-size valid bits: 1 word (too small) and 3 words (too large)
+    uint64_t valid_1w[1] = {~0ULL};
+    uint64_t valid_3w[3] = {~0ULL, 1ULL, 0ULL};
+    std::string vb_1w_path = dir + "/valid_1w.bits";
+    std::string vb_3w_path = dir + "/valid_3w.bits";
+    write_bytes(vb_1w_path, valid_1w, sizeof(valid_1w));
+    write_bytes(vb_3w_path, valid_3w, sizeof(valid_3w));
+
+    for (const auto& sp : specs) {
+        std::string src = std::string("(query (param $v (vec ") + sp.impscm_type +
+                          " \"Cell\")) (let ([out (+ $v " + sp.add_lit +
+                          ")] [sum (reduce :sum $v)]) (collect :vec \"out\" out) (collect :scalar \"sum\" sum) (collect :vec \"raw\" $v)))";
+        auto compiled = impulse::compiler::ImpScmCompiler::compile(src, snap, true);
+        check(!compiled.impb_bytes.empty(), "compile matrix impscm");
+
+        impulse_vm_memory_plan_t plan{};
+        check(impulse_vm_plan_memory(compiled.impb_bytes.data(), compiled.impb_bytes.size(), snap, 1u, &plan) == IMPULSE_VM_OK,
+              "plan matrix");
+        size_t scratch_sz = plan.guaranteed_scratch_bytes + 65536u;
+
+        auto exec_binding = [&](const impulse_vm_param_binding_t& b, impulse_vm_ictx_v2_t* out_d,
+                                impulse_vm_workspace_t** out_ws, std::vector<uint8_t>& sb) -> impulse_vm_status_t {
+            impulse_vm_workspace_t* ws = nullptr;
+            check(impulse_workspace_init(alloc_aligned_128(sb, scratch_sz), scratch_sz, &ws) == IMPULSE_VM_OK, "ws init");
+            impulse_vm_params_t params{};
+            params.gas_limit = 1000000ULL;
+            params.bindings = &b;
+            params.binding_count = 1;
+            impulse_vm_status_t st = impulse_vm_execute(compiled.impb_bytes.data(), compiled.impb_bytes.size(),
+                                                        snap, &params, ws, nullptr, 0, nullptr);
+            if (st == IMPULSE_VM_OK && out_d) *out_d = impulse_vm_compute_ictx_v2(ws);
+            if (out_ws) *out_ws = ws;
+            return st;
+        };
+
+        // 1. Size vs Domain (<, =, >) x Bound vs Unbound x Raw vs Npy
+        for (uint32_t sz : sizes) {
+            std::vector<uint8_t> payload;
+            if (sp.dtype == IMPULSE_SIDECAR_F32) {
+                std::vector<float> v(sz);
+                for (uint32_t i = 0; i < sz; ++i) v[i] = 10.0f + static_cast<float>(i);
+                payload.resize(sz * 4u);
+                std::memcpy(payload.data(), v.data(), payload.size());
+            } else if (sp.dtype == IMPULSE_SIDECAR_F64) {
+                std::vector<double> v(sz);
+                for (uint32_t i = 0; i < sz; ++i) v[i] = 10.0 + static_cast<double>(i);
+                payload.resize(sz * 8u);
+                std::memcpy(payload.data(), v.data(), payload.size());
+            } else if (sp.dtype == IMPULSE_SIDECAR_I64) {
+                std::vector<int64_t> v(sz);
+                for (uint32_t i = 0; i < sz; ++i) v[i] = -50 + static_cast<int64_t>(i) * 3;
+                payload.resize(sz * 8u);
+                std::memcpy(payload.data(), v.data(), payload.size());
+            } else {
+                std::vector<uint64_t> v(sz);
+                for (uint32_t i = 0; i < sz; ++i) v[i] = 100ULL + static_cast<uint64_t>(i) * 3ULL;
+                payload.resize(sz * 8u);
+                std::memcpy(payload.data(), v.data(), payload.size());
+            }
+
+            std::string raw_p = dir + "/mat_" + sp.ext + "_" + std::to_string(sz) + ".raw";
+            std::string npy_p = dir + "/mat_" + sp.ext + "_" + std::to_string(sz) + ".npy";
+            write_bytes(raw_p, payload.data(), payload.size());
+            auto npy_b = make_npy_bytes(sp.npy_descr, sz, payload.data(), payload.size());
+            write_bytes(npy_p, npy_b.data(), npy_b.size());
+
+            // Bound (domain_id = 0): only sz == N succeeds
+            for (uint32_t mode : {IMPULSE_SIDECAR_IO_MMAP, IMPULSE_SIDECAR_IO_READ}) {
+                impulse_sidecar_open_opts_t opts{};
+                opts.struct_size = sizeof(opts);
+                opts.io_mode = mode;
+                opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+                opts.domain_id = 0;
+
+                impulse_sidecar_t* sc_r = nullptr;
+                impulse_sidecar_t* sc_n = nullptr;
+                impulse_vm_status_t st_r = impulse_sidecar_open_raw(raw_p.c_str(), sp.dtype, snap, &opts, &sc_r);
+                impulse_vm_status_t st_n = impulse_sidecar_open_npy(npy_p.c_str(), snap, &opts, &sc_n);
+
+                if (sz == N) {
+                    check(st_r == IMPULSE_VM_OK && sc_r != nullptr, "bound sz==N raw OK");
+                    check(st_n == IMPULSE_VM_OK && sc_n != nullptr, "bound sz==N npy OK");
+                    check(impulse_sidecar_dtype(sc_r) == sp.dtype, "bound raw dtype");
+                    check(impulse_sidecar_dtype(sc_n) == sp.dtype, "bound npy dtype");
+                    check(impulse_sidecar_count(sc_r) == N, "bound raw count");
+                    check(impulse_sidecar_count(sc_n) == N, "bound npy count");
+
+                    // Direct binding parity
+                    impulse_vm_param_binding_t b_dir{};
+                    b_dir.param_id = 0;
+                    b_dir.kind = sp.vm_param_kind;
+                    b_dir.domain_id = 0;
+                    b_dir.flags = IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND | IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY | IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+                    b_dir.count = N;
+                    b_dir.data_ptr = payload.data();
+
+                    impulse_vm_param_binding_t b_r{}, b_n{};
+                    check(impulse_sidecar_as_binding(sc_r, 0, &b_r) == IMPULSE_VM_OK, "as_binding raw");
+                    check(impulse_sidecar_as_binding(sc_n, 0, &b_n) == IMPULSE_VM_OK, "as_binding npy");
+
+                    std::vector<uint8_t> sb_d, sb_r, sb_n;
+                    impulse_vm_ictx_v2_t dd{}, dr{}, dn{};
+                    check(exec_binding(b_dir, &dd, nullptr, sb_d) == IMPULSE_VM_OK, "exec direct");
+                    check(exec_binding(b_r, &dr, nullptr, sb_r) == IMPULSE_VM_OK, "exec raw");
+                    check(exec_binding(b_n, &dn, nullptr, sb_n) == IMPULSE_VM_OK, "exec npy");
+                    check(dr.logical_hash == dd.logical_hash, "non-null raw vs direct ICTX v2 parity");
+                    check(dn.logical_hash == dd.logical_hash, "non-null npy vs direct ICTX v2 parity");
+
+                    impulse_sidecar_close(sc_r);
+                    impulse_sidecar_close(sc_n);
+                } else {
+                    check(st_r == IMPULSE_VM_ERR_OUT_OF_BOUNDS, "bound sz!=N raw -> OUT_OF_BOUNDS");
+                    check(st_n == IMPULSE_VM_ERR_OUT_OF_BOUNDS, "bound sz!=N npy -> OUT_OF_BOUNDS");
+                }
+            }
+
+            // Unbound (domain_id = IMPULSE_SIDECAR_DOMAIN_UNBOUND): all 3 sizes open cleanly
+            {
+                impulse_sidecar_open_opts_t uopts{};
+                uopts.struct_size = sizeof(uopts);
+                uopts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+                uopts.flags = IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+                uopts.domain_id = IMPULSE_SIDECAR_DOMAIN_UNBOUND;
+
+                impulse_sidecar_t* sc_u = nullptr;
+                check(impulse_sidecar_open_npy(npy_p.c_str(), snap, &uopts, &sc_u) == IMPULSE_VM_OK, "unbound open_npy OK");
+                check(impulse_sidecar_count(sc_u) == sz, "unbound count == sz");
+
+                impulse_vm_param_binding_t b_u{};
+                check(impulse_sidecar_as_binding(sc_u, 0, &b_u) == IMPULSE_VM_OK, "unbound as_binding");
+                std::vector<uint8_t> sb_u;
+                impulse_vm_workspace_t* ws_u = nullptr;
+                check(exec_binding(b_u, nullptr, &ws_u, sb_u) == IMPULSE_VM_OK, "unbound exec OK");
+                impulse_vm_output_view_t ov_u{};
+                check(impulse_vm_get_output(ws_u, 0, &ov_u) == 1, "unbound output 0");
+                check(ov_u.length == sz, "unbound output length == sz");
+                impulse_sidecar_close(sc_u);
+            }
+        }
+
+        // 2. Nullability matrix for this dtype (at sz == N)
+        std::vector<uint8_t> null_payload;
+        if (sp.dtype == IMPULSE_SIDECAR_F32) {
+            std::vector<float> v(N);
+            for (uint32_t i = 0; i < N; ++i) v[i] = (i == 7) ? std::numeric_limits<float>::quiet_NaN() : (10.0f + static_cast<float>(i));
+            null_payload.resize(N * 4u);
+            std::memcpy(null_payload.data(), v.data(), null_payload.size());
+        } else if (sp.dtype == IMPULSE_SIDECAR_F64) {
+            std::vector<double> v(N);
+            for (uint32_t i = 0; i < N; ++i) v[i] = (i == 7) ? std::numeric_limits<double>::quiet_NaN() : (10.0 + static_cast<double>(i));
+            null_payload.resize(N * 8u);
+            std::memcpy(null_payload.data(), v.data(), null_payload.size());
+        } else if (sp.dtype == IMPULSE_SIDECAR_I64) {
+            std::vector<int64_t> v(N);
+            for (uint32_t i = 0; i < N; ++i) v[i] = (i == 7 || i == 64) ? -1LL : static_cast<int64_t>(i + 1);
+            null_payload.resize(N * 8u);
+            std::memcpy(null_payload.data(), v.data(), null_payload.size());
+        } else {
+            std::vector<uint64_t> v(N);
+            for (uint32_t i = 0; i < N; ++i) v[i] = (i == 7 || i == 64) ? 0ULL : static_cast<uint64_t>(i + 1);
+            null_payload.resize(N * 8u);
+            std::memcpy(null_payload.data(), v.data(), null_payload.size());
+        }
+
+        std::string np_raw = dir + "/null_" + sp.ext + ".raw";
+        std::string np_npy = dir + "/null_" + sp.ext + ".npy";
+        write_bytes(np_raw, null_payload.data(), null_payload.size());
+        auto np_npy_b = make_npy_bytes(sp.npy_descr, N, null_payload.data(), null_payload.size());
+        write_bytes(np_npy, np_npy_b.data(), np_npy_b.size());
+
+        if (sp.is_float) {
+            // NaN under NAN_REJECT -> ERR_INVALID_OPERAND (raw & npy, mmap & read)
+            for (uint32_t mode : {IMPULSE_SIDECAR_IO_MMAP, IMPULSE_SIDECAR_IO_READ}) {
+                impulse_sidecar_open_opts_t ropts{};
+                ropts.struct_size = sizeof(ropts);
+                ropts.io_mode = mode;
+                ropts.flags = IMPULSE_VM_PARAM_FLAG_NAN_REJECT;
+                ropts.domain_id = 0;
+                impulse_sidecar_t* sc_bad = nullptr;
+                check(impulse_sidecar_open_raw(np_raw.c_str(), sp.dtype, snap, &ropts, &sc_bad) == IMPULSE_VM_ERR_INVALID_OPERAND,
+                      "float NaN NAN_REJECT raw");
+                check(impulse_sidecar_open_npy(np_npy.c_str(), snap, &ropts, &sc_bad) == IMPULSE_VM_ERR_INVALID_OPERAND,
+                      "float NaN NAN_REJECT npy");
+            }
+            // NaN under NAN_AS_NULL + paired valid_bits_path (idx 7 = NaN, idx 64 = valid_bits=0)
+            impulse_sidecar_open_opts_t vopts{};
+            vopts.struct_size = sizeof(vopts);
+            vopts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+            vopts.flags = IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+            vopts.domain_id = 0;
+            vopts.valid_bits_path = vb_65_path.c_str();
+            impulse_sidecar_t* sc_nv = nullptr;
+            check(impulse_sidecar_open_npy(np_npy.c_str(), snap, &vopts, &sc_nv) == IMPULSE_VM_OK, "float NaN + valid_bits OK");
+
+            impulse_vm_param_binding_t b_nv{};
+            check(impulse_sidecar_as_binding(sc_nv, 0, &b_nv) == IMPULSE_VM_OK, "float NaN + valid_bits bind");
+            std::vector<uint8_t> sb_nv;
+            impulse_vm_workspace_t* ws_nv = nullptr;
+            check(exec_binding(b_nv, nullptr, &ws_nv, sb_nv) == IMPULSE_VM_OK, "float NaN + valid_bits exec");
+            impulse_vm_output_view_t ov_nv{};
+            check(impulse_vm_get_output(ws_nv, 0, &ov_nv) == 1, "float NaN + valid_bits output");
+            check(ov_nv.valid_bits != nullptr, "float output has valid_bits");
+            check(((ov_nv.valid_bits[0] >> 7) & 1ULL) == 0ULL, "idx 7 is NULL (NaN)");
+            check(((ov_nv.valid_bits[1] >> 0) & 1ULL) == 0ULL, "idx 64 is NULL (valid_bits)");
+            check(((ov_nv.valid_bits[0] >> 0) & 1ULL) == 1ULL, "idx 0 is valid");
+            impulse_sidecar_close(sc_nv);
+        } else {
+            // I64 / U64 with paired valid_bits_path -> NULLs at idx 7 & 64
+            for (uint32_t mode : {IMPULSE_SIDECAR_IO_MMAP, IMPULSE_SIDECAR_IO_READ}) {
+                impulse_sidecar_open_opts_t vopts{};
+                vopts.struct_size = sizeof(vopts);
+                vopts.io_mode = mode;
+                vopts.domain_id = 0;
+                vopts.valid_bits_path = vb_65_path.c_str();
+
+                impulse_sidecar_t* sc_iv = nullptr;
+                check(impulse_sidecar_open_npy(np_npy.c_str(), snap, &vopts, &sc_iv) == IMPULSE_VM_OK, "int + valid_bits npy OK");
+                impulse_vm_param_binding_t b_iv{};
+                check(impulse_sidecar_as_binding(sc_iv, 0, &b_iv) == IMPULSE_VM_OK, "int + valid_bits bind");
+                std::vector<uint8_t> sb_iv;
+                impulse_vm_workspace_t* ws_iv = nullptr;
+                impulse_vm_ictx_v2_t d_iv{};
+                check(exec_binding(b_iv, &d_iv, &ws_iv, sb_iv) == IMPULSE_VM_OK, "int + valid_bits exec");
+
+                // Parity against direct binding with valid_bits
+                impulse_vm_param_binding_t b_dir{};
+                b_dir.param_id = 0;
+                b_dir.kind = sp.vm_param_kind;
+                b_dir.domain_id = 0;
+                b_dir.flags = IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND | IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY;
+                b_dir.count = N;
+                b_dir.data_ptr = null_payload.data();
+                b_dir.valid_bits = valid_65;
+                std::vector<uint8_t> sb_d;
+                impulse_vm_ictx_v2_t d_dir{};
+                check(exec_binding(b_dir, &d_dir, nullptr, sb_d) == IMPULSE_VM_OK, "int direct + valid_bits exec");
+                check(d_iv.logical_hash == d_dir.logical_hash, "int nullable sidecar vs direct ICTX v2 parity");
+
+                impulse_vm_output_view_t ov_iv{};
+                check(impulse_vm_get_output(ws_iv, 0, &ov_iv) == 1, "int nullable output");
+                check(ov_iv.valid_bits != nullptr, "int nullable output valid_bits");
+                check(((ov_iv.valid_bits[0] >> 7) & 1ULL) == 0ULL, "int idx 7 is NULL");
+                check(((ov_iv.valid_bits[1] >> 0) & 1ULL) == 0ULL, "int idx 64 is NULL");
+
+                // Export I64/U64 passthrough (slot 2): STRICT_NO_NULLS fails without valid_bits_path; sentinel succeeds; valid_bits_path succeeds
+                if (mode == IMPULSE_SIDECAR_IO_MMAP) {
+                    std::string exp_strict = dir + "/exp_strict_" + sp.ext + ".npy";
+                    impulse_sidecar_export_opts_t eo_strict{};
+                    eo_strict.struct_size = sizeof(eo_strict);
+                    eo_strict.format = IMPULSE_SIDECAR_FMT_NPY;
+                    eo_strict.target_dtype = IMPULSE_SIDECAR_DTYPE_AUTO;
+                    eo_strict.flags = IMPULSE_SIDECAR_EXPORT_STRICT_NO_NULLS;
+                    check(impulse_vm_export_output_vec(ws_iv, 2, exp_strict.c_str(), &eo_strict) == IMPULSE_VM_ERR_INVALID_OPERAND,
+                          "STRICT_NO_NULLS fails on nullable int");
+
+                    std::string exp_sent = dir + "/exp_sent_" + sp.ext + ".npy";
+                    impulse_sidecar_export_opts_t eo_sent{};
+                    eo_sent.struct_size = sizeof(eo_sent);
+                    eo_sent.format = IMPULSE_SIDECAR_FMT_NPY;
+                    eo_sent.target_dtype = IMPULSE_SIDECAR_DTYPE_AUTO;
+                    eo_sent.int_null_sentinel = -9999LL;
+                    check(impulse_vm_export_output_vec(ws_iv, 2, exp_sent.c_str(), &eo_sent) == IMPULSE_VM_OK,
+                          "sentinel export OK");
+
+                    // Verify sentinel value at index 7 & 64
+                    impulse_sidecar_open_opts_t sent_open{};
+                    sent_open.struct_size = sizeof(sent_open);
+                    sent_open.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+                    sent_open.domain_id = 0;
+                    impulse_sidecar_t* sc_sent = nullptr;
+                    check(impulse_sidecar_open_npy(exp_sent.c_str(), snap, &sent_open, &sc_sent) == IMPULSE_VM_OK,
+                          "reopen sentinel npy OK");
+                    const auto* sent_i64 = static_cast<const int64_t*>(impulse_sidecar_data(sc_sent));
+                    check(sent_i64[7] == -9999LL && sent_i64[64] == -9999LL && sent_i64[0] != -9999LL,
+                          "sentinel values at NULL indices");
+                    impulse_sidecar_close(sc_sent);
+
+                    std::string exp_vb_npy = dir + "/exp_vb_" + sp.ext + ".npy";
+                    std::string exp_vb_bits = dir + "/exp_vb_" + sp.ext + ".valid.bits";
+                    impulse_sidecar_export_opts_t eo_vb{};
+                    eo_vb.struct_size = sizeof(eo_vb);
+                    eo_vb.format = IMPULSE_SIDECAR_FMT_NPY;
+                    eo_vb.target_dtype = IMPULSE_SIDECAR_DTYPE_AUTO;
+                    eo_vb.valid_bits_path = exp_vb_bits.c_str();
+                    check(impulse_vm_export_output_vec(ws_iv, 2, exp_vb_npy.c_str(), &eo_vb) == IMPULSE_VM_OK,
+                          "valid_bits_path export OK");
+
+                    impulse_sidecar_open_opts_t re_opts{};
+                    re_opts.struct_size = sizeof(re_opts);
+                    re_opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+                    re_opts.domain_id = 0;
+                    re_opts.valid_bits_path = exp_vb_bits.c_str();
+                    impulse_sidecar_t* sc_re = nullptr;
+                    check(impulse_sidecar_open_npy(exp_vb_npy.c_str(), snap, &re_opts, &sc_re) == IMPULSE_VM_OK,
+                          "reopen exported int + valid_bits OK");
+                    impulse_sidecar_close(sc_re);
+                }
+
+                impulse_sidecar_close(sc_iv);
+            }
+        }
+
+        // Wrong-size valid_bits (< and >) -> OUT_OF_BOUNDS
+        for (const auto& bad_vb : {vb_1w_path, vb_3w_path}) {
+            impulse_sidecar_open_opts_t bopts{};
+            bopts.struct_size = sizeof(bopts);
+            bopts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+            bopts.domain_id = 0;
+            bopts.valid_bits_path = bad_vb.c_str();
+            impulse_sidecar_t* sc_bad_vb = nullptr;
+            check(impulse_sidecar_open_raw(np_raw.c_str(), sp.dtype, snap, &bopts, &sc_bad_vb) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+                  "wrong-size valid_bits -> OUT_OF_BOUNDS");
+        }
+    }
+}
+
+static void test_frontier_size_matrix(const std::string& dir, impulse_snapshot_t* snap) {
+    // Domain N = 65 -> BITSET requires exactly 2 words (16 bytes)
+    impulse_sidecar_open_opts_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+    opts.domain_id = 0;
+    impulse_sidecar_t* sc = nullptr;
+
+    uint64_t b1[1] = {1ULL};
+    uint64_t b2[2] = {1ULL, 1ULL};
+    uint64_t b3[3] = {1ULL, 1ULL, 0ULL};
+    write_bytes(dir + "/f_1w.bits", b1, sizeof(b1));
+    write_bytes(dir + "/f_2w.bits", b2, sizeof(b2));
+    write_bytes(dir + "/f_3w.bits", b3, sizeof(b3));
+
+    check(impulse_sidecar_open_raw((dir + "/f_1w.bits").c_str(), IMPULSE_SIDECAR_FRONTIER_BITSET, snap, &opts, &sc) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+          "bitset < domain words -> OUT_OF_BOUNDS");
+    check(impulse_sidecar_open_raw((dir + "/f_2w.bits").c_str(), IMPULSE_SIDECAR_FRONTIER_BITSET, snap, &opts, &sc) == IMPULSE_VM_OK,
+          "bitset == domain words -> OK");
+    impulse_sidecar_close(sc);
+    check(impulse_sidecar_open_raw((dir + "/f_3w.bits").c_str(), IMPULSE_SIDECAR_FRONTIER_BITSET, snap, &opts, &sc) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+          "bitset > domain words -> OUT_OF_BOUNDS");
+
+    // Sparse FRONTIER_U32 & FRONTIER_U64: count < N (3), count == N (65), count > N (66, all valid IDs)
+    for (uint32_t cnt : {3u, 65u, 66u}) {
+        std::vector<uint32_t> u32_ids(cnt);
+        std::vector<uint64_t> u64_ids(cnt);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            u32_ids[i] = i % 65u;
+            u64_ids[i] = i % 65u;
+        }
+        std::string p32 = dir + "/fu32_" + std::to_string(cnt) + ".raw";
+        std::string p64 = dir + "/fu64_" + std::to_string(cnt) + ".raw";
+        write_bytes(p32, u32_ids.data(), u32_ids.size() * 4u);
+        write_bytes(p64, u64_ids.data(), u64_ids.size() * 8u);
+        check(impulse_sidecar_open_raw(p32.c_str(), IMPULSE_SIDECAR_FRONTIER_U32, snap, &opts, &sc) == IMPULSE_VM_OK,
+              "sparse u32 count <,=,> N -> OK");
+        check(impulse_sidecar_count(sc) == cnt, "sparse u32 count");
+        impulse_sidecar_close(sc);
+        check(impulse_sidecar_open_raw(p64.c_str(), IMPULSE_SIDECAR_FRONTIER_U64, snap, &opts, &sc) == IMPULSE_VM_OK,
+              "sparse u64 count <,=,> N -> OK");
+        check(impulse_sidecar_count(sc) == cnt, "sparse u64 count");
+        impulse_sidecar_close(sc);
+    }
+}
+
+static void test_edge_cases_all_null_zero_null_endian_mmap_coercion(const std::string& dir, impulse_snapshot_t* snap) {
+    constexpr uint32_t N = 65;
+
+    // 1. All-null and Zero-null across f32, f64, i64, u64
+    uint64_t all_zero_vb[2] = {0ULL, 0ULL};
+    uint64_t all_one_vb[2]  = {~0ULL, 1ULL};
+    std::string vb_all_null = dir + "/vb_all_null.bits";
+    std::string vb_zero_null = dir + "/vb_zero_null.bits";
+    write_bytes(vb_all_null, all_zero_vb, sizeof(all_zero_vb));
+    write_bytes(vb_zero_null, all_one_vb, sizeof(all_one_vb));
+
+    // All-NaN f32 & f64 -> reduce :sum is NULL, (+ $v 1.0) has all valid_bits == 0
+    {
+        std::vector<float> nan_f32(N, std::numeric_limits<float>::quiet_NaN());
+        std::string p = dir + "/all_nan.f32";
+        write_bytes(p, nan_f32.data(), nan_f32.size() * sizeof(float));
+
+        impulse_sidecar_open_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+        opts.domain_id = 0;
+        impulse_sidecar_t* sc = nullptr;
+        check(impulse_sidecar_open_raw(p.c_str(), IMPULSE_SIDECAR_F32, snap, &opts, &sc) == IMPULSE_VM_OK, "all-NaN f32 open");
+
+        const char* src = R"((query (param $v (vec f32 "Cell")) (let ([s (reduce :sum $v)] [m (reduce :mean $v)] [o (+ $v 1.0)]) (collect :scalar "s" s) (collect :scalar "m" m) (collect :vec "o" o))))";
+        auto comp = impulse::compiler::ImpScmCompiler::compile(src, snap, true);
+        impulse_vm_memory_plan_t plan{};
+        check(impulse_vm_plan_memory(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, 1u, &plan) == IMPULSE_VM_OK, "plan");
+        size_t ssz = plan.guaranteed_scratch_bytes + 65536u;
+        std::vector<uint8_t> sb;
+        impulse_vm_workspace_t* ws = nullptr;
+        check(impulse_workspace_init(alloc_aligned_128(sb, ssz), ssz, &ws) == IMPULSE_VM_OK, "ws");
+        impulse_vm_param_binding_t b{};
+        check(impulse_sidecar_as_binding(sc, 0, &b) == IMPULSE_VM_OK, "bind");
+        impulse_vm_params_t params{}; params.gas_limit = 1000000ULL; params.bindings = &b; params.binding_count = 1;
+        check(impulse_vm_execute(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, &params, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK, "exec all-nan");
+
+        impulse_vm_output_view_t ov_s{}, ov_m{}, ov_o{};
+        check(impulse_vm_get_output(ws, 0, &ov_s) == 1, "get scalar sum");
+        check(ov_s.f64_data[0] == 0.0, "all-NaN reduce :sum is 0.0");
+        check(impulse_vm_get_output(ws, 1, &ov_m) == 1, "get scalar mean");
+        check(ov_m.valid_bits != nullptr && (ov_m.valid_bits[0] & 1ULL) == 0ULL, "all-NaN reduce :mean is NULL");
+        check(impulse_vm_get_output(ws, 2, &ov_o) == 1, "get vec");
+        check(ov_o.valid_bits != nullptr && ov_o.valid_bits[0] == 0ULL && (ov_o.valid_bits[1] & 1ULL) == 0ULL,
+              "all-NaN output vec has all valid_bits == 0");
+        impulse_sidecar_close(sc);
+    }
+
+    // All-null i64 via valid_bits -> reduce :sum is NULL, STRICT_NO_NULLS fails
+    {
+        std::vector<int64_t> vals(N, 42LL);
+        std::string p = dir + "/all_null_i64.raw";
+        write_bytes(p, vals.data(), vals.size() * sizeof(int64_t));
+
+        impulse_sidecar_open_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        opts.domain_id = 0;
+        opts.valid_bits_path = vb_all_null.c_str();
+        impulse_sidecar_t* sc = nullptr;
+        check(impulse_sidecar_open_raw(p.c_str(), IMPULSE_SIDECAR_I64, snap, &opts, &sc) == IMPULSE_VM_OK, "all-null i64 open");
+
+        const char* src = R"((query (param $v (vec i64 "Cell")) (let ([m (reduce :mean $v)]) (collect :scalar "m" m) (collect :vec "raw" $v))))";
+        auto comp = impulse::compiler::ImpScmCompiler::compile(src, snap, true);
+        impulse_vm_memory_plan_t plan{};
+        check(impulse_vm_plan_memory(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, 1u, &plan) == IMPULSE_VM_OK, "plan");
+        size_t ssz = plan.guaranteed_scratch_bytes + 65536u;
+        std::vector<uint8_t> sb;
+        impulse_vm_workspace_t* ws = nullptr;
+        check(impulse_workspace_init(alloc_aligned_128(sb, ssz), ssz, &ws) == IMPULSE_VM_OK, "ws");
+        impulse_vm_param_binding_t b{};
+        check(impulse_sidecar_as_binding(sc, 0, &b) == IMPULSE_VM_OK, "bind");
+        impulse_vm_params_t params{}; params.gas_limit = 1000000ULL; params.bindings = &b; params.binding_count = 1;
+        check(impulse_vm_execute(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, &params, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK, "exec all-null i64");
+
+        impulse_vm_output_view_t ov_s{};
+        check(impulse_vm_get_output(ws, 0, &ov_s) == 1, "get scalar");
+        check(ov_s.valid_bits != nullptr && (ov_s.valid_bits[0] & 1ULL) == 0ULL, "all-null i64 reduce :mean is NULL");
+
+        // Zero-null via vb_zero_null -> STRICT_NO_NULLS succeeds
+        impulse_sidecar_close(sc);
+        opts.valid_bits_path = vb_zero_null.c_str();
+        check(impulse_sidecar_open_raw(p.c_str(), IMPULSE_SIDECAR_I64, snap, &opts, &sc) == IMPULSE_VM_OK, "zero-null i64 open");
+        check(impulse_sidecar_as_binding(sc, 0, &b) == IMPULSE_VM_OK, "bind zero-null");
+        check(impulse_vm_execute(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, &params, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK, "exec zero-null i64");
+        impulse_sidecar_export_opts_t eo{};
+        eo.struct_size = sizeof(eo);
+        eo.format = IMPULSE_SIDECAR_FMT_NPY;
+        eo.target_dtype = IMPULSE_SIDECAR_I64;
+        eo.flags = IMPULSE_SIDECAR_EXPORT_STRICT_NO_NULLS;
+        check(impulse_vm_export_output_vec(ws, 1, (dir + "/zero_null_ok.npy").c_str(), &eo) == IMPULSE_VM_OK,
+              "STRICT_NO_NULLS succeeds on zero-null i64");
+        impulse_sidecar_close(sc);
+    }
+
+    // 2. Endian correctness: explicit LE byte patterns + big-endian .npy rejection for all dtypes
+    {
+        // LE bytes for 1.0f = 00 00 80 3F, -2.0f = 00 00 00 C0
+        std::vector<uint8_t> le_f32(N * 4u, 0u);
+        le_f32[2] = 0x80u; le_f32[3] = 0x3Fu; // [0] = 1.0f
+        le_f32[6] = 0x00u; le_f32[7] = 0xC0u; // [1] = -2.0f
+        std::string le_f32_p = dir + "/le_bytes.f32";
+        write_bytes(le_f32_p, le_f32.data(), le_f32.size());
+
+        impulse_sidecar_open_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        opts.domain_id = 0;
+        impulse_sidecar_t* sc = nullptr;
+        check(impulse_sidecar_open_raw(le_f32_p.c_str(), IMPULSE_SIDECAR_F32, snap, &opts, &sc) == IMPULSE_VM_OK, "le f32 open");
+        const auto* fp = static_cast<const float*>(impulse_sidecar_data(sc));
+        check(fp[0] == 1.0f && fp[1] == -2.0f, "explicit LE f32 byte order");
+        impulse_sidecar_close(sc);
+
+        // Large U64 > INT64_MAX (0x8000000000000005ULL) in explicit LE bytes
+        std::vector<uint8_t> le_u64(N * 8u, 0u);
+        le_u64[0] = 0x05u; le_u64[7] = 0x80u; // 0x8000000000000005ULL
+        std::string le_u64_p = dir + "/le_bytes.u64";
+        write_bytes(le_u64_p, le_u64.data(), le_u64.size());
+        check(impulse_sidecar_open_raw(le_u64_p.c_str(), IMPULSE_SIDECAR_U64, snap, &opts, &sc) == IMPULSE_VM_OK, "le u64 open");
+        const auto* up = static_cast<const uint64_t*>(impulse_sidecar_data(sc));
+        check(up[0] == 0x8000000000000005ULL, "explicit LE u64 > INT64_MAX");
+        impulse_sidecar_close(sc);
+
+        // Big-endian .npy rejection for >f4, >f8, >i8, >u8, >u4
+        std::vector<uint8_t> dummy65_4(N * 4u, 0u);
+        std::vector<uint8_t> dummy65_8(N * 8u, 0u);
+        for (const char* be_d : {">f4", ">u4"}) {
+            auto nb = make_npy_bytes(be_d, N, dummy65_4.data(), dummy65_4.size());
+            std::string bp = dir + "/be_" + std::string(be_d + 1) + ".npy";
+            write_bytes(bp, nb.data(), nb.size());
+            check(impulse_sidecar_open_npy(bp.c_str(), snap, &opts, &sc) == IMPULSE_VM_ERR_TYPE_MISMATCH,
+                  "big-endian 4B npy rejected");
+        }
+        for (const char* be_d : {">f8", ">i8", ">u8"}) {
+            auto nb = make_npy_bytes(be_d, N, dummy65_8.data(), dummy65_8.size());
+            std::string bp = dir + "/be_" + std::string(be_d + 1) + ".npy";
+            write_bytes(bp, nb.data(), nb.size());
+            check(impulse_sidecar_open_npy(bp.c_str(), snap, &opts, &sc) == IMPULSE_VM_ERR_TYPE_MISMATCH,
+                  "big-endian 8B npy rejected");
+        }
+    }
+
+    // 3. Correct mmap vs IO_READ FD-close contract:
+    //    Open with IO_READ, delete the file on disk immediately, verify sidecar data & execution still succeed!
+    {
+        std::vector<double> d65(N, 3.5);
+        std::string transient = dir + "/transient_read.f64";
+        write_bytes(transient, d65.data(), d65.size() * sizeof(double));
+
+        impulse_sidecar_open_opts_t ropts{};
+        ropts.struct_size = sizeof(ropts);
+        ropts.io_mode = IMPULSE_SIDECAR_IO_READ;
+        ropts.domain_id = 0;
+        impulse_sidecar_t* sc_read = nullptr;
+        check(impulse_sidecar_open_raw(transient.c_str(), IMPULSE_SIDECAR_F64, snap, &ropts, &sc_read) == IMPULSE_VM_OK,
+              "IO_READ open transient");
+        fs::remove(transient); // Delete file immediately!
+        check(static_cast<const double*>(impulse_sidecar_data(sc_read))[64] == 3.5,
+              "IO_READ data survives file deletion (private buffer + closed FD)");
+        impulse_sidecar_close(sc_read);
+    }
+
+    // 4. Type coercion matrix:
+    //    - f32 sidecar -> (vec f64 "Cell") OK (widens f32 -> f64)
+    //    - f64 sidecar -> (vec f32 "Cell") OK (both map to kVecTagF64)
+    //    - i64 sidecar -> (vec u64 "Cell") -> ERR_TYPE_MISMATCH
+    //    - u64 sidecar -> (vec i64 "Cell") -> ERR_TYPE_MISMATCH
+    //    - i64 sidecar -> (vec f64 "Cell") -> ERR_TYPE_MISMATCH
+    {
+        std::vector<float> vf32(N, 4.5f);
+        std::vector<double> vf64(N, 4.5);
+        std::vector<int64_t> vi64(N, 7LL);
+        std::vector<uint64_t> vu64(N, 7ULL);
+        write_bytes(dir + "/c.f32", vf32.data(), vf32.size() * 4u);
+        write_bytes(dir + "/c.f64", vf64.data(), vf64.size() * 8u);
+        write_bytes(dir + "/c.i64", vi64.data(), vi64.size() * 8u);
+        write_bytes(dir + "/c.u64", vu64.data(), vu64.size() * 8u);
+
+        impulse_sidecar_open_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        opts.domain_id = 0;
+        impulse_sidecar_t *sc_f32 = nullptr, *sc_f64 = nullptr, *sc_i64 = nullptr, *sc_u64 = nullptr;
+        check(impulse_sidecar_open_raw((dir + "/c.f32").c_str(), IMPULSE_SIDECAR_F32, snap, &opts, &sc_f32) == IMPULSE_VM_OK, "c.f32");
+        check(impulse_sidecar_open_raw((dir + "/c.f64").c_str(), IMPULSE_SIDECAR_F64, snap, &opts, &sc_f64) == IMPULSE_VM_OK, "c.f64");
+        check(impulse_sidecar_open_raw((dir + "/c.i64").c_str(), IMPULSE_SIDECAR_I64, snap, &opts, &sc_i64) == IMPULSE_VM_OK, "c.i64");
+        check(impulse_sidecar_open_raw((dir + "/c.u64").c_str(), IMPULSE_SIDECAR_U64, snap, &opts, &sc_u64) == IMPULSE_VM_OK, "c.u64");
+
+        auto try_bind_to = [&](impulse_sidecar_t* sc, const char* decl_type) -> impulse_vm_status_t {
+            std::string q = std::string("(query (param $v (vec ") + decl_type + " \"Cell\")) (collect :vec \"o\" $v))";
+            auto comp = impulse::compiler::ImpScmCompiler::compile(q, snap, true);
+            impulse_vm_memory_plan_t plan{};
+            impulse_vm_plan_memory(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, 1u, &plan);
+            size_t ssz = plan.guaranteed_scratch_bytes + 65536u;
+            std::vector<uint8_t> sb;
+            impulse_vm_workspace_t* ws = nullptr;
+            impulse_workspace_init(alloc_aligned_128(sb, ssz), ssz, &ws);
+            impulse_vm_param_binding_t b{};
+            impulse_sidecar_as_binding(sc, 0, &b);
+            impulse_vm_params_t params{}; params.gas_limit = 1000000ULL; params.bindings = &b; params.binding_count = 1;
+            return impulse_vm_execute(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, &params, ws, nullptr, 0, nullptr);
+        };
+
+        check(try_bind_to(sc_f32, "f64") == IMPULSE_VM_OK, "coercion f32 -> (vec f64) OK");
+        check(try_bind_to(sc_f64, "f32") == IMPULSE_VM_OK, "coercion f64 -> (vec f32) OK");
+        check(try_bind_to(sc_i64, "u64") == IMPULSE_VM_ERR_TYPE_MISMATCH, "i64 -> (vec u64) TYPE_MISMATCH");
+        check(try_bind_to(sc_u64, "i64") == IMPULSE_VM_ERR_TYPE_MISMATCH, "u64 -> (vec i64) TYPE_MISMATCH");
+        check(try_bind_to(sc_i64, "f64") == IMPULSE_VM_ERR_TYPE_MISMATCH, "i64 -> (vec f64) TYPE_MISMATCH");
+
+        // Explicit cast coercion: (cast f64 $i64) + 1.5
+        {
+            bool threw = false;
+            try {
+                impulse::compiler::ImpScmCompiler::compile(
+                    R"((query (param $v (vec i64 "Cell")) (collect :vec "o" (+ $v 1.5))))", snap, true);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, "implicit int+float mixing rejected by ImpScmCompiler");
+
+            auto comp_cast = impulse::compiler::ImpScmCompiler::compile(
+                R"((query (param $v (vec i64 "Cell")) (collect :vec "o" (+ (cast $v f64) 1.5))))", snap, true);
+            impulse_vm_memory_plan_t plan{};
+            impulse_vm_plan_memory(comp_cast.impb_bytes.data(), comp_cast.impb_bytes.size(), snap, 1u, &plan);
+            size_t ssz = plan.guaranteed_scratch_bytes + 65536u;
+            std::vector<uint8_t> sb;
+            impulse_vm_workspace_t* ws = nullptr;
+            impulse_workspace_init(alloc_aligned_128(sb, ssz), ssz, &ws);
+            impulse_vm_param_binding_t b{};
+            impulse_sidecar_as_binding(sc_i64, 0, &b);
+            impulse_vm_params_t params{}; params.gas_limit = 1000000ULL; params.bindings = &b; params.binding_count = 1;
+            check(impulse_vm_execute(comp_cast.impb_bytes.data(), comp_cast.impb_bytes.size(), snap, &params, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+                  "explicit (cast f64 $i64) + 1.5 OK");
+            impulse_vm_output_view_t ov{};
+            check(impulse_vm_get_output(ws, 0, &ov) == 1 && std::fabs(ov.f64_data[0] - 8.5) < 1e-12, "cast i64->f64 + 1.5 == 8.5");
+        }
+
+        impulse_sidecar_close(sc_f32);
+        impulse_sidecar_close(sc_f64);
+        impulse_sidecar_close(sc_i64);
+        impulse_sidecar_close(sc_u64);
+    }
+}
+
+static void test_p0_p1_subslab_relbound_alignment_spmv_weightvec_and_aligned_result(
+    const std::string& dir, impulse_snapshot_t* snap) {
+    constexpr uint32_t N = 65;
+    constexpr uint32_t E = 64; // chain 0->1->...->64 has 64 edges
+
+    // 1. Explicit alignment contract (IMPULSE_VM_ERR_ALIGNMENT) on from_slice & vm_bind_params
+    alignas(64) uint8_t aligned_raw[64u * 10u]{};
+    std::vector<float> f64_vals(E);
+    for (uint32_t e = 0; e < E; ++e) f64_vals[e] = 2.0f + 0.25f * static_cast<float>(e);
+    std::memcpy(aligned_raw, f64_vals.data(), E * sizeof(float));
+
+    impulse_sidecar_open_opts_t slice_opts{};
+    slice_opts.struct_size = sizeof(slice_opts);
+    slice_opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+    slice_opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_REJECT | IMPULSE_VM_PARAM_FLAG_RELATION_BOUND | IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64;
+    slice_opts.domain_id = 0; // relation 0 ("NEXT")
+
+    // Misaligned (+4B) with STRICT_ALIGN_64 -> IMPULSE_VM_ERR_ALIGNMENT
+    impulse_slice_view_t bad_sv{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, E, aligned_raw + 4u, nullptr};
+    impulse_sidecar_t* sc_bad = nullptr;
+    check(impulse_sidecar_from_slice(&bad_sv, snap, &slice_opts, &sc_bad) == IMPULSE_VM_ERR_ALIGNMENT,
+          "from_slice +4B with STRICT_ALIGN_64 -> ERR_ALIGNMENT");
+
+    // Odd address (+1B) even without STRICT_ALIGN_64 -> IMPULSE_VM_ERR_ALIGNMENT
+    slice_opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_REJECT | IMPULSE_VM_PARAM_FLAG_RELATION_BOUND;
+    impulse_slice_view_t odd_sv{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, E, aligned_raw + 1u, nullptr};
+    check(impulse_sidecar_from_slice(&odd_sv, snap, &slice_opts, &sc_bad) == IMPULSE_VM_ERR_ALIGNMENT,
+          "from_slice +1B -> ERR_ALIGNMENT");
+
+    // Valid 64B-aligned from_slice with RELATION_BOUND | STRICT_ALIGN_64
+    slice_opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_REJECT | IMPULSE_VM_PARAM_FLAG_RELATION_BOUND | IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64;
+    impulse_slice_view_t ok_sv{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, E, aligned_raw, nullptr};
+    impulse_sidecar_t* sc_slice = nullptr;
+    check(impulse_sidecar_from_slice(&ok_sv, snap, &slice_opts, &sc_slice) == IMPULSE_VM_OK,
+          "from_slice 64B-aligned RELATION_BOUND -> OK");
+    check(impulse_sidecar_count(sc_slice) == E, "from_slice count == E");
+
+    // 2. Sub-slab impulse_sidecar_open_raw_range (4 packed corners in 1 file)
+    std::vector<float> slab(4u * E, 0.0f);
+    for (uint32_t c = 0; c < 4u; ++c) {
+        for (uint32_t e = 0; e < E; ++e) {
+            slab[c * E + e] = static_cast<float>(c) + 0.25f * static_cast<float>(e);
+        }
+    }
+    std::string slab_path = dir + "/corners_slab.bin";
+    write_bytes(slab_path, slab.data(), slab.size() * sizeof(float));
+
+    const uint64_t corner_bytes = static_cast<uint64_t>(E) * sizeof(float); // 256 bytes (64B aligned)
+    const uint64_t c2_off = 2ULL * corner_bytes; // corner 2: w[e] = 2.0 + 0.25*e
+
+    // RELATION_BOUND rejects < E and > E
+    check(impulse_sidecar_open_raw_range(slab_path.c_str(), c2_off, corner_bytes - 4u, IMPULSE_SIDECAR_F32, snap, &slice_opts, &sc_bad) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+          "open_raw_range RELATION_BOUND < E -> OUT_OF_BOUNDS");
+    check(impulse_sidecar_open_raw_range(slab_path.c_str(), c2_off, corner_bytes + 4u, IMPULSE_SIDECAR_F32, snap, &slice_opts, &sc_bad) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+          "open_raw_range RELATION_BOUND > E -> OUT_OF_BOUNDS");
+
+    impulse_sidecar_t *sc_c2_mmap = nullptr, *sc_c2_read = nullptr;
+    check(impulse_sidecar_open_raw_range(slab_path.c_str(), c2_off, corner_bytes, IMPULSE_SIDECAR_F32, snap, &slice_opts, &sc_c2_mmap) == IMPULSE_VM_OK,
+          "open_raw_range corner 2 MMAP -> OK");
+    slice_opts.io_mode = IMPULSE_SIDECAR_IO_READ;
+    check(impulse_sidecar_open_raw_range(slab_path.c_str(), c2_off, corner_bytes, IMPULSE_SIDECAR_F32, snap, &slice_opts, &sc_c2_read) == IMPULSE_VM_OK,
+          "open_raw_range corner 2 READ -> OK");
+
+    // 3. OP_SPMV :weight-vec on :dag (:max-plus) + :fixpoint (:min-plus) with f32_ro_data fast path vs f64 parity
+    const char* dag_src = R"(
+        (query
+          (param $seed (frontier "Cell"))
+          (param $arc_w (vec f32))
+          (let ([arr (spmv :fwd :max-plus "NEXT" $seed 0.0 :weight-vec $arc_w :dag)]
+                [fp  (spmv :fwd :max-plus "NEXT" $seed 0.0 :weight-vec $arc_w :fixpoint)])
+            (collect :vec "arr" arr)
+            (collect :vec "fp" fp)))
+    )";
+    auto comp_dag = impulse::compiler::ImpScmCompiler::compile(dag_src, snap, true);
+    impulse_vm_memory_plan_t plan{};
+    check(impulse_vm_plan_memory(comp_dag.impb_bytes.data(), comp_dag.impb_bytes.size(), snap, 1u, &plan) == IMPULSE_VM_OK, "plan dag");
+    size_t ssz = plan.guaranteed_scratch_bytes + 65536u;
+
+    std::vector<uint64_t> seed0 = {0ULL};
+    std::vector<double> f64_edge_w(E);
+    for (uint32_t e = 0; e < E; ++e) f64_edge_w[e] = static_cast<double>(f64_vals[e]);
+
+    auto run_dag = [&](const impulse_vm_param_binding_t& wb, std::vector<uint8_t>& sb,
+                       impulse_vm_workspace_t*& out_ws, impulse_vm_ictx_v2_t& out_d) {
+        check(impulse_workspace_init(alloc_aligned_128(sb, ssz), ssz, &out_ws) == IMPULSE_VM_OK, "ws dag");
+        impulse_vm_param_binding_t sb0{};
+        sb0.param_id = 0;
+        sb0.kind = IMPULSE_VM_PARAM_FRONTIER_IDS;
+        sb0.domain_id = 0;
+        sb0.count = 1;
+        sb0.data_ptr = seed0.data();
+        impulse_vm_param_binding_t binds[2] = {sb0, wb};
+        impulse_vm_params_t params{};
+        params.gas_limit = 1000000ULL;
+        params.bindings = binds;
+        params.binding_count = 2;
+        check(impulse_vm_execute(comp_dag.impb_bytes.data(), comp_dag.impb_bytes.size(), snap, &params, out_ws, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+              "exec dag :weight-vec");
+        out_d = impulse_vm_compute_ictx_v2(out_ws);
+    };
+
+    impulse_vm_param_binding_t b_mmap{}, b_read{}, b_slice{}, b_f64{};
+    check(impulse_sidecar_as_binding(sc_c2_mmap, 1, &b_mmap) == IMPULSE_VM_OK, "bind c2 mmap");
+    check(impulse_sidecar_as_binding(sc_c2_read, 1, &b_read) == IMPULSE_VM_OK, "bind c2 read");
+    check(impulse_sidecar_as_binding(sc_slice, 1, &b_slice) == IMPULSE_VM_OK, "bind c2 slice");
+    b_f64.param_id = 1;
+    b_f64.kind = IMPULSE_VM_PARAM_VEC_F64;
+    b_f64.domain_id = 0;
+    b_f64.flags = IMPULSE_VM_PARAM_FLAG_RELATION_BOUND | IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY | IMPULSE_VM_PARAM_FLAG_NAN_REJECT;
+    b_f64.count = E;
+    b_f64.data_ptr = f64_edge_w.data();
+
+    std::vector<uint8_t> sb1, sb2, sb3, sb4;
+    impulse_vm_workspace_t *ws1 = nullptr, *ws2 = nullptr, *ws3 = nullptr, *ws4 = nullptr;
+    impulse_vm_ictx_v2_t d1{}, d2{}, d3{}, d4{};
+    run_dag(b_mmap, sb1, ws1, d1);
+    run_dag(b_read, sb2, ws2, d2);
+    run_dag(b_slice, sb3, ws3, d3);
+    run_dag(b_f64, sb4, ws4, d4);
+
+    // Bit-exact ICTX v2 parity across f32 sub-slab mmap, f32 sub-slab read, f32 from_slice, and f64!
+    check(d1.logical_hash == d4.logical_hash, "OP_SPMV :weight-vec :dag/:fixpoint f32 mmap == f64 ICTX v2");
+    check(d2.logical_hash == d4.logical_hash, "OP_SPMV :weight-vec :dag/:fixpoint f32 read == f64 ICTX v2");
+    check(d3.logical_hash == d4.logical_hash, "OP_SPMV :weight-vec :dag/:fixpoint f32 slice == f64 ICTX v2");
+
+    impulse_vm_output_view_t ov_arr{};
+    check(impulse_vm_get_output(ws1, 0, &ov_arr) == 1 && ov_arr.length == N, "get dag output");
+    // sum_{e=0..63} (2.0 + 0.25*e) = 128 + 504 = 632.0
+    check(std::fabs(ov_arr.f64_data[0] - 0.0) < 1e-12, "dag arr[0] == 0.0");
+    check(std::fabs(ov_arr.f64_data[1] - 2.0) < 1e-12, "dag arr[1] == 2.0");
+    check(std::fabs(ov_arr.f64_data[64] - 632.0) < 1e-12, "dag arr[64] == 632.0");
+
+    // 4. 64B-aligned detached result buffer (impulse_vm_serialize_outputs_aligned + result_buf_get_output)
+    size_t req_bytes = 0u;
+    check(impulse_vm_serialize_outputs_aligned(ws1, nullptr, 0, &req_bytes) == IMPULSE_VM_OK && req_bytes >= 64u,
+          "query aligned result_buf size");
+    std::vector<uint8_t> aligned_out_backing;
+    void* aligned_out = alloc_aligned_128(aligned_out_backing, req_bytes + 64u);
+    check(impulse_vm_serialize_outputs_aligned(ws1, static_cast<uint8_t*>(aligned_out) + 8u, req_bytes, nullptr) == IMPULSE_VM_ERR_ALIGNMENT,
+          "misaligned result_buf -> ERR_ALIGNMENT");
+    size_t written = 0u;
+    check(impulse_vm_serialize_outputs_aligned(ws1, aligned_out, req_bytes, &written) == IMPULSE_VM_OK && written == req_bytes,
+          "serialize_outputs_aligned OK");
+
+    impulse_vm_output_view_t rov0{}, rov1{};
+    check(impulse_vm_result_buf_get_output(aligned_out, written, 0, &rov0) == 1, "result_buf_get_output 0");
+    check(impulse_vm_result_buf_get_output(aligned_out, written, 1, &rov1) == 1, "result_buf_get_output 1");
+    check((reinterpret_cast<uintptr_t>(rov0.f64_data) & 63u) == 0u, "slot 0 f64_data is 64B aligned");
+    check((reinterpret_cast<uintptr_t>(rov1.f64_data) & 63u) == 0u, "slot 1 f64_data is 64B aligned");
+    check(std::fabs(rov0.f64_data[64] - 632.0) < 1e-12, "aligned result_buf slot 0[64] == 632.0");
+    check(std::fabs(rov1.f64_data[64] - 632.0) < 1e-12, "aligned result_buf slot 1[64] == 632.0");
+
+    impulse_sidecar_close(sc_c2_read);
+    impulse_sidecar_close(sc_c2_mmap);
+    impulse_sidecar_close(sc_slice);
+}
+
+static void test_p2_p3_composite_snapshot_overlays_and_virtual_csr(
+    const std::string& dir, impulse_snapshot_t* base_snap) {
+    constexpr uint32_t N = 65;
+    constexpr uint32_t E = 64;
+
+    // P2: Domain attrs (F32 + narrow U32) and Edge attr (F32) on base relation 0 ("NEXT")
+    std::vector<float> temps(N);
+    std::vector<uint32_t> cell_types(N);
+    for (uint32_t i = 0; i < N; ++i) {
+        temps[i] = 70.0f + 0.5f * static_cast<float>(i);
+        cell_types[i] = i % 4u;
+    }
+    std::vector<float> delays(E);
+    std::vector<float> delays_shadow(E, 1.0f);
+    for (uint32_t e = 0; e < E; ++e) delays[e] = 2.0f + 0.25f * static_cast<float>(e);
+
+    impulse_composite_builder_t* b1 = nullptr;
+    check(impulse_composite_builder_create(base_snap, &b1) == IMPULSE_VM_OK, "composite create");
+
+    impulse_slice_view_t sv_temp{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, N, temps.data(), nullptr};
+    impulse_slice_view_t sv_u32{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U32, N, cell_types.data(), nullptr};
+    impulse_slice_view_t sv_delay{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, E, delays.data(), nullptr};
+
+    // Wrong count rejected
+    impulse_slice_view_t sv_bad{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, N - 1u, temps.data(), nullptr};
+    check(impulse_composite_attach_domain_attr(b1, 0, "bad", &sv_bad, IMPULSE_VM_PARAM_FLAG_NAN_REJECT) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+          "composite domain attr wrong count -> OUT_OF_BOUNDS");
+
+    check(impulse_composite_attach_domain_attr(b1, 0, "live_temp", &sv_temp, IMPULSE_VM_PARAM_FLAG_NAN_REJECT) == IMPULSE_VM_OK,
+          "attach domain attr F32");
+    check(impulse_composite_attach_domain_attr(b1, 0, "cell_type", &sv_u32, 0u) == IMPULSE_VM_OK,
+          "attach domain attr narrow U32");
+    check(impulse_composite_attach_edge_attr(b1, 0, "delay", &sv_delay, IMPULSE_VM_PARAM_FLAG_NAN_REJECT) == IMPULSE_VM_OK,
+          "attach edge attr F32");
+
+    // P3: Virtual CSR relation "JUMP2" (u -> u + 2 for u < 63, 63 edges, CSR-only)
+    std::vector<uint32_t> jump_off(N + 1u, 0u);
+    std::vector<uint32_t> jump_col;
+    for (uint32_t u = 0; u < N; ++u) {
+        jump_off[u] = static_cast<uint32_t>(jump_col.size());
+        if (u + 2u < N) jump_col.push_back(u + 2u);
+    }
+    jump_off[N] = static_cast<uint32_t>(jump_col.size());
+
+    // Negative upfront O(N + E) validation checks: non-monotonic csr_off and OOB csr_col
+    std::vector<uint32_t> bad_off = jump_off;
+    bad_off[5] = 0u; // non-monotonic!
+    impulse_slice_view_t sv_bad_off{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U32, N + 1u, bad_off.data(), nullptr};
+    impulse_slice_view_t sv_jcol{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U32, jump_col.size(), jump_col.data(), nullptr};
+    check(impulse_composite_attach_relation_csr(b1, "BAD_MONO", 0, 0, &sv_bad_off, &sv_jcol, nullptr, nullptr, nullptr, nullptr) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+          "non-monotonic csr_off -> OUT_OF_BOUNDS");
+
+    std::vector<uint32_t> bad_col = jump_col;
+    bad_col[3] = N; // OOB target ID!
+    impulse_slice_view_t sv_joff{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U32, N + 1u, jump_off.data(), nullptr};
+    impulse_slice_view_t sv_bad_col{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U32, bad_col.size(), bad_col.data(), nullptr};
+    check(impulse_composite_attach_relation_csr(b1, "BAD_OOB", 0, 0, &sv_joff, &sv_bad_col, nullptr, nullptr, nullptr, nullptr) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+          "OOB csr_col -> OUT_OF_BOUNDS");
+
+    uint16_t jump_rel_id = 0u;
+    check(impulse_composite_attach_relation_csr(b1, "JUMP2", 0, 0, &sv_joff, &sv_jcol, nullptr, nullptr, nullptr, &jump_rel_id) == IMPULSE_VM_OK,
+          "attach virtual CSR JUMP2");
+    check(jump_rel_id == 1u, "JUMP2 assigned rel_id 1");
+
+    impulse_snapshot_t* comp1 = nullptr;
+    check(impulse_composite_build(b1, &comp1) == IMPULSE_VM_OK && comp1 != nullptr, "composite build 1");
+    impulse_composite_builder_destroy(b1);
+
+    // Run native schema query over comp1 (zero $param vector plumbing!)
+    const char* native_q = R"(
+        (query
+          (param $seed (frontier "Cell"))
+          (let ([arr (spmv :fwd :max-plus "NEXT" $seed 0.0 :edge-attr "delay" :dag)]
+                [t   (+ (load-node-attr "Cell" "live_temp") 1.5)]
+                [ct  (load-node-attr "Cell" "cell_type")]
+                [j   (walk :out "JUMP2" $seed)])
+            (collect :vec "arr" arr)
+            (collect :vec "t" t)
+            (collect :vec "ct" ct)
+            (collect :frontier-ids "j" j)))
+    )";
+    auto c1 = impulse::compiler::ImpScmCompiler::compile(native_q, comp1, true);
+    impulse_vm_memory_plan_t plan{};
+    check(impulse_vm_plan_memory(c1.impb_bytes.data(), c1.impb_bytes.size(), comp1, 1u, &plan) == IMPULSE_VM_OK, "plan comp1");
+    size_t ssz = plan.guaranteed_scratch_bytes + 65536u;
+    std::vector<uint8_t> sb1;
+    impulse_vm_workspace_t* ws1 = nullptr;
+    check(impulse_workspace_init(alloc_aligned_128(sb1, ssz), ssz, &ws1) == IMPULSE_VM_OK, "ws comp1");
+    std::vector<uint64_t> seed01 = {0ULL, 1ULL};
+    impulse_vm_param_binding_t bseed{};
+    bseed.param_id = 0;
+    bseed.kind = IMPULSE_VM_PARAM_FRONTIER_IDS;
+    bseed.domain_id = 0;
+    bseed.count = 2;
+    bseed.data_ptr = seed01.data();
+    impulse_vm_params_t p1{}; p1.gas_limit = 1000000ULL; p1.bindings = &bseed; p1.binding_count = 1;
+    check(impulse_vm_execute(c1.impb_bytes.data(), c1.impb_bytes.size(), comp1, &p1, ws1, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+          "exec native query on comp1");
+
+    impulse_vm_output_view_t ov_arr{}, ov_t{}, ov_ct{}, ov_j{};
+    check(impulse_vm_get_output(ws1, 0, &ov_arr) == 1 && std::fabs(ov_arr.f64_data[64] - 632.0) < 1e-12, "comp1 native :edge-attr delay arr[64] == 632.0");
+    check(impulse_vm_get_output(ws1, 1, &ov_t) == 1 && std::fabs(ov_t.f64_data[10] - 76.5) < 1e-12, "comp1 native live_temp[10]+1.5 == 76.5");
+    check(impulse_vm_get_output(ws1, 2, &ov_ct) == 1 && ov_ct.i64_data[7] == 3LL, "comp1 narrow U32 cell_type[7] == 3");
+    check(impulse_vm_get_output(ws1, 3, &ov_j) == 1 && ov_j.length == 2u && ov_j.i64_data[0] == 2 && ov_j.i64_data[1] == 3,
+          "comp1 virtual CSR JUMP2 walk {0,1} -> {2,3}");
+
+    // Reverse spmv on CSR-only virtual relation MUST fail fast at Lifecycle-3 compile time (no VM CSC synthesis!)
+    bool rev_spmv_failed = false;
+    try {
+        impulse::compiler::ImpScmCompiler::compile(
+            R"((query (param $seed (frontier "Cell")) (collect :vec "r" (spmv :rev :min-plus "JUMP2" $seed 0.0))))",
+            comp1, true);
+    } catch (const std::runtime_error&) {
+        rev_spmv_failed = true;
+    }
+    check(rev_spmv_failed, "reverse spmv on CSR-only virtual relation fails at bind time");
+
+    // Shadowing test: shadow "delay" with all 1.0f in comp2 -> arr[64] == 64.0
+    impulse_composite_builder_t* b2 = nullptr;
+    check(impulse_composite_builder_create(comp1, &b2) == IMPULSE_VM_OK, "composite create 2");
+    impulse_slice_view_t sv_shadow{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, E, delays_shadow.data(), nullptr};
+    check(impulse_composite_attach_edge_attr(b2, 0, "delay", &sv_shadow, IMPULSE_VM_PARAM_FLAG_NAN_REJECT) == IMPULSE_VM_OK,
+          "shadow edge attr delay");
+    impulse_snapshot_t* comp2 = nullptr;
+    check(impulse_composite_build(b2, &comp2) == IMPULSE_VM_OK && comp2 != nullptr, "composite build 2");
+    impulse_composite_builder_destroy(b2);
+
+    auto c2 = impulse::compiler::ImpScmCompiler::compile(native_q, comp2, true);
+    std::vector<uint8_t> sb2;
+    impulse_vm_workspace_t* ws2 = nullptr;
+    check(impulse_workspace_init(alloc_aligned_128(sb2, ssz), ssz, &ws2) == IMPULSE_VM_OK, "ws comp2");
+    check(impulse_vm_execute(c2.impb_bytes.data(), c2.impb_bytes.size(), comp2, &p1, ws2, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+          "exec shadowed comp2");
+    check(impulse_vm_get_output(ws2, 0, &ov_arr) == 1 && std::fabs(ov_arr.f64_data[64] - 64.0) < 1e-12,
+          "comp2 shadowed delay arr[64] == 64.0");
+
+    // SWE sweep hardening checks:
+    // - Duplicate relation name rejected
+    // - csc_edge_ids without CSC rejected
+    // - Truncated aligned result buffer rejected by impulse_vm_result_buf_get_output
+    {
+        impulse_composite_builder_t* bneg = nullptr;
+        check(impulse_composite_builder_create(comp1, &bneg) == IMPULSE_VM_OK, "composite neg builder");
+        uint16_t dummy_rel = 0;
+        check(impulse_composite_attach_relation_csr(bneg, "JUMP2", 0, 0, &sv_joff, &sv_jcol,
+                                                    nullptr, nullptr, nullptr, &dummy_rel) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "duplicate relation name rejected");
+        check(impulse_composite_attach_relation_csr(bneg, "JUMP3", 0, 0, &sv_joff, &sv_jcol,
+                                                    nullptr, nullptr, &sv_jcol, &dummy_rel) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "csc_edge_ids without csc rejected");
+        impulse_composite_builder_destroy(bneg);
+
+        size_t req_bytes = 0;
+        check(impulse_vm_serialize_outputs_aligned(ws2, nullptr, 0, &req_bytes) == IMPULSE_VM_OK && req_bytes > 128u,
+              "aligned serialize size query");
+        std::vector<uint8_t> ab;
+        void* ab_ptr = alloc_aligned_128(ab, req_bytes);
+        check(impulse_vm_serialize_outputs_aligned(ws2, ab_ptr, req_bytes, &req_bytes) == IMPULSE_VM_OK,
+              "aligned serialize write");
+        impulse_vm_output_view_t ov_trunc{};
+        check(impulse_vm_result_buf_get_output(ab_ptr, req_bytes, 0, &ov_trunc) == 1,
+              "aligned result full size OK");
+        check(impulse_vm_result_buf_get_output(ab_ptr, 64u + 4u * 32u + 16u, 0, &ov_trunc) == 0,
+              "aligned result truncated payload rejected");
+    }
+
+    impulse_snapshot_close(comp2);
+    impulse_snapshot_close(comp1);
+    (void)dir;
+}
+
 int main() {
     std::string dir = make_temp_dir();
     impulse_snapshot_t* snap = build_test_snapshot(dir, 65);
@@ -450,6 +1438,11 @@ int main() {
     test_f32_mmap_vs_f64_parity_and_impscm(dir, snap);
     test_frontier_walk_by_walk_roundtrip(dir, snap);
     test_negative_and_hardening(dir, snap);
+    test_all_dtypes_size_nullability_matrix(dir, snap);
+    test_frontier_size_matrix(dir, snap);
+    test_edge_cases_all_null_zero_null_endian_mmap_coercion(dir, snap);
+    test_p0_p1_subslab_relbound_alignment_spmv_weightvec_and_aligned_result(dir, snap);
+    test_p2_p3_composite_snapshot_overlays_and_virtual_csr(dir, snap);
 
     impulse_snapshot_close(snap);
     fs::remove_all(dir);

@@ -1,5 +1,6 @@
 #include "impulse_sidecar.h"
 
+#include "impulse_graph_internal.hpp"
 #include "vm/vm_internal.hpp"
 
 #include <bit>
@@ -246,6 +247,64 @@ impulse_vm_status_t read_file_bulk(const char* path, AlignedBuffer& out_buf) noe
     return IMPULSE_VM_OK;
 }
 
+impulse_vm_status_t read_file_range_bulk(const char* path,
+                                         uint64_t byte_offset,
+                                         uint64_t byte_len,
+                                         AlignedBuffer& out_buf) noexcept {
+    if (!path || path[0] == '\0') return IMPULSE_VM_ERR_INVALID_OPERAND;
+    std::FILE* fp = std::fopen(path, "rb");
+    if (!fp) return IMPULSE_VM_ERR_IO;
+    if (std::fseek(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return IMPULSE_VM_ERR_IO;
+    }
+#ifdef _WIN32
+    long long fsz = _ftelli64(fp);
+#else
+    long long fsz = static_cast<long long>(ftello(fp));
+#endif
+    if (fsz < 0 || byte_offset > static_cast<uint64_t>(fsz)) {
+        std::fclose(fp);
+        return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    }
+    const uint64_t avail = static_cast<uint64_t>(fsz) - byte_offset;
+    const uint64_t want = (byte_len == 0ULL) ? avail : byte_len;
+    if (want > avail) {
+        std::fclose(fp);
+        return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    }
+#ifdef _WIN32
+    if (_fseeki64(fp, static_cast<long long>(byte_offset), SEEK_SET) != 0) {
+        std::fclose(fp);
+        return IMPULSE_VM_ERR_IO;
+    }
+#else
+    if (fseeko(fp, static_cast<off_t>(byte_offset), SEEK_SET) != 0) {
+        std::fclose(fp);
+        return IMPULSE_VM_ERR_IO;
+    }
+#endif
+    const size_t total = static_cast<size_t>(want);
+    if (!out_buf.alloc(total, 64u)) {
+        std::fclose(fp);
+        return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+    }
+    auto* dst = static_cast<uint8_t*>(out_buf.ptr);
+    size_t pos = 0u;
+    while (pos < total) {
+        const size_t take = (total - pos < kChunkBytes) ? (total - pos) : kChunkBytes;
+        const size_t got = std::fread(dst + pos, 1u, take, fp);
+        if (got != take) {
+            std::fclose(fp);
+            out_buf.reset();
+            return IMPULSE_VM_ERR_IO;
+        }
+        pos += got;
+    }
+    std::fclose(fp);
+    return IMPULSE_VM_OK;
+}
+
 bool lookup_snapshot_domain_card(const impulse_snapshot_t* snap,
                                  uint16_t domain_id,
                                  uint64_t* out_card) noexcept {
@@ -263,6 +322,18 @@ bool lookup_snapshot_domain_card(const impulse_snapshot_t* snap,
     return false;
 }
 
+bool lookup_snapshot_relation_edge_count(const impulse_snapshot_t* snap,
+                                         uint16_t rel_id,
+                                         uint64_t* out_edges) noexcept {
+    if (!snap || !out_edges) return false;
+    impulse_relation_directory_entry_t entry{};
+    if (impulse_snapshot_get_relation_entry(snap, rel_id, &entry) == IMPULSE_OK) {
+        *out_edges = entry.edge_count;
+        return true;
+    }
+    return false;
+}
+
 size_t dtype_elem_size(impulse_sidecar_dtype_t dtype) noexcept {
     switch (dtype) {
         case IMPULSE_SIDECAR_F32:             return 4u;
@@ -272,6 +343,12 @@ size_t dtype_elem_size(impulse_sidecar_dtype_t dtype) noexcept {
         case IMPULSE_SIDECAR_FRONTIER_BITSET: return 8u; // word size
         case IMPULSE_SIDECAR_FRONTIER_U32:    return 4u;
         case IMPULSE_SIDECAR_FRONTIER_U64:    return 8u;
+        case IMPULSE_SIDECAR_I8:              return 1u;
+        case IMPULSE_SIDECAR_I16:             return 2u;
+        case IMPULSE_SIDECAR_I32:             return 4u;
+        case IMPULSE_SIDECAR_U8:              return 1u;
+        case IMPULSE_SIDECAR_U16:             return 2u;
+        case IMPULSE_SIDECAR_U32:             return 4u;
         default:                              return 0u;
     }
 }
@@ -563,10 +640,27 @@ impulse_vm_status_t validate_and_finalize_sidecar(const impulse_snapshot_t* snap
                                                   bool is_mmap_backing,
                                                   impulse_sidecar& sc) noexcept {
     const uint16_t dom_id = opts.domain_id;
-    const bool has_domain = (snapshot != nullptr && dom_id != IMPULSE_SIDECAR_DOMAIN_UNBOUND);
+    const bool rel_bound = (opts.flags & IMPULSE_VM_PARAM_FLAG_RELATION_BOUND) != 0u;
+    const bool dom_bound_flag = (opts.flags & IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND) != 0u;
+    if (rel_bound && dom_bound_flag) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    const bool has_scope = (snapshot != nullptr && dom_id != IMPULSE_SIDECAR_DOMAIN_UNBOUND);
+    const bool has_domain = has_scope && !rel_bound;
+    const bool has_relation = has_scope && rel_bound;
+    if (rel_bound && (sc.dtype == IMPULSE_SIDECAR_FRONTIER_BITSET ||
+                      sc.dtype == IMPULSE_SIDECAR_FRONTIER_U32 ||
+                      sc.dtype == IMPULSE_SIDECAR_FRONTIER_U64)) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
     uint64_t dom_card = 0u;
+    uint64_t rel_edges = 0u;
     if (has_domain) {
         if (!lookup_snapshot_domain_card(snapshot, dom_id, &dom_card)) {
+            return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+        }
+    } else if (has_relation) {
+        if (!lookup_snapshot_relation_edge_count(snapshot, dom_id, &rel_edges)) {
             return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
         }
     }
@@ -594,6 +688,9 @@ impulse_vm_status_t validate_and_finalize_sidecar(const impulse_snapshot_t* snap
         if (has_domain && sc.count != dom_card) {
             return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
         }
+        if (has_relation && sc.count != rel_edges) {
+            return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        }
     }
 
     if (sc.count > static_cast<uint64_t>(UINT32_MAX)) {
@@ -617,6 +714,11 @@ impulse_vm_status_t validate_and_finalize_sidecar(const impulse_snapshot_t* snap
         sc.data_ptr = dst;
         sc.mmap_region.close(); // no longer needed
     } else {
+        const bool strict_align_64_early = (opts.flags & IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64) != 0u;
+        if (strict_align_64_early && is_mmap_backing && payload_bytes > 0u &&
+            (reinterpret_cast<uintptr_t>(raw_payload) & 63u) != 0u) {
+            return IMPULSE_VM_ERR_ALIGNMENT;
+        }
         const size_t req_align = elem_sz; // 4 for F32, 8 for F64/I64/U64/BITSET/FRONTIER_U64
         const bool aligned = (payload_bytes == 0u) ||
                              ((reinterpret_cast<uintptr_t>(raw_payload) & (req_align - 1u)) == 0u);
@@ -670,10 +772,22 @@ impulse_vm_status_t validate_and_finalize_sidecar(const impulse_snapshot_t* snap
         }
     }
 
+    // Enforce STRICT_ALIGN_64 if requested
+    const bool strict_align_64 = (opts.flags & IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64) != 0u;
+    if (strict_align_64 && sc.count > 0u && sc.data_ptr != nullptr &&
+        (reinterpret_cast<uintptr_t>(sc.data_ptr) & 63u) != 0u) {
+        return IMPULSE_VM_ERR_ALIGNMENT;
+    }
+
     sc.domain_id = dom_id;
     uint16_t bflags = IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY;
     if (has_domain && sc.dtype != IMPULSE_SIDECAR_FRONTIER_U32 && sc.dtype != IMPULSE_SIDECAR_FRONTIER_U64) {
         bflags |= IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND;
+    } else if (has_relation) {
+        bflags |= IMPULSE_VM_PARAM_FLAG_RELATION_BOUND;
+    }
+    if (strict_align_64) {
+        bflags |= IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64;
     }
     if (nan_reject) {
         bflags |= IMPULSE_VM_PARAM_FLAG_NAN_REJECT;
@@ -747,6 +861,115 @@ IMPULSE_API impulse_vm_status_t impulse_sidecar_open_raw(
     impulse_vm_status_t st = validate_and_finalize_sidecar(snapshot, opts, raw, file_size, is_mmap, *sc);
     if (st != IMPULSE_VM_OK) return st;
 
+    *out_sidecar = sc.release();
+    return IMPULSE_VM_OK;
+}
+
+IMPULSE_API impulse_vm_status_t impulse_sidecar_open_raw_range(
+    const char* path,
+    uint64_t byte_offset,
+    uint64_t byte_len,
+    impulse_sidecar_dtype_t dtype,
+    const impulse_snapshot_t* snapshot,
+    const impulse_sidecar_open_opts_t* opts_in,
+    impulse_sidecar_t** out_sidecar
+) {
+    if (!out_sidecar) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    *out_sidecar = nullptr;
+    if (!path || path[0] == '\0' || dtype_elem_size(dtype) == 0u) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    bool opts_ok = false;
+    impulse_sidecar_open_opts_t opts = normalize_open_opts(opts_in, &opts_ok);
+    if (!opts_ok) return IMPULSE_VM_ERR_INVALID_OPERAND;
+
+    auto sc = std::make_unique<impulse_sidecar>();
+    sc->dtype = dtype;
+
+    const uint8_t* raw = nullptr;
+    size_t slice_bytes = 0u;
+    bool is_mmap = (opts.io_mode == IMPULSE_SIDECAR_IO_MMAP);
+    if (is_mmap) {
+        impulse_vm_status_t st = sc->mmap_region.open_readonly(path);
+        if (st != IMPULSE_VM_OK) return st;
+        if (byte_offset > sc->mmap_region.size) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        const size_t avail = sc->mmap_region.size - static_cast<size_t>(byte_offset);
+        const size_t want = (byte_len == 0ULL) ? avail : static_cast<size_t>(byte_len);
+        if (want > avail) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        raw = (want > 0u) ? (static_cast<const uint8_t*>(sc->mmap_region.ptr) + byte_offset) : nullptr;
+        slice_bytes = want;
+    } else {
+        impulse_vm_status_t st = read_file_range_bulk(path, byte_offset, byte_len, sc->owned_buf);
+        if (st != IMPULSE_VM_OK) return st;
+        raw = static_cast<const uint8_t*>(sc->owned_buf.ptr);
+        slice_bytes = sc->owned_buf.size;
+    }
+
+    impulse_vm_status_t st = validate_and_finalize_sidecar(snapshot, opts, raw, slice_bytes, is_mmap, *sc);
+    if (st != IMPULSE_VM_OK) return st;
+
+    *out_sidecar = sc.release();
+    return IMPULSE_VM_OK;
+}
+
+IMPULSE_API impulse_vm_status_t impulse_sidecar_from_slice(
+    const impulse_slice_view_t* slice,
+    const impulse_snapshot_t* snapshot,
+    const impulse_sidecar_open_opts_t* opts_in,
+    impulse_sidecar_t** out_sidecar
+) {
+    if (!out_sidecar) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    *out_sidecar = nullptr;
+    if (!slice || slice->struct_size != sizeof(impulse_slice_view_t)) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    impulse_sidecar_dtype_t dtype = static_cast<impulse_sidecar_dtype_t>(slice->dtype);
+    const size_t elem_sz = dtype_elem_size(dtype);
+    if (elem_sz == 0u) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    if (slice->count > 0ULL && slice->data_ptr == nullptr) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    bool opts_ok = false;
+    impulse_sidecar_open_opts_t opts = normalize_open_opts(opts_in, &opts_ok);
+    if (!opts_ok) return IMPULSE_VM_ERR_INVALID_OPERAND;
+
+    // Explicit pointer alignment contract for zero-copy caller slices
+    const size_t req_align = ((opts.flags & IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64) != 0u) ? 64u : elem_sz;
+    if (slice->count > 0ULL && (reinterpret_cast<uintptr_t>(slice->data_ptr) & (req_align - 1u)) != 0u) {
+        return IMPULSE_VM_ERR_ALIGNMENT;
+    }
+    if (slice->valid_bits_ptr != nullptr && (reinterpret_cast<uintptr_t>(slice->valid_bits_ptr) & 7u) != 0u) {
+        return IMPULSE_VM_ERR_ALIGNMENT;
+    }
+
+    size_t payload_bytes = 0u;
+    if (dtype == IMPULSE_SIDECAR_FRONTIER_BITSET) {
+        payload_bytes = (slice->count > 0ULL) ? static_cast<size_t>(((slice->count + 63ULL) >> 6) * 8ULL) : 0u;
+    } else {
+        if (slice->count > (static_cast<uint64_t>(SIZE_MAX) / elem_sz)) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        payload_bytes = static_cast<size_t>(slice->count) * elem_sz;
+    }
+
+    auto sc = std::make_unique<impulse_sidecar>();
+    sc->dtype = dtype;
+    impulse_vm_status_t st = validate_and_finalize_sidecar(
+        snapshot, opts, static_cast<const uint8_t*>(slice->data_ptr), payload_bytes, true, *sc);
+    if (st != IMPULSE_VM_OK) return st;
+
+    if (dtype == IMPULSE_SIDECAR_FRONTIER_BITSET &&
+        (snapshot == nullptr || opts.domain_id == IMPULSE_SIDECAR_DOMAIN_UNBOUND)) {
+        sc->count = slice->count;
+        if (sc->count > 0ULL && sc->data_ptr != nullptr) {
+            const size_t nw = static_cast<size_t>((sc->count + 63ULL) >> 6);
+            if (!check_bitset_tail_zero(static_cast<const uint64_t*>(sc->data_ptr), sc->count, nw)) {
+                return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+            }
+        }
+    }
+
+    if (slice->valid_bits_ptr != nullptr && sc->valid_bits == nullptr) {
+        sc->valid_bits = slice->valid_bits_ptr;
+    }
     *out_sidecar = sc.release();
     return IMPULSE_VM_OK;
 }
@@ -1195,6 +1418,467 @@ IMPULSE_API impulse_vm_status_t impulse_vm_export_frontier(
     }
 
     return finalize_output_file(fp, path, tmp_path, atomic);
+}
+
+} // extern "C"
+
+/* ============================================================================
+ * Lifecycle-1 CompositeSnapshot Builder (P2 Attribute Overlays + P3 Virtual CSR)
+ * ============================================================================ */
+
+struct impulse_composite_builder {
+    std::unique_ptr<impulse_snapshot> snap;
+};
+
+namespace {
+
+uint8_t sidecar_dtype_to_imps_type_code(impulse_sidecar_dtype_t dt, bool nullable) noexcept {
+    uint8_t base = 0u;
+    switch (dt) {
+        case IMPULSE_SIDECAR_I8:  base = 0x01u; break;
+        case IMPULSE_SIDECAR_I16: base = 0x02u; break;
+        case IMPULSE_SIDECAR_I32: base = 0x03u; break;
+        case IMPULSE_SIDECAR_I64: base = 0x04u; break;
+        case IMPULSE_SIDECAR_F32: base = 0x06u; break;
+        case IMPULSE_SIDECAR_F64: base = 0x07u; break;
+        case IMPULSE_SIDECAR_U8:  base = 0x11u; break;
+        case IMPULSE_SIDECAR_U16: base = 0x12u; break;
+        case IMPULSE_SIDECAR_U32: base = 0x13u; break;
+        case IMPULSE_SIDECAR_U64: base = 0x14u; break;
+        default: return 0u;
+    }
+    return nullable ? static_cast<uint8_t>(base | 0x80u) : base;
+}
+
+impulse_vm_status_t validate_overlay_slice(const impulse_slice_view_t* slice,
+                                           uint64_t expected_count,
+                                           uint32_t flags,
+                                           impulse_external_attr_backing& out_backing) noexcept {
+    if (!slice || slice->struct_size != sizeof(impulse_slice_view_t)) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    const auto dt = static_cast<impulse_sidecar_dtype_t>(slice->dtype);
+    const uint8_t tc = sidecar_dtype_to_imps_type_code(dt, slice->valid_bits_ptr != nullptr);
+    const size_t elem_sz = dtype_elem_size(dt);
+    if (tc == 0u || elem_sz == 0u) return IMPULSE_VM_ERR_TYPE_MISMATCH;
+    if (slice->count != expected_count) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    if (slice->count > static_cast<uint64_t>(UINT32_MAX)) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    if (slice->count > 0ULL && slice->data_ptr == nullptr) return IMPULSE_VM_ERR_INVALID_OPERAND;
+
+    const bool strict64 = (flags & IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64) != 0u;
+    const size_t req_align = strict64 ? 64u : elem_sz;
+    if (slice->count > 0ULL && (reinterpret_cast<uintptr_t>(slice->data_ptr) & (req_align - 1u)) != 0u) {
+        return IMPULSE_VM_ERR_ALIGNMENT;
+    }
+    if (slice->valid_bits_ptr != nullptr && (reinterpret_cast<uintptr_t>(slice->valid_bits_ptr) & 7u) != 0u) {
+        return IMPULSE_VM_ERR_ALIGNMENT;
+    }
+
+    const bool nan_reject = (flags & IMPULSE_VM_PARAM_FLAG_NAN_REJECT) != 0u;
+    if (nan_reject && slice->count > 0ULL) {
+        if (dt == IMPULSE_SIDECAR_F32) {
+            const auto* p = static_cast<const float*>(slice->data_ptr);
+            for (uint64_t i = 0; i < slice->count; ++i) {
+                if (std::isnan(p[i])) return IMPULSE_VM_ERR_INVALID_OPERAND;
+            }
+        } else if (dt == IMPULSE_SIDECAR_F64) {
+            const auto* p = static_cast<const double*>(slice->data_ptr);
+            for (uint64_t i = 0; i < slice->count; ++i) {
+                if (std::isnan(p[i])) return IMPULSE_VM_ERR_INVALID_OPERAND;
+            }
+        }
+    }
+
+    out_backing.data_ptr = slice->data_ptr;
+    out_backing.valid_bits = slice->valid_bits_ptr;
+    out_backing.type_code = tc;
+    out_backing.count = static_cast<uint32_t>(slice->count);
+    out_backing.nan_as_null = !nan_reject;
+    return IMPULSE_VM_OK;
+}
+
+bool find_domain_index_by_id(const impulse_snapshot& snap, uint16_t domain_id, size_t* out_idx, uint64_t* out_card) noexcept {
+    for (size_t i = 0; i < snap.domains.size(); ++i) {
+        if (snap.domains[i].domain_id == domain_id) {
+            if (out_idx) *out_idx = i;
+            if (out_card) *out_card = snap.domains[i].node_count;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t read_u_elem(const void* ptr, size_t width, uint64_t idx) noexcept {
+    const auto* b = static_cast<const uint8_t*>(ptr);
+    if (width == 2u) { uint16_t v = 0; std::memcpy(&v, b + idx * 2u, 2u); return v; }
+    if (width == 4u) { uint32_t v = 0; std::memcpy(&v, b + idx * 4u, 4u); return v; }
+    uint64_t v = 0; std::memcpy(&v, b + idx * 8u, 8u); return v;
+}
+
+} // namespace
+
+extern "C" {
+
+IMPULSE_API impulse_vm_status_t impulse_composite_builder_create(
+    const impulse_snapshot_t* base_snapshot,
+    impulse_composite_builder_t** out_builder
+) {
+    if (!out_builder) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    *out_builder = nullptr;
+    if (!base_snapshot) return IMPULSE_VM_ERR_NULL_SNAPSHOT;
+
+    auto s = std::make_unique<impulse_snapshot>();
+    s->mmap_ptr = base_snapshot->mmap_ptr;
+    s->file_size = base_snapshot->file_size;
+    s->owns_mmap = false; // Borrows base_snapshot's mmap without owning it
+    s->header = base_snapshot->header;
+    // Clear crypto_signed provenance bit (bit 6 / 0x40 in global_features) on derived composite views
+    s->header.required_features &= ~0x40ULL;
+    s->domains = base_snapshot->domains;
+    s->domain_names = base_snapshot->domain_names;
+    s->domain_attributes = base_snapshot->domain_attributes;
+    s->domain_attribute_names = base_snapshot->domain_attribute_names;
+    s->relations = base_snapshot->relations;
+    s->relation_names = base_snapshot->relation_names;
+    s->relation_virtual_components = base_snapshot->relation_virtual_components;
+    s->relation_attributes = base_snapshot->relation_attributes;
+    s->relation_attribute_names = base_snapshot->relation_attribute_names;
+    s->indexes = base_snapshot->indexes;
+    s->index_names = base_snapshot->index_names;
+    s->metadata_entries = base_snapshot->metadata_entries;
+    s->overlay_domain_attrs = base_snapshot->overlay_domain_attrs;
+    s->overlay_edge_attrs = base_snapshot->overlay_edge_attrs;
+    s->overlay_relations = base_snapshot->overlay_relations;
+
+    auto b = std::make_unique<impulse_composite_builder>();
+    b->snap = std::move(s);
+    *out_builder = b.release();
+    return IMPULSE_VM_OK;
+}
+
+IMPULSE_API impulse_vm_status_t impulse_composite_attach_domain_attr(
+    impulse_composite_builder_t* builder,
+    uint16_t domain_id,
+    const char* attr_name,
+    const impulse_slice_view_t* slice,
+    uint32_t flags
+) {
+    if (!builder || !builder->snap || !attr_name || attr_name[0] == '\0') {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    auto& s = *builder->snap;
+    size_t dom_idx = 0u;
+    uint64_t dom_card = 0ULL;
+    if (!find_domain_index_by_id(s, domain_id, &dom_idx, &dom_card)) {
+        return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+    }
+    impulse_external_attr_backing backing{};
+    impulse_vm_status_t st = validate_overlay_slice(slice, dom_card, flags, backing);
+    if (st != IMPULSE_VM_OK) return st;
+
+    if (s.domain_attributes.size() <= dom_idx) s.domain_attributes.resize(dom_idx + 1u);
+    if (s.domain_attribute_names.size() <= dom_idx) s.domain_attribute_names.resize(dom_idx + 1u);
+
+    auto& descs = s.domain_attributes[dom_idx];
+    auto& names = s.domain_attribute_names[dom_idx];
+    size_t attr_idx = names.size();
+    bool shadowed = false;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (names[i] == attr_name) {
+            attr_idx = i;
+            shadowed = true;
+            break;
+        }
+    }
+
+    impulse_attribute_descriptor_t desc{};
+    desc.type_code = backing.type_code;
+    desc.dimension = 1u;
+    desc.data_bytes = static_cast<uint64_t>(backing.count) * dtype_elem_size(static_cast<impulse_sidecar_dtype_t>(slice->dtype));
+
+    if (shadowed) {
+        descs[attr_idx] = desc;
+        // Hide stale .imps secondary indexes targeting this shadowed domain attribute
+        for (size_t k = 0; k < s.indexes.size(); ) {
+            if (s.indexes[k].domain_id == domain_id &&
+                s.indexes[k].relation_id == 0xFFFFu &&
+                s.indexes[k].attribute_index == static_cast<uint16_t>(attr_idx)) {
+                s.indexes.erase(s.indexes.begin() + static_cast<ptrdiff_t>(k));
+                if (k < s.index_names.size()) s.index_names.erase(s.index_names.begin() + static_cast<ptrdiff_t>(k));
+            } else {
+                ++k;
+            }
+        }
+    } else {
+        if (descs.size() >= UINT16_MAX) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        descs.push_back(desc);
+        names.emplace_back(attr_name);
+        s.domains[dom_idx].attr_count = static_cast<uint16_t>(descs.size());
+    }
+
+    const uint32_t key = (static_cast<uint32_t>(dom_idx) << 16) | static_cast<uint32_t>(attr_idx);
+    s.overlay_domain_attrs[key] = backing;
+    return IMPULSE_VM_OK;
+}
+
+IMPULSE_API impulse_vm_status_t impulse_composite_attach_edge_attr(
+    impulse_composite_builder_t* builder,
+    uint16_t relation_id,
+    const char* attr_name,
+    const impulse_slice_view_t* slice,
+    uint32_t flags
+) {
+    if (!builder || !builder->snap || !attr_name || attr_name[0] == '\0') {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    auto& s = *builder->snap;
+    if (relation_id >= s.relations.size()) {
+        return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+    }
+    const uint64_t edge_cnt = s.relations[relation_id].edge_count;
+    impulse_external_attr_backing backing{};
+    impulse_vm_status_t st = validate_overlay_slice(slice, edge_cnt, flags, backing);
+    if (st != IMPULSE_VM_OK) return st;
+
+    if (s.relation_attributes.size() <= relation_id) s.relation_attributes.resize(static_cast<size_t>(relation_id) + 1u);
+    if (s.relation_attribute_names.size() <= relation_id) s.relation_attribute_names.resize(static_cast<size_t>(relation_id) + 1u);
+
+    auto& descs = s.relation_attributes[relation_id];
+    auto& names = s.relation_attribute_names[relation_id];
+    size_t attr_idx = names.size();
+    bool shadowed = false;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (names[i] == attr_name) {
+            attr_idx = i;
+            shadowed = true;
+            break;
+        }
+    }
+
+    impulse_attribute_descriptor_t desc{};
+    desc.type_code = backing.type_code;
+    desc.dimension = 1u;
+    desc.data_bytes = static_cast<uint64_t>(backing.count) * dtype_elem_size(static_cast<impulse_sidecar_dtype_t>(slice->dtype));
+
+    if (shadowed) {
+        descs[attr_idx] = desc;
+        for (size_t k = 0; k < s.indexes.size(); ) {
+            if (s.indexes[k].relation_id == relation_id &&
+                s.indexes[k].attribute_index == static_cast<uint16_t>(attr_idx)) {
+                s.indexes.erase(s.indexes.begin() + static_cast<ptrdiff_t>(k));
+                if (k < s.index_names.size()) s.index_names.erase(s.index_names.begin() + static_cast<ptrdiff_t>(k));
+            } else {
+                ++k;
+            }
+        }
+    } else {
+        if (descs.size() >= UINT16_MAX) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        descs.push_back(desc);
+        names.emplace_back(attr_name);
+        s.relations[relation_id].attr_count = static_cast<uint16_t>(descs.size());
+    }
+
+    const uint32_t key = (static_cast<uint32_t>(relation_id) << 16) | static_cast<uint32_t>(attr_idx);
+    s.overlay_edge_attrs[key] = backing;
+    return IMPULSE_VM_OK;
+}
+
+IMPULSE_API impulse_vm_status_t impulse_composite_attach_domain_sidecar(
+    impulse_composite_builder_t* builder,
+    uint16_t domain_id,
+    const char* attr_name,
+    const impulse_sidecar_t* sidecar
+) {
+    if (!sidecar) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    impulse_slice_view_t sv{};
+    sv.struct_size = sizeof(sv);
+    sv.dtype = static_cast<uint32_t>(sidecar->dtype);
+    sv.count = sidecar->count;
+    sv.data_ptr = sidecar->data_ptr;
+    sv.valid_bits_ptr = sidecar->valid_bits;
+    return impulse_composite_attach_domain_attr(builder, domain_id, attr_name, &sv, sidecar->bind_flags);
+}
+
+IMPULSE_API impulse_vm_status_t impulse_composite_attach_edge_sidecar(
+    impulse_composite_builder_t* builder,
+    uint16_t relation_id,
+    const char* attr_name,
+    const impulse_sidecar_t* sidecar
+) {
+    if (!sidecar) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    impulse_slice_view_t sv{};
+    sv.struct_size = sizeof(sv);
+    sv.dtype = static_cast<uint32_t>(sidecar->dtype);
+    sv.count = sidecar->count;
+    sv.data_ptr = sidecar->data_ptr;
+    sv.valid_bits_ptr = sidecar->valid_bits;
+    return impulse_composite_attach_edge_attr(builder, relation_id, attr_name, &sv, sidecar->bind_flags);
+}
+
+IMPULSE_API impulse_vm_status_t impulse_composite_attach_relation_csr(
+    impulse_composite_builder_t* builder,
+    const char* relation_name,
+    uint16_t src_domain_id,
+    uint16_t tgt_domain_id,
+    const impulse_slice_view_t* csr_off,
+    const impulse_slice_view_t* csr_col,
+    const impulse_slice_view_t* csc_off,
+    const impulse_slice_view_t* csc_col,
+    const impulse_slice_view_t* csc_edge_ids,
+    uint16_t* out_relation_id
+) {
+    if (!builder || !builder->snap || !relation_name || relation_name[0] == '\0' || !csr_off || !csr_col) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    if (csr_off->struct_size != sizeof(impulse_slice_view_t) || csr_col->struct_size != sizeof(impulse_slice_view_t)) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    auto& s = *builder->snap;
+    if (s.relations.size() >= UINT16_MAX) {
+        return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    }
+    for (const auto& existing : s.relation_names) {
+        if (existing == relation_name) {
+            return IMPULSE_VM_ERR_INVALID_OPERAND;
+        }
+    }
+
+    uint64_t src_card = 0ULL, tgt_card = 0ULL;
+    if (!find_domain_index_by_id(s, src_domain_id, nullptr, &src_card) ||
+        !find_domain_index_by_id(s, tgt_domain_id, nullptr, &tgt_card)) {
+        return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+    }
+
+    const auto off_dt = static_cast<impulse_sidecar_dtype_t>(csr_off->dtype);
+    const uint8_t eidx_w = (off_dt == IMPULSE_SIDECAR_U32 || off_dt == IMPULSE_SIDECAR_FRONTIER_U32) ? 4u
+                         : ((off_dt == IMPULSE_SIDECAR_U64 || off_dt == IMPULSE_SIDECAR_FRONTIER_U64) ? 8u : 0u);
+    if (eidx_w == 0u) return IMPULSE_VM_ERR_TYPE_MISMATCH;
+    if (csr_off->count != src_card + 1ULL || !csr_off->data_ptr) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    if ((reinterpret_cast<uintptr_t>(csr_off->data_ptr) & (eidx_w - 1u)) != 0u) return IMPULSE_VM_ERR_ALIGNMENT;
+
+    const auto col_dt = static_cast<impulse_sidecar_dtype_t>(csr_col->dtype);
+    const uint8_t nid_w = (col_dt == IMPULSE_SIDECAR_U16) ? 2u
+                        : ((col_dt == IMPULSE_SIDECAR_U32 || col_dt == IMPULSE_SIDECAR_FRONTIER_U32) ? 4u
+                        : ((col_dt == IMPULSE_SIDECAR_U64 || col_dt == IMPULSE_SIDECAR_FRONTIER_U64) ? 8u : 0u));
+    if (nid_w == 0u) return IMPULSE_VM_ERR_TYPE_MISMATCH;
+    const uint64_t edge_cnt = csr_col->count;
+    if (edge_cnt > static_cast<uint64_t>(UINT32_MAX)) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    if (edge_cnt > 0ULL && !csr_col->data_ptr) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    if (edge_cnt > 0ULL && (reinterpret_cast<uintptr_t>(csr_col->data_ptr) & (nid_w - 1u)) != 0u) {
+        return IMPULSE_VM_ERR_ALIGNMENT;
+    }
+
+    // Mandatory upfront O(N_src + E) CSR monotonicity & target-ID bounds validation
+    uint64_t prev = read_u_elem(csr_off->data_ptr, eidx_w, 0u);
+    if (prev != 0ULL) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    for (uint64_t u = 1u; u <= src_card; ++u) {
+        uint64_t cur = read_u_elem(csr_off->data_ptr, eidx_w, u);
+        if (cur < prev || cur > edge_cnt) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        prev = cur;
+    }
+    if (prev != edge_cnt) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    for (uint64_t e = 0u; e < edge_cnt; ++e) {
+        if (read_u_elem(csr_col->data_ptr, nid_w, e) >= tgt_card) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+    }
+
+    // Optional CSC validation
+    const bool has_csc = (csc_off != nullptr || csc_col != nullptr);
+    if (!has_csc && csc_edge_ids != nullptr) {
+        return IMPULSE_VM_ERR_INVALID_OPERAND;
+    }
+    if (has_csc) {
+        if (!csc_off || !csc_col ||
+            csc_off->struct_size != sizeof(impulse_slice_view_t) ||
+            csc_col->struct_size != sizeof(impulse_slice_view_t)) {
+            return IMPULSE_VM_ERR_INVALID_OPERAND;
+        }
+        if (csc_off->dtype != csr_off->dtype || csc_col->dtype != csr_col->dtype) {
+            return IMPULSE_VM_ERR_TYPE_MISMATCH;
+        }
+        if (csc_off->count != tgt_card + 1ULL || csc_col->count != edge_cnt) {
+            return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        }
+        if (!csc_off->data_ptr || (edge_cnt > 0ULL && !csc_col->data_ptr)) return IMPULSE_VM_ERR_INVALID_OPERAND;
+        if ((reinterpret_cast<uintptr_t>(csc_off->data_ptr) & (eidx_w - 1u)) != 0u) return IMPULSE_VM_ERR_ALIGNMENT;
+        if (edge_cnt > 0ULL && (reinterpret_cast<uintptr_t>(csc_col->data_ptr) & (nid_w - 1u)) != 0u) return IMPULSE_VM_ERR_ALIGNMENT;
+
+        uint64_t cprev = read_u_elem(csc_off->data_ptr, eidx_w, 0u);
+        if (cprev != 0ULL) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        for (uint64_t v = 1u; v <= tgt_card; ++v) {
+            uint64_t cur = read_u_elem(csc_off->data_ptr, eidx_w, v);
+            if (cur < cprev || cur > edge_cnt) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+            cprev = cur;
+        }
+        if (cprev != edge_cnt) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        for (uint64_t e = 0u; e < edge_cnt; ++e) {
+            if (read_u_elem(csc_col->data_ptr, nid_w, e) >= src_card) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+        }
+        if (csc_edge_ids != nullptr) {
+            if (csc_edge_ids->struct_size != sizeof(impulse_slice_view_t) || csc_edge_ids->dtype != csr_off->dtype) {
+                return IMPULSE_VM_ERR_TYPE_MISMATCH;
+            }
+            if (csc_edge_ids->count != edge_cnt) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+            if (edge_cnt > 0ULL && !csc_edge_ids->data_ptr) return IMPULSE_VM_ERR_INVALID_OPERAND;
+            if (edge_cnt > 0ULL && (reinterpret_cast<uintptr_t>(csc_edge_ids->data_ptr) & (eidx_w - 1u)) != 0u) {
+                return IMPULSE_VM_ERR_ALIGNMENT;
+            }
+            for (uint64_t e = 0u; e < edge_cnt; ++e) {
+                if (read_u_elem(csc_edge_ids->data_ptr, eidx_w, e) >= edge_cnt) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+            }
+        }
+    }
+
+    const uint16_t rel_id = static_cast<uint16_t>(s.relations.size());
+    impulse_relation_directory_entry_t rd{};
+    rd.relation_id = rel_id;
+    rd.src_domain_id = src_domain_id;
+    rd.tgt_domain_id = tgt_domain_id;
+    rd.node_id_width = nid_w;
+    rd.edge_index_width = eidx_w;
+    rd.node_count = src_card;
+    rd.edge_count = edge_cnt;
+    rd.csr_row_off_bytes = (src_card + 1ULL) * eidx_w;
+    rd.csr_col_idx_bytes = edge_cnt * nid_w;
+    if (has_csc) {
+        rd.csc_row_off_bytes = (tgt_card + 1ULL) * eidx_w;
+        rd.csc_col_idx_bytes = edge_cnt * nid_w;
+    }
+
+    s.relations.push_back(rd);
+    s.relation_names.emplace_back(relation_name);
+    s.relation_virtual_components.emplace_back();
+    s.relation_attributes.emplace_back();
+    s.relation_attribute_names.emplace_back();
+
+    impulse_external_rel_backing rb{};
+    rb.csr_off = static_cast<const uint8_t*>(csr_off->data_ptr);
+    rb.csr_col = static_cast<const uint8_t*>(csr_col->data_ptr);
+    rb.csc_off = has_csc ? static_cast<const uint8_t*>(csc_off->data_ptr) : nullptr;
+    rb.csc_col = has_csc ? static_cast<const uint8_t*>(csc_col->data_ptr) : nullptr;
+    rb.csc_eid = (has_csc && csc_edge_ids) ? static_cast<const uint8_t*>(csc_edge_ids->data_ptr) : nullptr;
+    rb.node_id_width = nid_w;
+    rb.edge_idx_width = eidx_w;
+    rb.node_count = src_card;
+    rb.edge_count = edge_cnt;
+    s.overlay_relations[rel_id] = rb;
+
+    if (out_relation_id) *out_relation_id = rel_id;
+    return IMPULSE_VM_OK;
+}
+
+IMPULSE_API impulse_vm_status_t impulse_composite_build(
+    impulse_composite_builder_t* builder,
+    impulse_snapshot_t** out_composite
+) {
+    if (!out_composite) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    *out_composite = nullptr;
+    if (!builder || !builder->snap) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    *out_composite = builder->snap.release();
+    return IMPULSE_VM_OK;
+}
+
+IMPULSE_API void impulse_composite_builder_destroy(impulse_composite_builder_t* builder) {
+    delete builder;
 }
 
 } // extern "C"

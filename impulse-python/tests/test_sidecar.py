@@ -104,6 +104,202 @@ def test_python_numpy_f32_and_sidecar_npy_roundtrip(tmp_path: Path):
         snap.close()
 
 
+def _write_valid_bits(path: Path, n: int, null_indices: set[int]) -> None:
+    nw = (n + 63) // 64
+    words = np.zeros(nw, dtype=np.uint64)
+    for i in range(n):
+        if i not in null_indices:
+            words[i // 64] |= np.uint64(1 << (i % 64))
+    path.write_bytes(words.tobytes())
+
+
+@pytest.mark.parametrize("dtype_str,np_dtype,impscm_t,add_lit", [
+    ("f32", np.float32, "f32", "2.5"),
+    ("f64", np.float64, "f64", "2.5"),
+    ("i64", np.int64,   "i64", "10"),
+    ("u64", np.uint64,  "u64", "10"),
+])
+@pytest.mark.parametrize("io_mode", ["mmap", "read"])
+def test_python_full_matrix_dtype_size_nullability_and_query_paths(
+    tmp_path: Path, dtype_str: str, np_dtype, impscm_t: str, add_lit: str, io_mode: str
+):
+    n = 65
+    snap = _build_chain_snapshot(tmp_path, n)
+    try:
+        src = f"""
+        (query
+          (param $v (vec {impscm_t} "Cell"))
+          (let ([out (+ $v {add_lit})]
+                [mean (reduce :mean $v)])
+            (collect :vec "out" out)
+            (collect :scalar "mean" mean)
+            (collect :vec "raw" $v)))
+        """
+        compiled = ig.compile_impscm(src, snap)
+        impb = compiled.impb_bytes
+
+        # 1. Size vs Domain (<, =, >) x Bound vs Unbound x Raw & Npy
+        for sz in (n - 1, n, n + 1):
+            if np.issubdtype(np_dtype, np.floating):
+                arr = np.array([10.0 + i for i in range(sz)], dtype=np_dtype)
+            elif np_dtype == np.int64:
+                arr = np.array([-50 + i * 3 for i in range(sz)], dtype=np_dtype)
+            else:
+                # Include values > INT64_MAX when sz == n to test unsignedness & LE
+                arr = np.array([100 + i * 3 for i in range(sz)], dtype=np_dtype)
+
+            raw_p = tmp_path / f"{dtype_str}_{sz}_{io_mode}.raw"
+            npy_p = tmp_path / f"{dtype_str}_{sz}_{io_mode}.npy"
+            raw_p.write_bytes(arr.tobytes())
+            np.save(npy_p, arr)
+
+            if sz == n:
+                with ig.Sidecar.open_raw(str(raw_p), dtype_str, snap._native, 0, io_mode) as sc_r, \
+                     ig.Sidecar.open_npy(str(npy_p), snap._native, 0, io_mode) as sc_n:
+                    assert sc_r.dtype == dtype_str and sc_r.count == n
+                    assert sc_n.dtype == dtype_str and sc_n.count == n
+
+                    # Query path A: ws.execute_params with direct NumPy array
+                    with native.VmWorkspace(2 * 1024 * 1024) as ws_np:
+                        assert ws_np.execute_params(impb, snap._native, [{"param_id": 0, "array": arr, "domain_id": 0}]) == 0
+                        h_np = ws_np.compute_ictx_v2()
+
+                    # Query path B: ws.execute_params with Sidecar (raw & npy)
+                    with native.VmWorkspace(2 * 1024 * 1024) as ws_r, \
+                         native.VmWorkspace(2 * 1024 * 1024) as ws_n:
+                        assert ws_r.execute_params(impb, snap._native, [{"param_id": 0, "sidecar": sc_r}]) == 0
+                        assert ws_n.execute_params(impb, snap._native, [{"param_id": 0, "sidecar": sc_n}]) == 0
+                        assert ws_r.compute_ictx_v2()[0] == h_np[0]
+                        assert ws_n.compute_ictx_v2()[0] == h_np[0]
+
+                    # Query path C: High-level CompiledProgram.execute with Sidecar AND NumPy array
+                    res_sc = compiled.execute(snap, {"$v": sc_n})
+                    res_np = compiled.execute(snap, {"$v": arr})
+                    assert res_sc["out"] == res_np["out"]
+                    assert res_sc["raw"] == res_np["raw"]
+            else:
+                # Bound (< or > domain) MUST reject
+                with pytest.raises(RuntimeError):
+                    ig.Sidecar.open_raw(str(raw_p), dtype_str, snap._native, 0, io_mode)
+                with pytest.raises(RuntimeError):
+                    ig.Sidecar.open_npy(str(npy_p), snap._native, 0, io_mode)
+
+            # Unbound (domain_id=0xFFFF) opens all 3 sizes
+            with ig.Sidecar.open_npy(str(npy_p), snap._native, 0xFFFF, io_mode) as sc_u:
+                assert sc_u.count == sz
+                with native.VmWorkspace(2 * 1024 * 1024) as ws_u:
+                    assert ws_u.execute_params(impb, snap._native, [{"param_id": 0, "sidecar": sc_u}]) == 0
+                    assert len(ws_u.get_output(0)["data"]) == sz
+
+        # 2. Nullability: zero-null, partial-null, all-null, and invalid valid_bits size
+        vb_zero = tmp_path / f"vb_zero_{dtype_str}_{io_mode}.bits"
+        vb_part = tmp_path / f"vb_part_{dtype_str}_{io_mode}.bits"
+        vb_all  = tmp_path / f"vb_all_{dtype_str}_{io_mode}.bits"
+        vb_bad1 = tmp_path / f"vb_bad1_{dtype_str}_{io_mode}.bits"
+        vb_bad3 = tmp_path / f"vb_bad3_{dtype_str}_{io_mode}.bits"
+        _write_valid_bits(vb_zero, n, set())
+        _write_valid_bits(vb_part, n, {0, 7, 63, 64})
+        _write_valid_bits(vb_all, n, set(range(n)))
+        vb_bad1.write_bytes(np.zeros(1, dtype=np.uint64).tobytes())
+        vb_bad3.write_bytes(np.zeros(3, dtype=np.uint64).tobytes())
+
+        base_arr = np.array([10 + i for i in range(n)], dtype=np_dtype)
+        base_npy = tmp_path / f"base_{dtype_str}_{io_mode}.npy"
+        np.save(base_npy, base_arr)
+
+        # Zero-null
+        with ig.Sidecar.open_npy(str(base_npy), snap._native, 0, io_mode, "reject", str(vb_zero)) as sc_z:
+            res_z = compiled.execute(snap, {"$v": sc_z})
+            assert all(x is not None for x in res_z["out"])
+
+        # Partial-null (idx 0, 7, 63, 64)
+        with ig.Sidecar.open_npy(str(base_npy), snap._native, 0, io_mode, "as_null", str(vb_part)) as sc_p:
+            res_p = compiled.execute(snap, {"$v": sc_p})
+            for idx in (0, 7, 63, 64):
+                assert res_p["out"][idx] is None
+            assert res_p["out"][1] is not None
+
+        # All-null
+        with ig.Sidecar.open_npy(str(base_npy), snap._native, 0, io_mode, "as_null", str(vb_all)) as sc_a:
+            res_a = compiled.execute(snap, {"$v": sc_a})
+            assert all(x is None for x in res_a["out"])
+            assert res_a["mean"] is None
+
+        # Invalid valid_bits sizes (< and >) rejected
+        for bad_vb in (vb_bad1, vb_bad3):
+            with pytest.raises(RuntimeError):
+                ig.Sidecar.open_npy(str(base_npy), snap._native, 0, io_mode, "as_null", str(bad_vb))
+
+        # Float NaN under nan_policy="reject" vs "as_null"
+        if np.issubdtype(np_dtype, np.floating):
+            nan_arr = base_arr.copy()
+            nan_arr[7] = np_dtype("nan")
+            nan_npy = tmp_path / f"nan_{dtype_str}_{io_mode}.npy"
+            np.save(nan_npy, nan_arr)
+            with pytest.raises(RuntimeError):
+                ig.Sidecar.open_npy(str(nan_npy), snap._native, 0, io_mode, "reject")
+            with ig.Sidecar.open_npy(str(nan_npy), snap._native, 0, io_mode, "as_null") as sc_nan:
+                res_nan = compiled.execute(snap, {"$v": sc_nan})
+                assert res_nan["out"][7] is None
+
+            all_nan = np.full(n, np_dtype("nan"), dtype=np_dtype)
+            all_nan_npy = tmp_path / f"all_nan_{dtype_str}_{io_mode}.npy"
+            np.save(all_nan_npy, all_nan)
+            with ig.Sidecar.open_npy(str(all_nan_npy), snap._native, 0, io_mode, "as_null") as sc_anan:
+                res_anan = compiled.execute(snap, {"$v": sc_anan})
+                assert all(x is None for x in res_anan["out"])
+                assert res_anan["mean"] is None
+    finally:
+        snap.close()
+
+
+def test_python_endian_mmap_read_and_coercion(tmp_path: Path):
+    n = 65
+    snap = _build_chain_snapshot(tmp_path, n)
+    try:
+        # 1. Big-endian .npy rejected for all dtypes
+        for be_dt in (">f4", ">f8", ">i8", ">u8", ">u4"):
+            arr = np.arange(n, dtype=np.dtype(be_dt))
+            p = tmp_path / f"be_{be_dt[1:]}.npy"
+            np.save(p, arr)
+            with pytest.raises(RuntimeError):
+                ig.Sidecar.open_npy(str(p), snap._native, 0)
+
+        # 2. IO_READ closes FD on open (file can be deleted immediately)
+        arr64 = np.arange(n, dtype=np.float64) + 1.5
+        tr_p = tmp_path / "transient.npy"
+        np.save(tr_p, arr64)
+        with ig.Sidecar.open_npy(str(tr_p), snap._native, 0, "read") as sc_read:
+            tr_p.unlink()
+            prog = ig.compile_impscm('(query (param $v (vec f64 "Cell")) (collect :vec "o" (+ $v 2.0)))', snap)
+            res = prog.execute(snap, {"$v": sc_read})
+            assert res["o"][0] == 3.5 and res["o"][64] == 67.5
+
+        # 3. Coercion: f32 -> (vec f64), f64 -> (vec f32), i64 -> (vec u64) rejected, (cast $i64 f64) OK
+        f32_p = tmp_path / "c32.npy"
+        f64_p = tmp_path / "c64.npy"
+        i64_p = tmp_path / "ci64.npy"
+        np.save(f32_p, np.full(n, 4.5, dtype=np.float32))
+        np.save(f64_p, np.full(n, 4.5, dtype=np.float64))
+        np.save(i64_p, np.full(n, 7, dtype=np.int64))
+
+        with ig.Sidecar.open_npy(str(f32_p), snap._native, 0) as sc32, \
+             ig.Sidecar.open_npy(str(f64_p), snap._native, 0) as sc64, \
+             ig.Sidecar.open_npy(str(i64_p), snap._native, 0) as sci64:
+            q_f64 = ig.compile_impscm('(query (param $v (vec f64 "Cell")) (collect :vec "o" (+ $v 1.5)))', snap)
+            q_f32 = ig.compile_impscm('(query (param $v (vec f32 "Cell")) (collect :vec "o" (+ $v 1.5)))', snap)
+            q_u64 = ig.compile_impscm('(query (param $v (vec u64 "Cell")) (collect :vec "o" $v))', snap)
+            q_cast = ig.compile_impscm('(query (param $v (vec i64 "Cell")) (collect :vec "o" (+ (cast $v f64) 1.5)))', snap)
+
+            assert q_f64.execute(snap, {"$v": sc32})["o"][0] == 6.0
+            assert q_f32.execute(snap, {"$v": sc64})["o"][0] == 6.0
+            with pytest.raises(RuntimeError):
+                q_u64.execute(snap, {"$v": sci64})
+            assert q_cast.execute(snap, {"$v": sci64})["o"][0] == 8.5
+    finally:
+        snap.close()
+
+
 def test_python_walk_by_walk_frontier_export_import(tmp_path: Path):
     n = 65
     snap = _build_chain_snapshot(tmp_path, n)
@@ -136,5 +332,116 @@ def test_python_walk_by_walk_frontier_export_import(tmp_path: Path):
                 assert rc == 0
                 out = ws2.get_output(0)
                 assert out["data"] == [2, 12, 64]
+    finally:
+        snap.close()
+
+
+def test_python_p0_p1_subslab_relation_bound_and_spmv_weight_vec(tmp_path: Path):
+    n = 65
+    e = n - 1  # 64 edges in 0->1->...->64 chain
+    snap = _build_chain_snapshot(tmp_path, n)
+    try:
+        slab = np.zeros((4, e), dtype=np.float32)
+        for c in range(4):
+            slab[c] = np.array([float(c) + 0.25 * i for i in range(e)], dtype=np.float32)
+        slab_path = tmp_path / "corners_slab.bin"
+        slab_path.write_bytes(slab.tobytes())
+
+        corner_bytes = e * 4  # 256 bytes (64B aligned)
+        c2_off = 2 * corner_bytes
+
+        # RELATION_BOUND rejects < E and > E
+        with pytest.raises(RuntimeError):
+            ig.Sidecar.open_raw_range(str(slab_path), c2_off, corner_bytes - 4, "f32", snap._native, 0, relation_bound=True)
+        with pytest.raises(RuntimeError):
+            ig.Sidecar.open_raw_range(str(slab_path), c2_off, corner_bytes + 4, "f32", snap._native, 0, relation_bound=True)
+
+        # STRICT_ALIGN_64 rejects +4B offset
+        with pytest.raises(RuntimeError):
+            ig.Sidecar.open_raw_range(str(slab_path), c2_off + 4, corner_bytes, "f32", snap._native, 0, relation_bound=True, strict_align_64=True)
+
+        dag_q = """
+        (query
+          (param $seed (frontier "Cell"))
+          (param $arc_w (vec f32))
+          (let ([arr (spmv :fwd :max-plus "NEXT" $seed 0.0 :weight-vec $arc_w :dag)])
+            (collect :vec "arr" arr)))
+        """
+        prog = ig.compile_impscm(dag_q, snap)
+
+        for mode in ("mmap", "read"):
+            with ig.Sidecar.open_raw_range(
+                str(slab_path), c2_off, corner_bytes, "f32",
+                snap._native, 0, io_mode=mode, nan_policy="reject",
+                relation_bound=True, strict_align_64=True,
+            ) as sc_w:
+                assert sc_w.count == e
+                res = prog.execute(snap, {"$seed": [0], "$arc_w": sc_w})
+                assert math.isclose(res["arr"][0], 0.0, abs_tol=1e-12)
+                assert math.isclose(res["arr"][1], 2.0, abs_tol=1e-12)
+                assert math.isclose(res["arr"][64], 632.0, abs_tol=1e-12)
+    finally:
+        snap.close()
+
+
+def test_python_p2_p3_composite_snapshot_attributes_and_virtual_csr(tmp_path: Path):
+    n = 65
+    e = n - 1
+    snap = _build_chain_snapshot(tmp_path, n)
+    try:
+        temps = np.array([70.0 + 0.5 * i for i in range(n)], dtype=np.float32)
+        cell_types = np.array([i % 4 for i in range(n)], dtype=np.uint32)
+        delays = np.array([2.0 + 0.25 * i for i in range(e)], dtype=np.float32)
+
+        jump_off = np.zeros(n + 1, dtype=np.uint32)
+        jump_col_list = []
+        for u in range(n):
+            jump_off[u] = len(jump_col_list)
+            if u + 2 < n:
+                jump_col_list.append(u + 2)
+        jump_off[n] = len(jump_col_list)
+        jump_col = np.array(jump_col_list, dtype=np.uint32)
+
+        b = ig.CompositeBuilder(snap._native)
+        b.attach_domain_attr(0, "live_temp", temps, nan_policy="reject")
+        b.attach_domain_attr(0, "cell_type", cell_types)
+        b.attach_edge_attr(0, "delay", delays, nan_policy="reject")
+
+        # Negative upfront validation: non-monotonic csr_off & OOB csr_col
+        bad_off = jump_off.copy()
+        bad_off[5] = 0
+        with pytest.raises(RuntimeError):
+            b.attach_relation_csr("BAD", 0, 0, bad_off, jump_col)
+        bad_col = jump_col.copy()
+        bad_col[3] = n
+        with pytest.raises(RuntimeError):
+            b.attach_relation_csr("BAD2", 0, 0, jump_off, bad_col)
+
+        rel_id = b.attach_relation_csr("JUMP2", 0, 0, jump_off, jump_col)
+        assert rel_id == 1
+        comp = b.build()
+
+        native_q = """
+        (query
+          (param $seed (frontier "Cell"))
+          (let ([arr (spmv :fwd :max-plus "NEXT" $seed 0.0 :edge-attr "delay" :dag)]
+                [t   (+ (load-node-attr "Cell" "live_temp") 1.5)]
+                [ct  (load-node-attr "Cell" "cell_type")]
+                [j   (walk :out "JUMP2" $seed)])
+            (collect :vec "arr" arr)
+            (collect :vec "t" t)
+            (collect :vec "ct" ct)
+            (collect :frontier-ids "j" j)))
+        """
+        prog = ig.compile_impscm(native_q, comp)
+        res = prog.execute(comp, {"$seed": [0, 1]})
+        assert math.isclose(res["arr"][64], 632.0, abs_tol=1e-12)
+        assert math.isclose(res["t"][10], 76.5, abs_tol=1e-6)
+        assert res["ct"][7] == 3
+        assert res["j"] == [2, 3]
+
+        # Reverse spmv on CSR-only virtual relation fails fast at bind time
+        with pytest.raises(RuntimeError):
+            ig.compile_impscm('(query (param $seed (frontier "Cell")) (collect :vec "r" (spmv :rev :min-plus "JUMP2" $seed 0.0)))', comp)
     finally:
         snap.close()
