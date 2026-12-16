@@ -14,6 +14,7 @@
 #include "opcodes/shared/vm_decimal64.hpp"
 #include "opcodes/shared/p2_helpers.hpp"
 #include "opcodes/shared/p3_helpers.hpp"
+#include "opcodes/shared/vm_parallel.hpp"
 #include "opcodes/shared/p4_helpers.hpp"
 #include "opcodes/shared/p5_helpers.hpp"
 #include "impulse_graph_internal.hpp"

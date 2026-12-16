@@ -198,29 +198,46 @@ VM_OP_CASE(WALK) {
                 // Beamer DOBFS bottom-up pull pass when frontier is dense (> 5% of V) and CSC is available
                 if (can_dobfs_pull && cur_cnt > (n_out / 20u)) {
                     const uint32_t csc_rows = rel->csc_row_off_len;
-                    for (size_t w = 0; w < n_words; ++w) {
-                        uint64_t blocked = vis_bits[w] | (excl_bits ? excl_bits[w] : 0ULL);
-                        uint64_t unvis = ~blocked;
-                        if (w + 1u == n_words) unvis &= last_word_mask;
-                        if (!unvis) continue;
-                        const uint32_t base = static_cast<uint32_t>(w << 6);
-                        uint64_t hit = 0ULL;
-                        do {
-                            uint32_t b = static_cast<uint32_t>(std::countr_zero(unvis));
-                            unvis &= (unvis - 1ULL);
-                            uint32_t v = base + b;
-                            if (v + 1u >= csc_rows) continue;
-                            uint32_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
-                            if (p0 > p1 || p1 > col_len) { oob_err = true; return; }
-                            for (uint32_t p = p0; p < p1; ++p) {
-                                uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
-                                if (u < n_out && ((cur_bits[u >> 6] >> (u & 63u)) & 1ULL) != 0ULL) {
-                                    hit |= (1ULL << b);
-                                    break; // Early-break on first active incoming neighbor!
+                    const uint32_t eff_dop = vm_effective_dop(ws.state.max_dop, ws.geometry.max_dop);
+                    auto pull_range = [&](size_t w_lo, size_t w_hi, std::atomic<bool>* par_oob) noexcept {
+                        for (size_t w = w_lo; w < w_hi; ++w) {
+                            uint64_t blocked = vis_bits[w] | (excl_bits ? excl_bits[w] : 0ULL);
+                            uint64_t unvis = ~blocked;
+                            if (w + 1u == n_words) unvis &= last_word_mask;
+                            if (!unvis) continue;
+                            const uint32_t base = static_cast<uint32_t>(w << 6);
+                            uint64_t hit = 0ULL;
+                            do {
+                                uint32_t b = static_cast<uint32_t>(std::countr_zero(unvis));
+                                unvis &= (unvis - 1ULL);
+                                uint32_t v = base + b;
+                                if (v + 1u >= csc_rows) continue;
+                                uint32_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
+                                if (p0 > p1 || p1 > col_len) {
+                                    if (par_oob) par_oob->store(true, std::memory_order_relaxed);
+                                    else oob_err = true;
+                                    return;
                                 }
-                            }
-                        } while (unvis != 0ULL);
-                        if (hit) next_bits[w] |= hit;
+                                for (uint32_t p = p0; p < p1; ++p) {
+                                    uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
+                                    if (u < n_out && ((cur_bits[u >> 6] >> (u & 63u)) & 1ULL) != 0ULL) {
+                                        hit |= (1ULL << b);
+                                        break; // Early-break on first active incoming neighbor!
+                                    }
+                                }
+                            } while (unvis != 0ULL);
+                            if (hit) next_bits[w] |= hit;
+                        }
+                    };
+                    if (eff_dop > 1u && n_words >= 64u) {
+                        std::atomic<bool> par_oob{false};
+                        vm_parallel_for_chunks(eff_dop, static_cast<uint32_t>(n_words), 16u,
+                            [&](uint32_t, uint32_t lo, uint32_t hi) noexcept {
+                                pull_range(static_cast<size_t>(lo), static_cast<size_t>(hi), &par_oob);
+                            });
+                        if (par_oob.load(std::memory_order_acquire)) oob_err = true;
+                    } else {
+                        pull_range(0u, n_words, nullptr);
                     }
                     return;
                 }

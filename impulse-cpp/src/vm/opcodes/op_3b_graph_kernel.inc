@@ -62,22 +62,69 @@ VM_OP_CASE(GRAPH_KERNEL) {
         };
 
         const bool is_sym = ((rel->section_features & IMPULSE_SECTION_FEAT_SYMMETRIC) != 0ULL);
+        const uint32_t eff_dop = vm_effective_dop(ws.state.max_dop, ws.geometry.max_dop);
+        const bool use_par = (eff_dop > 1u && n >= 2048u);
+
+        auto par_link = [&](uint32_t u, uint32_t v) noexcept {
+            uint32_t p1 = vm_atomic_load_u32(&parent[u]);
+            uint32_t p2 = vm_atomic_load_u32(&parent[v]);
+            while (p1 != p2) {
+                uint32_t hi = (p1 > p2) ? p1 : p2;
+                uint32_t lo = (p1 > p2) ? p2 : p1;
+                uint32_t expected = hi;
+                if (vm_atomic_cas_u32(&parent[hi], expected, lo)) break;
+                p1 = vm_atomic_load_u32(&parent[p1]);
+                p2 = vm_atomic_load_u32(&parent[p2]);
+            }
+        };
+        auto par_compress = [&]() noexcept {
+            vm_parallel_for_chunks(eff_dop, n, 1024u, [&](uint32_t, uint32_t lo, uint32_t hi) noexcept {
+                for (uint32_t u = lo; u < hi; ++u) {
+                    uint32_t p = vm_atomic_load_u32(&parent[u]);
+                    uint32_t gp = vm_atomic_load_u32(&parent[p]);
+                    while (p != gp) {
+                        p = gp;
+                        gp = vm_atomic_load_u32(&parent[p]);
+                    }
+                    vm_atomic_store_u32(&parent[u], p);
+                }
+            });
+        };
+
         // Afforest Phase 1: sample first k = 2 neighbors per vertex + compress
         constexpr uint32_t kNeighborRounds = 2u;
         for (uint32_t r = 0u; r < kNeighborRounds; ++r) {
-            for (uint32_t u = 0; u < n; ++u) {
-                if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-                const uint32_t e0 = rel->csr_row_off(u);
-                const uint32_t e1 = rel->csr_row_off(u + 1u);
-                if (e0 + r < e1) {
-                    const uint64_t v64 = rel->csr_col_tgt(e0 + r);
-                    if (v64 < n) {
-                        const uint32_t v = static_cast<uint32_t>(v64);
-                        if (v != u && node_in(v)) uf_link(u, v);
+            if (use_par) {
+                vm_parallel_for_chunks(eff_dop, n, 512u, [&](uint32_t, uint32_t lo, uint32_t hi) noexcept {
+                    for (uint32_t u = lo; u < hi; ++u) {
+                        if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                        const uint32_t e0 = rel->csr_row_off(u);
+                        const uint32_t e1 = rel->csr_row_off(u + 1u);
+                        if (e0 + r < e1) {
+                            const uint64_t v64 = rel->csr_col_tgt(e0 + r);
+                            if (v64 < n) {
+                                const uint32_t v = static_cast<uint32_t>(v64);
+                                if (v != u && node_in(v)) par_link(u, v);
+                            }
+                        }
+                    }
+                });
+                par_compress();
+            } else {
+                for (uint32_t u = 0; u < n; ++u) {
+                    if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                    const uint32_t e0 = rel->csr_row_off(u);
+                    const uint32_t e1 = rel->csr_row_off(u + 1u);
+                    if (e0 + r < e1) {
+                        const uint64_t v64 = rel->csr_col_tgt(e0 + r);
+                        if (v64 < n) {
+                            const uint32_t v = static_cast<uint32_t>(v64);
+                            if (v != u && node_in(v)) uf_link(u, v);
+                        }
                     }
                 }
+                for (uint32_t u = 0; u < n; ++u) parent[u] = uf_find(u);
             }
-            for (uint32_t u = 0; u < n; ++u) parent[u] = uf_find(u);
         }
 
         // Afforest Phase 2: on symmetric CSR with large V, sample 1024 vertices to skip modal giant component
@@ -112,17 +159,37 @@ VM_OP_CASE(GRAPH_KERNEL) {
         }
 
         // Afforest Phase 3: scan remaining edges (e >= e0 + kNeighborRounds), skipping modal component on symmetric CSR
-        for (uint32_t u = 0; u < n; ++u) {
-            if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-            if (skip_modal && parent[u] == modal_root) continue;
-            const uint32_t e0 = rel->csr_row_off(u);
-            const uint32_t e1 = rel->csr_row_off(u + 1u);
-            const uint32_t e_start = (e0 + kNeighborRounds < e1) ? (e0 + kNeighborRounds) : e1;
-            for (uint32_t e = e_start; e < e1; ++e) {
-                const uint64_t v64 = rel->csr_col_tgt(e);
-                if (v64 < n) {
-                    const uint32_t v = static_cast<uint32_t>(v64);
-                    if (v != u && node_in(v)) uf_link(u, v);
+        if (use_par) {
+            vm_parallel_for_chunks(eff_dop, n, 512u, [&](uint32_t, uint32_t lo, uint32_t hi) noexcept {
+                for (uint32_t u = lo; u < hi; ++u) {
+                    if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                    if (skip_modal && vm_atomic_load_u32(&parent[u]) == modal_root) continue;
+                    const uint32_t e0 = rel->csr_row_off(u);
+                    const uint32_t e1 = rel->csr_row_off(u + 1u);
+                    const uint32_t e_start = (e0 + kNeighborRounds < e1) ? (e0 + kNeighborRounds) : e1;
+                    for (uint32_t e = e_start; e < e1; ++e) {
+                        const uint64_t v64 = rel->csr_col_tgt(e);
+                        if (v64 < n) {
+                            const uint32_t v = static_cast<uint32_t>(v64);
+                            if (v != u && node_in(v)) par_link(u, v);
+                        }
+                    }
+                }
+            });
+            par_compress();
+        } else {
+            for (uint32_t u = 0; u < n; ++u) {
+                if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                if (skip_modal && parent[u] == modal_root) continue;
+                const uint32_t e0 = rel->csr_row_off(u);
+                const uint32_t e1 = rel->csr_row_off(u + 1u);
+                const uint32_t e_start = (e0 + kNeighborRounds < e1) ? (e0 + kNeighborRounds) : e1;
+                for (uint32_t e = e_start; e < e1; ++e) {
+                    const uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 < n) {
+                        const uint32_t v = static_cast<uint32_t>(v64);
+                        if (v != u && node_in(v)) uf_link(u, v);
+                    }
                 }
             }
         }
@@ -439,7 +506,55 @@ VM_OP_CASE(GRAPH_KERNEL) {
             return false;
         };
 
+        const uint32_t eff_dop = vm_effective_dop(ws.state.max_dop, ws.geometry.max_dop);
         uint64_t total_tri = 0ULL;
+        if (eff_dop > 1u && n >= 2048u) {
+            std::atomic<uint64_t> par_total{0ULL};
+            vm_parallel_for_chunks(eff_dop, n, 64u, [&](uint32_t, uint32_t u_lo, uint32_t u_hi) noexcept {
+                uint64_t local_tri = 0ULL;
+                for (uint32_t u = u_lo; u < u_hi; ++u) {
+                    if (!node_in(u)) continue;
+                    const uint32_t su = row_start(u), lu = row_len(u);
+                    if (lu < 2u) continue;
+                    uint64_t u_tris = 0ULL;
+                    for (uint32_t iv = 0u; iv < lu; ++iv) {
+                        const uint32_t v = nbr_at(su + iv);
+                        if (v >= n || !higher(u, v)) continue;
+                        const uint32_t sv = row_start(v), lv = row_len(v);
+                        if (lv < 2u) continue;
+                        uint64_t v_tris = 0ULL;
+                        if (lv > lu * 16u) {
+                            for (uint32_t iu = 0u; iu < lu; ++iu) {
+                                const uint32_t wn = nbr_at(su + iu);
+                                if (wn < n && higher(v, wn) && sorted_contains_row(sv, lv, wn)) {
+                                    local_tri++;
+                                    if (tri_u) { u_tris++; v_tris++; vm_atomic_add_u64(&tri_u[wn], 1ULL); }
+                                }
+                            }
+                        } else {
+                            uint32_t iu = 0u, jv = 0u;
+                            while (iu < lu && jv < lv) {
+                                const uint32_t wu = nbr_at(su + iu);
+                                const uint32_t wv = nbr_at(sv + jv);
+                                if (wu < wv) { ++iu; }
+                                else if (wv < wu) { ++jv; }
+                                else {
+                                    if (wu < n && higher(v, wu)) {
+                                        local_tri++;
+                                        if (tri_u) { u_tris++; v_tris++; vm_atomic_add_u64(&tri_u[wu], 1ULL); }
+                                    }
+                                    ++iu; ++jv;
+                                }
+                            }
+                        }
+                        if (tri_u && v_tris > 0ULL) vm_atomic_add_u64(&tri_u[v], v_tris);
+                    }
+                    if (tri_u && u_tris > 0ULL) vm_atomic_add_u64(&tri_u[u], u_tris);
+                }
+                if (local_tri > 0ULL) par_total.fetch_add(local_tri, std::memory_order_relaxed);
+            });
+            total_tri = par_total.load(std::memory_order_acquire);
+        } else {
         for (uint32_t u = 0; u < n; ++u) {
             if (!node_in(u)) continue;
             const uint32_t su = row_start(u), lu = row_len(u);
@@ -482,6 +597,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                     }
                 }
             }
+        }
         }
 
         if (subop == 3u) {

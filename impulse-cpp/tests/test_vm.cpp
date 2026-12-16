@@ -2406,6 +2406,7 @@ static void test_graph_kernel_p0_zero_copy_and_parity() {
     row_off[V] = static_cast<uint32_t>(col_tgt.size());
 
     auto run_with_features = [&](uint64_t feat_bits,
+                                 uint16_t dop,
                                  std::vector<int64_t>& out_cc,
                                  std::vector<int64_t>& out_kcore,
                                  std::vector<uint32_t>& out_kfront,
@@ -2430,6 +2431,7 @@ static void test_graph_kernel_p0_zero_copy_and_parity() {
         sv.relation_count = 1;
 
         std::vector<uint64_t> prog = {
+            enc(0x14, 0, 0, 0, 0, 0, 0, dop),          // OP_SET_MAX_DOP.imm dop
             enc(0x3B, 0, 0, 0, 0, 0, 0, 0),            // V0 = cc_afforest(rel=0)
             enc(0x3B, 0, 1, 1, 0, 0, 0, 0),            // V1 = kcore_nums(rel=0)
             enc(0x3B, 0, 2, 0, 0, 0, 0, (3u << 16)),   // F0 = kcore_frontier(rel=0, k=3)
@@ -2456,18 +2458,20 @@ static void test_graph_kernel_p0_zero_copy_and_parity() {
         out_tri_vec.assign(ws->v_regs[2]->i64_data, ws->v_regs[2]->i64_data + V);
     };
 
-    std::vector<int64_t> cc0, kc0, tv0, cc1, kc1, tv1;
-    std::vector<uint32_t> kf0, kf1;
-    uint64_t tt0 = 0, tt1 = 0;
-    run_with_features(0ULL, cc0, kc0, kf0, tt0, tv0);
-    run_with_features(IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED, cc1, kc1, kf1, tt1, tv1);
+    std::vector<int64_t> cc0, kc0, tv0, cc1, kc1, tv1, cc4, kc4, tv4, cc8, kc8, tv8;
+    std::vector<uint32_t> kf0, kf1, kf4, kf8;
+    uint64_t tt0 = 0, tt1 = 0, tt4 = 0, tt8 = 0;
+    run_with_features(0ULL, 1u, cc0, kc0, kf0, tt0, tv0);
+    run_with_features(IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED, 1u, cc1, kc1, kf1, tt1, tv1);
+    run_with_features(IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED, 4u, cc4, kc4, kf4, tt4, tv4);
+    run_with_features(IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED, 8u, cc8, kc8, kf8, tt8, tv8);
 
-    // Exact bit-for-bit parity between fallback and zero-copy SIMPLE_UNDIRECTED fast path!
-    CHECK(cc0 == cc1);
-    CHECK(kc0 == kc1);
-    CHECK(kf0 == kf1);
-    CHECK(tt0 == tt1);
-    CHECK(tv0 == tv1);
+    // Exact bit-for-bit parity across fallback, SIMPLE_UNDIRECTED (dop=1), dop=4, and dop=8!
+    CHECK(cc0 == cc1 && cc1 == cc4 && cc4 == cc8);
+    CHECK(kc0 == kc1 && kc1 == kc4 && kc4 == kc8);
+    CHECK(kf0 == kf1 && kf1 == kf4 && kf4 == kf8);
+    CHECK(tt0 == tt1 && tt1 == tt4 && tt4 == tt8);
+    CHECK(tv0 == tv1 && tv1 == tv4 && tv4 == tv8);
 
     // Verify exact mathematical answers:
     // - 399 triangles in giant component (hub 0 with chain 1..400) + 4 triangles in K4 = 403 total
