@@ -225,6 +225,7 @@ if(IMPULSE_BUILD_TESTS)
         test_property_snapshot
         test_vm
         test_sidecar
+        test_sidecar_soak
         test_vm_validator_mcdc
         test_vm_concurrent_tsan
     )
