@@ -11,7 +11,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
     const VmRelView* rel = p3_get_rel(snap, ws, rel_id);
     if (!rel) VM_DISPATCH();
     if (rel->src_dom != rel->tgt_dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; VM_DISPATCH(); }
-    if (subop > 8u) { ws.status = IMPULSE_VM_ERR_INVALID_OPCODE; VM_DISPATCH(); }
+    if (subop > 12u) { ws.status = IMPULSE_VM_ERR_INVALID_OPCODE; VM_DISPATCH(); }
     if (!rel->has_csr) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
 
     const uint16_t dom = rel->src_dom;
@@ -1071,6 +1071,443 @@ VM_OP_CASE(GRAPH_KERNEL) {
         ov->valid_bits = vbits;
         ws.v_regs[dst] = ov;
         ws.set_zf(active_n == 0u);
+        ws.state.pc += 1u;
+    } else if (subop == 9u) {
+        // ---------------------------------------------------------------------
+        // Subop 9: .scc_fb_color — Iterative Kosaraju SCC directly over CSR+CSC
+        // (zero topology synthesis, zero recursion, strictly O(V) scratch).
+        // ---------------------------------------------------------------------
+        if (!rel->has_csc || rel->csc_row_off_len < n + 1u) {
+            ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+            VM_DISPATCH();
+        }
+        size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
+        if (vwords == 0u) vwords = 1u;
+        int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
+        uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+
+        const size_t tmp_mark = ws.arena.pos;
+        uint32_t* stk = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint64_t* cur = (n > 0u) ? ws.arena.alloc_array<uint64_t>(n, 8) : nullptr;
+        uint32_t* order = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t* comp = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint64_t* vis = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        if ((n > 0u && (!stk || !cur || !order || !comp)) || !vis) {
+            ws.arena.pos = tmp_mark;
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+        std::memset(vis, 0, vwords * sizeof(uint64_t));
+        uint32_t ord_len = 0u;
+
+        // Pass 1: iterative DFS on CSR for finish order
+        for (uint32_t start = 0; start < n; ++start) {
+            if (!node_in(start) || ((vis[start >> 6] & (1ULL << (start & 63u))) != 0ULL)) continue;
+            uint32_t sp = 0u;
+            vis[start >> 6] |= (1ULL << (start & 63u));
+            stk[sp] = start;
+            cur[sp] = (start + 1u < rel->row_off_len) ? rel->csr_row_off(start) : 0ULL;
+            ++sp;
+            while (sp > 0u) {
+                const uint32_t u = stk[sp - 1u];
+                const uint64_t re = (u + 1u < rel->row_off_len) ? rel->csr_row_off(u + 1u) : 0ULL;
+                if (cur[sp - 1u] < re) {
+                    const uint64_t e = cur[sp - 1u]++;
+                    const uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 < n) {
+                        const uint32_t v = static_cast<uint32_t>(v64);
+                        if (node_in(v) && ((vis[v >> 6] & (1ULL << (v & 63u))) == 0ULL)) {
+                            vis[v >> 6] |= (1ULL << (v & 63u));
+                            stk[sp] = v;
+                            cur[sp] = (v + 1u < rel->row_off_len) ? rel->csr_row_off(v) : 0ULL;
+                            ++sp;
+                        }
+                    }
+                } else {
+                    order[ord_len++] = u;
+                    --sp;
+                }
+            }
+        }
+
+        // Pass 2: iterative BFS/DFS on CSC in reverse finish order, canonicalizing to min-ID
+        for (uint32_t i = 0; i < n; ++i) comp[i] = UINT32_MAX;
+        for (uint32_t idx = ord_len; idx > 0u; --idx) {
+            const uint32_t root = order[idx - 1u];
+            if (comp[root] != UINT32_MAX) continue;
+            uint32_t q_head = 0u, q_tail = 0u;
+            uint32_t min_id = root;
+            comp[root] = root;
+            stk[q_tail++] = root;
+            while (q_head < q_tail) {
+                const uint32_t u = stk[q_head++];
+                if (u < min_id) min_id = u;
+                const uint64_t rs = rel->csc_row_off(u);
+                const uint64_t re = rel->csc_row_off(u + 1u);
+                for (uint64_t e = rs; e < re; ++e) {
+                    const uint64_t p64 = rel->csc_col_src(e);
+                    if (p64 < n) {
+                        const uint32_t p = static_cast<uint32_t>(p64);
+                        if (node_in(p) && comp[p] == UINT32_MAX) {
+                            comp[p] = root;
+                            stk[q_tail++] = p;
+                        }
+                    }
+                }
+            }
+            for (uint32_t j = 0; j < q_tail; ++j) comp[stk[j]] = min_id;
+        }
+
+        if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(int64_t));
+        std::memset(vbits, 0, vwords * sizeof(uint64_t));
+        bool any = false;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (node_in(u)) {
+                out[u] = static_cast<int64_t>(comp[u]);
+                vbits[u >> 6] |= (1ULL << (u & 63u));
+                any = true;
+            }
+        }
+        ws.arena.pos = tmp_mark;
+        new (ov) VmVector();
+        ov->elem_tag = kVecTagU64;
+        ov->length = n;
+        ov->i64_data = out;
+        ov->valid_bits = vbits;
+        ws.v_regs[dst] = ov;
+        ws.set_zf(!any);
+        ws.state.pc += 1u;
+    } else if (subop == 10u) {
+        // ---------------------------------------------------------------------
+        // Subop 10: .topo_sort — Kahn topological sort with min-ID min-heap
+        // (12 * V B fixed scratch; rejects directed cycles with ERR_INVALID_OPERAND).
+        // ---------------------------------------------------------------------
+        size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
+        if (vwords == 0u) vwords = 1u;
+        int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
+        uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+
+        const size_t tmp_mark = ws.arena.pos;
+        uint32_t* in_deg = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t* heap = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        if (n > 0u && (!in_deg || !heap)) {
+            ws.arena.pos = tmp_mark;
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+        if (n > 0u) std::memset(in_deg, 0, static_cast<size_t>(n) * sizeof(uint32_t));
+        uint32_t active_n = 0u;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!node_in(u)) continue;
+            ++active_n;
+            if (u + 1u < rel->row_off_len) {
+                const uint64_t rs = rel->csr_row_off(u);
+                const uint64_t re = rel->csr_row_off(u + 1u);
+                for (uint64_t e = rs; e < re; ++e) {
+                    const uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 < n && node_in(static_cast<uint32_t>(v64))) ++in_deg[static_cast<uint32_t>(v64)];
+                }
+            }
+        }
+        uint32_t hsz = 0u;
+        auto heap_push = [&](uint32_t val) noexcept {
+            uint32_t idx = hsz++;
+            while (idx > 0u) {
+                uint32_t p = (idx - 1u) >> 1;
+                if (heap[p] <= val) break;
+                heap[idx] = heap[p];
+                idx = p;
+            }
+            heap[idx] = val;
+        };
+        auto heap_pop = [&]() noexcept -> uint32_t {
+            uint32_t top = heap[0];
+            uint32_t last = heap[--hsz];
+            if (hsz > 0u) {
+                uint32_t idx = 0u;
+                for (;;) {
+                    uint32_t l = (idx << 1) + 1u;
+                    if (l >= hsz) break;
+                    uint32_t r = l + 1u;
+                    uint32_t best = (r < hsz && heap[r] < heap[l]) ? r : l;
+                    if (last <= heap[best]) break;
+                    heap[idx] = heap[best];
+                    idx = best;
+                }
+                heap[idx] = last;
+            }
+            return top;
+        };
+        for (uint32_t u = 0; u < n; ++u) {
+            if (node_in(u) && in_deg[u] == 0u) heap_push(u);
+        }
+        if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(int64_t));
+        std::memset(vbits, 0, vwords * sizeof(uint64_t));
+        uint32_t emitted = 0u;
+        while (hsz > 0u) {
+            const uint32_t u = heap_pop();
+            out[u] = static_cast<int64_t>(emitted++);
+            vbits[u >> 6] |= (1ULL << (u & 63u));
+            if (u + 1u < rel->row_off_len) {
+                const uint64_t rs = rel->csr_row_off(u);
+                const uint64_t re = rel->csr_row_off(u + 1u);
+                for (uint64_t e = rs; e < re; ++e) {
+                    const uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 < n) {
+                        const uint32_t v = static_cast<uint32_t>(v64);
+                        if (node_in(v) && --in_deg[v] == 0u) heap_push(v);
+                    }
+                }
+            }
+        }
+        ws.arena.pos = tmp_mark;
+        if (emitted < active_n) {
+            ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+            VM_DISPATCH();
+        }
+        new (ov) VmVector();
+        ov->elem_tag = kVecTagU64;
+        ov->length = n;
+        ov->i64_data = out;
+        ov->valid_bits = vbits;
+        ws.v_regs[dst] = ov;
+        ws.set_zf(active_n == 0u);
+        ws.state.pc += 1u;
+    } else if (subop == 11u) {
+        // ---------------------------------------------------------------------
+        // Subop 11: .lpa — Synchronous deterministic Label Propagation (min-label
+        // tie-break, ping-pong 8 * V B scratch).
+        // ---------------------------------------------------------------------
+        const uint32_t iters = (imm_hi == 0u) ? 10u : static_cast<uint32_t>(imm_hi);
+        size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
+        if (vwords == 0u) vwords = 1u;
+        int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
+        uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+
+        const size_t tmp_mark = ws.arena.pos;
+        uint32_t* lbl = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t* nxt = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t max_deg = 1u;
+        uint32_t active_n = 0u;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (!node_in(u)) continue;
+            ++active_n;
+            if (u + 1u < rel->row_off_len) {
+                uint32_t d = static_cast<uint32_t>(rel->csr_row_off(u + 1u) - rel->csr_row_off(u));
+                if (d > max_deg) max_deg = d;
+            }
+        }
+        uint32_t* nbr_buf = ws.arena.alloc_array<uint32_t>(max_deg, 8);
+        if ((n > 0u && (!lbl || !nxt)) || !nbr_buf) {
+            ws.arena.pos = tmp_mark;
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+        for (uint32_t u = 0; u < n; ++u) lbl[u] = u;
+
+        auto sort_u32 = [](uint32_t* a, uint32_t len) noexcept {
+            // In-place heapsort (zero recursion, zero STL, O(d log d))
+            for (uint32_t i = len >> 1; i > 0u; --i) {
+                uint32_t idx = i - 1u;
+                uint32_t v = a[idx];
+                for (;;) {
+                    uint32_t l = (idx << 1) + 1u;
+                    if (l >= len) break;
+                    uint32_t r = l + 1u;
+                    uint32_t best = (r < len && a[r] > a[l]) ? r : l;
+                    if (v >= a[best]) break;
+                    a[idx] = a[best];
+                    idx = best;
+                }
+                a[idx] = v;
+            }
+            for (uint32_t end = len; end > 1u; --end) {
+                uint32_t v = a[end - 1u];
+                a[end - 1u] = a[0];
+                uint32_t idx = 0u;
+                const uint32_t lim = end - 1u;
+                for (;;) {
+                    uint32_t l = (idx << 1) + 1u;
+                    if (l >= lim) break;
+                    uint32_t r = l + 1u;
+                    uint32_t best = (r < lim && a[r] > a[l]) ? r : l;
+                    if (v >= a[best]) break;
+                    a[idx] = a[best];
+                    idx = best;
+                }
+                a[idx] = v;
+            }
+        };
+
+        for (uint32_t it = 0; it < iters; ++it) {
+            bool changed = false;
+            for (uint32_t u = 0; u < n; ++u) {
+                if (!node_in(u)) { nxt[u] = u; continue; }
+                uint32_t cnt = 0u;
+                if (u + 1u < rel->row_off_len) {
+                    const uint64_t rs = rel->csr_row_off(u);
+                    const uint64_t re = rel->csr_row_off(u + 1u);
+                    for (uint64_t e = rs; e < re; ++e) {
+                        const uint64_t v64 = rel->csr_col_tgt(e);
+                        if (v64 < n && node_in(static_cast<uint32_t>(v64))) {
+                            nbr_buf[cnt++] = lbl[static_cast<uint32_t>(v64)];
+                        }
+                    }
+                }
+                if (cnt == 0u) {
+                    nxt[u] = lbl[u];
+                } else {
+                    sort_u32(nbr_buf, cnt);
+                    uint32_t best_l = nbr_buf[0], best_c = 1u;
+                    uint32_t cur_l = nbr_buf[0], cur_c = 1u;
+                    for (uint32_t j = 1u; j < cnt; ++j) {
+                        if (nbr_buf[j] == cur_l) {
+                            ++cur_c;
+                        } else {
+                            if (cur_c > best_c) { best_c = cur_c; best_l = cur_l; }
+                            cur_l = nbr_buf[j];
+                            cur_c = 1u;
+                        }
+                    }
+                    if (cur_c > best_c) { best_c = cur_c; best_l = cur_l; }
+                    nxt[u] = best_l;
+                    if (best_l != lbl[u]) changed = true;
+                }
+            }
+            uint32_t* tmp_p = lbl;
+            lbl = nxt;
+            nxt = tmp_p;
+            if (!changed) break;
+        }
+
+        if (n > 0u) std::memset(out, 0, static_cast<size_t>(n) * sizeof(int64_t));
+        std::memset(vbits, 0, vwords * sizeof(uint64_t));
+        for (uint32_t u = 0; u < n; ++u) {
+            if (node_in(u)) {
+                out[u] = static_cast<int64_t>(lbl[u]);
+                vbits[u >> 6] |= (1ULL << (u & 63u));
+            }
+        }
+        ws.arena.pos = tmp_mark;
+        new (ov) VmVector();
+        ov->elem_tag = kVecTagU64;
+        ov->length = n;
+        ov->i64_data = out;
+        ov->valid_bits = vbits;
+        ws.v_regs[dst] = ov;
+        ws.set_zf(active_n == 0u);
+        ws.state.pc += 1u;
+    } else if (subop == 12u) {
+        // ---------------------------------------------------------------------
+        // Subop 12: .msf_boruvka — Boruvka Minimum Spanning Forest total weight
+        // (20 * V B fixed scratch, deterministic tie-breaking, F64 in R[dst]).
+        // ---------------------------------------------------------------------
+        const VmVector* weight_col = nullptr;
+        if (imm_hi != 0xFFFFu) {
+            weight_col = p3_find_edge_attr(*rel, imm_hi);
+            if (!weight_col) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
+            if (!p2_is_numeric_vec(weight_col)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
+        }
+        const size_t tmp_mark = ws.arena.pos;
+        uint32_t* parent = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        double* best_w = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
+        uint32_t* best_u = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t* best_v = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        if (n > 0u && (!parent || !best_w || !best_u || !best_v)) {
+            ws.arena.pos = tmp_mark;
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+        for (uint32_t i = 0; i < n; ++i) parent[i] = i;
+        auto uf_find = [&](uint32_t x) noexcept -> uint32_t {
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        };
+        const double kInf = std::numeric_limits<double>::infinity();
+        double total_w = 0.0;
+        uint64_t selected = 0ULL;
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (uint32_t i = 0; i < n; ++i) {
+                best_w[i] = kInf;
+                best_u[i] = UINT32_MAX;
+                best_v[i] = UINT32_MAX;
+            }
+            auto consider = [&](uint32_t cu, uint32_t u, uint32_t v, double ew) noexcept {
+                const uint32_t a = (u < v) ? u : v;
+                const uint32_t b = (u < v) ? v : u;
+                if (ew < best_w[cu] ||
+                    (ew == best_w[cu] && (best_u[cu] == UINT32_MAX || a < best_u[cu] ||
+                                          (a == best_u[cu] && b < best_v[cu])))) {
+                    best_w[cu] = ew;
+                    best_u[cu] = a;
+                    best_v[cu] = b;
+                }
+            };
+            for (uint32_t u = 0; u < n; ++u) {
+                if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                const uint64_t rs = rel->csr_row_off(u);
+                const uint64_t re = rel->csr_row_off(u + 1u);
+                for (uint64_t e = rs; e < re; ++e) {
+                    const uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 >= n) continue;
+                    const uint32_t v = static_cast<uint32_t>(v64);
+                    if (v == u || !node_in(v)) continue;
+                    double ew = 1.0;
+                    if (weight_col) {
+                        if (e >= weight_col->length) {
+                            ws.arena.pos = tmp_mark;
+                            ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                            VM_DISPATCH();
+                        }
+                        if (!weight_col->is_valid_at(static_cast<uint32_t>(e))) {
+                            ws.arena.pos = tmp_mark;
+                            ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+                            VM_DISPATCH();
+                        }
+                        ew = p2_read_numeric_as_f64(*weight_col, static_cast<uint32_t>(e));
+                    }
+                    if (std::isnan(ew) || ew < 0.0) {
+                        ws.arena.pos = tmp_mark;
+                        ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+                        VM_DISPATCH();
+                    }
+                    const uint32_t ru = uf_find(u);
+                    const uint32_t rv = uf_find(v);
+                    if (ru != rv) {
+                        consider(ru, u, v, ew);
+                        consider(rv, u, v, ew);
+                    }
+                }
+            }
+            for (uint32_t c = 0; c < n; ++c) {
+                if (best_u[c] != UINT32_MAX) {
+                    const uint32_t ra = uf_find(best_u[c]);
+                    const uint32_t rb = uf_find(best_v[c]);
+                    if (ra != rb) {
+                        if (ra < rb) parent[rb] = ra;
+                        else parent[ra] = rb;
+                        total_w += best_w[c];
+                        ++selected;
+                        progress = true;
+                    }
+                }
+            }
+        }
+        ws.arena.pos = tmp_mark;
+        ws.write_r(dst, static_cast<uint8_t>(ScalarType::SCALAR_F64), p1_f64_to_bits(total_w));
+        ws.set_zf(selected == 0ULL);
+        ws.set_nf(false);
         ws.state.pc += 1u;
     }
     VM_DISPATCH();
