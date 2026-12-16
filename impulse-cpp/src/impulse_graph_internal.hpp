@@ -244,10 +244,31 @@ struct impulse_external_rel_backing {
     uint64_t edge_count = 0;
 };
 
+struct impulse_mmap_owner {
+    void* ptr = nullptr;
+    size_t size = 0;
+    impulse_mmap_owner(void* p, size_t sz) noexcept : ptr(p), size(sz) {}
+    ~impulse_mmap_owner() {
+        if (ptr && size > 0) {
+#ifdef _WIN32
+            UnmapViewOfFile(ptr);
+#else
+            ::munmap(ptr, size);
+#endif
+            ptr = nullptr;
+            size = 0;
+        }
+    }
+    impulse_mmap_owner(const impulse_mmap_owner&) = delete;
+    impulse_mmap_owner& operator=(const impulse_mmap_owner&) = delete;
+};
+
 struct impulse_snapshot {
     void* mmap_ptr = nullptr;
     size_t file_size = 0;
-    bool owns_mmap = true;
+    mutable bool owns_mmap = true;
+    mutable std::shared_ptr<impulse_mmap_owner> mmap_owner;
+    std::vector<std::shared_ptr<void>> pinned_sidecars;
     impulse_snapshot_header_t header;
     std::vector<impulse_domain_catalog_entry_t> domains;
     std::vector<std::string> domain_names;
@@ -291,7 +312,7 @@ struct impulse_snapshot {
             vm_cached_view_dtor(v);
             vm_cached_view_dtor = nullptr;
         }
-        if (owns_mmap && mmap_ptr && file_size > 0) {
+        if (owns_mmap && !mmap_owner && mmap_ptr && file_size > 0) {
 #ifdef _WIN32
             UnmapViewOfFile(mmap_ptr);
 #else
@@ -300,6 +321,8 @@ struct impulse_snapshot {
             mmap_ptr = nullptr;
             file_size = 0;
         }
+        pinned_sidecars.clear();
+        mmap_owner.reset();
     }
 };
 

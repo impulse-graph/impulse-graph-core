@@ -593,6 +593,7 @@ impulse_vm_status_t finalize_output_file(std::FILE* fp, const char* final_path, 
 } // namespace
 
 struct impulse_sidecar {
+    mutable std::atomic<uint32_t> refcount{1u};
     impulse_sidecar_dtype_t dtype = IMPULSE_SIDECAR_DTYPE_AUTO;
     uint16_t domain_id = IMPULSE_SIDECAR_DOMAIN_UNBOUND;
     uint16_t bind_flags = 0u;
@@ -1059,7 +1060,10 @@ IMPULSE_API const void* impulse_sidecar_data(const impulse_sidecar_t* sidecar) {
 }
 
 IMPULSE_API void impulse_sidecar_close(impulse_sidecar_t* sidecar) {
-    delete sidecar;
+    if (!sidecar) return;
+    if (sidecar->refcount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        delete sidecar;
+    }
 }
 
 IMPULSE_API impulse_vm_status_t impulse_vm_export_output_vec(
@@ -1528,9 +1532,22 @@ IMPULSE_API impulse_vm_status_t impulse_composite_builder_create(
     if (!base_snapshot) return IMPULSE_VM_ERR_NULL_SNAPSHOT;
 
     auto s = std::make_unique<impulse_snapshot>();
+    {
+        // Promote base_snapshot's raw mmap ownership to a shared refcounted owner so
+        // closing base_snapshot before derived composite snapshots is 100% UAF-proof.
+        std::lock_guard<std::mutex> lock(base_snapshot->vm_view_mutex);
+        if (!base_snapshot->mmap_owner && base_snapshot->owns_mmap &&
+            base_snapshot->mmap_ptr && base_snapshot->file_size > 0u) {
+            base_snapshot->mmap_owner = std::make_shared<impulse_mmap_owner>(
+                base_snapshot->mmap_ptr, base_snapshot->file_size);
+            base_snapshot->owns_mmap = false;
+        }
+        s->mmap_owner = base_snapshot->mmap_owner;
+    }
     s->mmap_ptr = base_snapshot->mmap_ptr;
     s->file_size = base_snapshot->file_size;
-    s->owns_mmap = false; // Borrows base_snapshot's mmap without owning it
+    s->owns_mmap = false;
+    s->pinned_sidecars = base_snapshot->pinned_sidecars;
     s->header = base_snapshot->header;
     // Clear crypto_signed provenance bit (bit 6 / 0x40 in global_features) on derived composite views
     s->header.required_features &= ~0x40ULL;
@@ -1696,7 +1713,14 @@ IMPULSE_API impulse_vm_status_t impulse_composite_attach_domain_sidecar(
     sv.count = sidecar->count;
     sv.data_ptr = sidecar->data_ptr;
     sv.valid_bits_ptr = sidecar->valid_bits;
-    return impulse_composite_attach_domain_attr(builder, domain_id, attr_name, &sv, sidecar->bind_flags);
+    impulse_vm_status_t st = impulse_composite_attach_domain_attr(builder, domain_id, attr_name, &sv, sidecar->bind_flags);
+    if (st == IMPULSE_VM_OK) {
+        sidecar->refcount.fetch_add(1u, std::memory_order_relaxed);
+        builder->snap->pinned_sidecars.emplace_back(
+            const_cast<impulse_sidecar_t*>(sidecar),
+            [](void* p) noexcept { impulse_sidecar_close(static_cast<impulse_sidecar_t*>(p)); });
+    }
+    return st;
 }
 
 IMPULSE_API impulse_vm_status_t impulse_composite_attach_edge_sidecar(
@@ -1712,7 +1736,14 @@ IMPULSE_API impulse_vm_status_t impulse_composite_attach_edge_sidecar(
     sv.count = sidecar->count;
     sv.data_ptr = sidecar->data_ptr;
     sv.valid_bits_ptr = sidecar->valid_bits;
-    return impulse_composite_attach_edge_attr(builder, relation_id, attr_name, &sv, sidecar->bind_flags);
+    impulse_vm_status_t st = impulse_composite_attach_edge_attr(builder, relation_id, attr_name, &sv, sidecar->bind_flags);
+    if (st == IMPULSE_VM_OK) {
+        sidecar->refcount.fetch_add(1u, std::memory_order_relaxed);
+        builder->snap->pinned_sidecars.emplace_back(
+            const_cast<impulse_sidecar_t*>(sidecar),
+            [](void* p) noexcept { impulse_sidecar_close(static_cast<impulse_sidecar_t*>(p)); });
+    }
+    return st;
 }
 
 IMPULSE_API impulse_vm_status_t impulse_composite_attach_relation_csr(

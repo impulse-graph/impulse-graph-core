@@ -445,3 +445,111 @@ def test_python_p2_p3_composite_snapshot_attributes_and_virtual_csr(tmp_path: Pa
             ig.compile_impscm('(query (param $seed (frontier "Cell")) (collect :vec "r" (spmv :rev :min-plus "JUMP2" $seed 0.0)))', comp)
     finally:
         snap.close()
+
+
+def test_python_mcdc_boundary_and_edge_cases(tmp_path):
+    """MC/DC & boundary tests: narrow dtypes, full CSR+CSC+csc_edge_ids reverse SpMV, E=0 rel, error branches."""
+    n = 65
+    e2 = n - 2
+    snap = _build_chain_snapshot(tmp_path, n)
+    try:
+        i8 = np.zeros(n, dtype=np.int8); i8[0] = -128; i8[1] = 127
+        u8 = np.zeros(n, dtype=np.uint8); u8[0] = 255
+        i16 = np.zeros(n, dtype=np.int16); i16[0] = -32768
+        u16 = np.zeros(n, dtype=np.uint16); u16[0] = 65535
+        i32 = np.zeros(n, dtype=np.int32); i32[0] = -2147483648
+        u32 = np.zeros(n, dtype=np.uint32); u32[0] = 0xFFFFFFFF
+
+        j_off = np.array([min(u, e2) for u in range(n)] + [e2], dtype=np.uint64)
+        j_col = np.array([u + 2 for u in range(e2)], dtype=np.uint16)
+        c_off = np.array([0, 0] + [v - 2 for v in range(2, n)] + [e2], dtype=np.uint64)
+        c_col = np.array([v - 2 for v in range(2, n)], dtype=np.uint16)
+        c_eid = np.arange(e2, dtype=np.uint64)
+        vw = np.full(e2, 3.0, dtype=np.float32)
+
+        z_off = np.zeros(n + 1, dtype=np.uint32)
+        z_col = np.zeros(0, dtype=np.uint32)
+
+        b = ig.CompositeBuilder(snap._native)
+        # Error branches: invalid nan_policy, non-contiguous slice, 2-D buffer
+        with pytest.raises(ValueError):
+            b.attach_domain_attr(0, "bad_pol", i8, nan_policy="bogus")
+        with pytest.raises(ValueError):
+            b.attach_domain_attr(0, "non_contig", np.arange(n * 2, dtype=np.float32)[::2])
+        with pytest.raises(ValueError):
+            b.attach_domain_attr(0, "two_d", np.zeros((n, 1), dtype=np.float32))
+
+        b.attach_domain_attr(0, "a_i8", i8)
+        b.attach_domain_attr(0, "a_u8", u8)
+        b.attach_domain_attr(0, "a_i16", i16)
+        b.attach_domain_attr(0, "a_u16", u16)
+        b.attach_domain_attr(0, "a_i32", i32)
+        b.attach_domain_attr(0, "a_u32", u32)
+        rel_id = b.attach_relation_csr("JUMP2_CSC", 0, 0, j_off, j_col, c_off, c_col, c_eid)
+        b.attach_edge_attr(rel_id, "vw", vw, nan_policy="reject")
+        b.attach_relation_csr("EMPTY_REL", 0, 0, z_off, z_col)
+
+        # Duplicate relation name rejected
+        with pytest.raises(RuntimeError):
+            b.attach_relation_csr("JUMP2_CSC", 0, 0, j_off, j_col)
+
+        comp = b.build()
+        # Builder after build() rejected
+        with pytest.raises(RuntimeError):
+            b.attach_domain_attr(0, "late", i8)
+
+        q = """
+        (query
+          (param $seed (frontier "Cell"))
+          (let ([rev_s (spmv :rev :max-plus "JUMP2_CSC" $seed 0.0 :edge-attr "vw" :fixpoint)]
+                [i8v  (load-node-attr "Cell" "a_i8")]
+                [u8v  (load-node-attr "Cell" "a_u8")]
+                [i16v (load-node-attr "Cell" "a_i16")]
+                [u16v (load-node-attr "Cell" "a_u16")]
+                [i32v (load-node-attr "Cell" "a_i32")]
+                [u32v (load-node-attr "Cell" "a_u32")]
+                [emp  (walk :out "EMPTY_REL" $seed)])
+            (collect :vec "rev_s" rev_s)
+            (collect :vec "i8v" i8v)
+            (collect :vec "u8v" u8v)
+            (collect :vec "i16v" i16v)
+            (collect :vec "u16v" u16v)
+            (collect :vec "i32v" i32v)
+            (collect :vec "u32v" u32v)
+            (collect :frontier-ids "emp" emp)))
+        """
+        res = ig.compile_impscm(q, comp).execute(comp, {"$seed": [64]})
+        assert math.isclose(res["rev_s"][0], 96.0, abs_tol=1e-12)
+        assert res["i8v"][0] == -128
+        assert res["u8v"][0] == 255
+        assert res["i16v"][0] == -32768
+        assert res["u16v"][0] == 65535
+        assert res["i32v"][0] == -2147483648
+        assert res["u32v"][0] == 0xFFFFFFFF
+        assert res["emp"] == []
+
+        # Closing comp must leave base snap intact
+        comp.close()
+        base_res = ig.compile_impscm('(query (param $s (frontier "Cell")) (collect :frontier-ids "o" (walk :out "NEXT" $s)))', snap).execute(snap, {"$s": [0]})
+        assert base_res["o"] == [1]
+
+        # Out-of-order close UAF test: close BOTH Sidecar AND base Snapshot BEFORE executing on comp2!
+        uaf_dir = tmp_path / "uaf_sub"
+        uaf_dir.mkdir()
+        fresh_base = _build_chain_snapshot(uaf_dir, n)
+        dp = uaf_dir / "uaf_delay.f32"
+        np.full(n - 1, 2.0, dtype="<f4").tofile(dp)
+        sc_del = ig.Sidecar.open_raw(str(dp), "f32", snapshot=fresh_base._native, domain_id=0, relation_bound=True, nan_policy="reject")
+        b2 = ig.CompositeBuilder(fresh_base._native)
+        b2.attach_edge_attr(0, "uaf_delay", sc_del)
+        comp2 = b2.build()
+        sc_del.close()
+        fresh_base.close()
+        uaf_res = ig.compile_impscm(
+            '(query (param $s (frontier "Cell")) (collect :vec "a" (spmv :fwd :max-plus "NEXT" $s 0.0 :edge-attr "uaf_delay" :dag)))',
+            comp2
+        ).execute(comp2, {"$s": [0]})
+        assert math.isclose(uaf_res["a"][64], 128.0, abs_tol=1e-12)
+        comp2.close()
+    finally:
+        snap.close()

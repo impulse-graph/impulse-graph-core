@@ -1431,6 +1431,420 @@ static void test_p2_p3_composite_snapshot_overlays_and_virtual_csr(
     (void)dir;
 }
 
+static void test_mcdc_boundary_and_edge_cases(const std::string& dir, const impulse_snapshot_t* snap) {
+    constexpr uint32_t N = 65;
+    constexpr uint32_t E = N - 1;
+
+    // 1. MC/DC on validate_and_finalize_sidecar, open_raw_range, and from_slice
+    {
+        std::vector<float> fvals(E, 2.0f);
+        std::string p_edge = dir + "/mcdc_edge.f32";
+        write_bytes(p_edge, fvals.data(), fvals.size() * sizeof(float));
+
+        impulse_sidecar_t* sc = nullptr;
+        impulse_sidecar_open_opts_t opts{};
+        opts.struct_size = sizeof(opts);
+        opts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        opts.domain_id = 0;
+
+        // DOMAIN_BOUND | RELATION_BOUND simultaneously -> ERR_INVALID_OPERAND
+        opts.flags = IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND | IMPULSE_VM_PARAM_FLAG_RELATION_BOUND;
+        check(impulse_sidecar_open_raw(p_edge.c_str(), IMPULSE_SIDECAR_F32, snap, &opts, &sc) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: DOMAIN_BOUND | RELATION_BOUND rejected");
+
+        // RELATION_BOUND with FRONTIER_* -> ERR_INVALID_OPERAND
+        opts.flags = IMPULSE_VM_PARAM_FLAG_RELATION_BOUND;
+        check(impulse_sidecar_open_raw(p_edge.c_str(), IMPULSE_SIDECAR_FRONTIER_BITSET, snap, &opts, &sc) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: RELATION_BOUND + FRONTIER_BITSET rejected");
+        check(impulse_sidecar_open_raw(p_edge.c_str(), IMPULSE_SIDECAR_FRONTIER_U32, snap, &opts, &sc) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: RELATION_BOUND + FRONTIER_U32 rejected");
+        check(impulse_sidecar_open_raw(p_edge.c_str(), IMPULSE_SIDECAR_FRONTIER_U64, snap, &opts, &sc) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: RELATION_BOUND + FRONTIER_U64 rejected");
+
+        // RELATION_BOUND with unknown relation_id -> ERR_DOMAIN_MISMATCH
+        opts.domain_id = 99;
+        check(impulse_sidecar_open_raw(p_edge.c_str(), IMPULSE_SIDECAR_F32, snap, &opts, &sc) == IMPULSE_VM_ERR_DOMAIN_MISMATCH,
+              "MCDC: RELATION_BOUND unknown rel_id rejected");
+
+        // RELATION_BOUND with count == E - 1 -> ERR_OUT_OF_BOUNDS
+        opts.domain_id = 0;
+        check(impulse_sidecar_open_raw_range(p_edge.c_str(), 0, (E - 1u) * sizeof(float), IMPULSE_SIDECAR_F32, snap, &opts, &sc) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: RELATION_BOUND count == E - 1 rejected");
+
+        // STRICT_ALIGN_64 on open_raw_range: offset 0 OK, offset 4 ERR_ALIGNMENT, offset 1 ERR_ALIGNMENT (no silent copy!)
+        opts.domain_id = IMPULSE_SIDECAR_DOMAIN_UNBOUND;
+        opts.flags = IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64;
+        check(impulse_sidecar_open_raw_range(p_edge.c_str(), 0, 16u, IMPULSE_SIDECAR_F32, nullptr, &opts, &sc) == IMPULSE_VM_OK,
+              "MCDC: STRICT_ALIGN_64 offset 0 OK");
+        impulse_sidecar_close(sc);
+        check(impulse_sidecar_open_raw_range(p_edge.c_str(), 4, 16u, IMPULSE_SIDECAR_F32, nullptr, &opts, &sc) == IMPULSE_VM_ERR_ALIGNMENT,
+              "MCDC: STRICT_ALIGN_64 offset 4 rejected");
+        check(impulse_sidecar_open_raw_range(p_edge.c_str(), 1, 16u, IMPULSE_SIDECAR_F32, nullptr, &opts, &sc) == IMPULSE_VM_ERR_ALIGNMENT,
+              "MCDC: STRICT_ALIGN_64 offset 1 rejected (no silent copy)");
+
+        // open_raw_range: IO_READ mode + EOF empty slice + OOB offset/len
+        opts.flags = IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+        opts.io_mode = IMPULSE_SIDECAR_IO_READ;
+        check(impulse_sidecar_open_raw_range(p_edge.c_str(), 16u, 16u, IMPULSE_SIDECAR_F32, nullptr, &opts, &sc) == IMPULSE_VM_OK &&
+              impulse_sidecar_count(sc) == 4u,
+              "MCDC: open_raw_range IO_READ sub-range OK");
+        impulse_sidecar_close(sc);
+        check(impulse_sidecar_open_raw_range(p_edge.c_str(), E * sizeof(float), 0u, IMPULSE_SIDECAR_F32, nullptr, &opts, &sc) == IMPULSE_VM_OK &&
+              impulse_sidecar_count(sc) == 0u,
+              "MCDC: open_raw_range EOF 0-elem slice OK");
+        impulse_sidecar_close(sc);
+        check(impulse_sidecar_open_raw_range(p_edge.c_str(), E * sizeof(float) + 4u, 0u, IMPULSE_SIDECAR_F32, nullptr, &opts, &sc) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: open_raw_range offset > file_size rejected");
+        check(impulse_sidecar_open_raw_range(p_edge.c_str(), 16u, E * sizeof(float), IMPULSE_SIDECAR_F32, nullptr, &opts, &sc) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: open_raw_range offset+len > file_size rejected");
+
+        // from_slice boundary conditions: bad struct_size, null data with count>0, empty 0-count, misaligned valid_bits, unbound bitset count=65 & 64
+        impulse_slice_view_t bad_sz{4u, IMPULSE_SIDECAR_F32, 4u, fvals.data(), nullptr};
+        check(impulse_sidecar_from_slice(&bad_sz, nullptr, nullptr, &sc) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: from_slice bad struct_size rejected");
+        impulse_slice_view_t null_data{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, 4u, nullptr, nullptr};
+        check(impulse_sidecar_from_slice(&null_data, nullptr, nullptr, &sc) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: from_slice count>0 null data rejected");
+        impulse_slice_view_t empty_sv{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, 0u, nullptr, nullptr};
+        check(impulse_sidecar_from_slice(&empty_sv, nullptr, nullptr, &sc) == IMPULSE_VM_OK && impulse_sidecar_count(sc) == 0u,
+              "MCDC: from_slice empty 0-count OK");
+        impulse_sidecar_close(sc);
+
+        alignas(64) uint8_t vb_raw[16]{};
+        impulse_slice_view_t misalign_vb{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, 4u, fvals.data(),
+                                         reinterpret_cast<const uint64_t*>(vb_raw + 1)};
+        check(impulse_sidecar_from_slice(&misalign_vb, nullptr, nullptr, &sc) == IMPULSE_VM_ERR_ALIGNMENT,
+              "MCDC: from_slice misaligned valid_bits_ptr rejected");
+
+        // Unbound FRONTIER_BITSET word boundary: count=65 (tail bit 65 set vs clean) & count=64 (rem==0, bit 63 set)
+        alignas(64) uint64_t bs2[2] = {~0ULL, 0x1ULL}; // bits 0..64 set (valid for count=65)
+        impulse_slice_view_t bs65_ok{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_FRONTIER_BITSET, 65u, bs2, nullptr};
+        check(impulse_sidecar_from_slice(&bs65_ok, nullptr, nullptr, &sc) == IMPULSE_VM_OK && impulse_sidecar_count(sc) == 65u,
+              "MCDC: unbound FRONTIER_BITSET count=65 preserves exact count");
+        impulse_sidecar_close(sc);
+
+        bs2[1] = 0x2ULL; // bit 65 set -> illegal tail padding for count=65!
+        check(impulse_sidecar_from_slice(&bs65_ok, nullptr, nullptr, &sc) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: unbound FRONTIER_BITSET count=65 non-zero tail bit rejected");
+
+        alignas(64) uint64_t bs1[1] = {~0ULL}; // bit 63 set -> valid for exact word boundary count=64
+        impulse_slice_view_t bs64_ok{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_FRONTIER_BITSET, 64u, bs1, nullptr};
+        check(impulse_sidecar_from_slice(&bs64_ok, nullptr, nullptr, &sc) == IMPULSE_VM_OK && impulse_sidecar_count(sc) == 64u,
+              "MCDC: unbound FRONTIER_BITSET count=64 exact word boundary OK");
+        impulse_sidecar_close(sc);
+
+        // NAN_REJECT on F64 slice
+        alignas(64) double f64_nan[4] = {1.0, std::numeric_limits<double>::quiet_NaN(), 3.0, 4.0};
+        impulse_slice_view_t sv_f64_nan{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F64, 4u, f64_nan, nullptr};
+        impulse_sidecar_open_opts_t rj{};
+        rj.struct_size = sizeof(rj);
+        rj.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        rj.flags = IMPULSE_VM_PARAM_FLAG_NAN_REJECT;
+        rj.domain_id = IMPULSE_SIDECAR_DOMAIN_UNBOUND;
+        check(impulse_sidecar_from_slice(&sv_f64_nan, nullptr, &rj, &sc) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: from_slice F64 NAN_REJECT rejects NaN");
+    }
+
+    // 2. OP_SPMV :weight-vec MC/DC (NaN-masked edge skips fast path, valid_bits-masked edge, length mismatch, F64 weight-vec)
+    {
+        const std::string spmv_q = R"(
+            (query
+              (param $seed (frontier "Cell"))
+              (param $w (vec f32))
+              (collect :vec "arr" (spmv :fwd :max-plus "NEXT" $seed 0.0 :weight-vec $w :dag)))
+        )";
+        auto comp = impulse::compiler::ImpScmCompiler::compile(spmv_q, snap, true);
+        impulse_vm_memory_plan_t plan{};
+        check(impulse_vm_plan_memory(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, 1u, &plan) == IMPULSE_VM_OK, "mcdc spmv plan");
+        size_t ssz = plan.guaranteed_scratch_bytes + 65536u;
+        std::vector<uint8_t> sb;
+        impulse_vm_workspace_t* ws = nullptr;
+        check(impulse_workspace_init(alloc_aligned_128(sb, ssz), ssz, &ws) == IMPULSE_VM_OK, "mcdc spmv ws");
+
+        // Break chain at edge 5 (5 -> 6) with NaN under NAN_AS_NULL -> nodes 6..64 unreachable (invalid/null), node 5 == 5.0
+        alignas(64) float w_nan[E];
+        for (uint32_t e = 0; e < E; ++e) w_nan[e] = 1.0f;
+        w_nan[5] = std::numeric_limits<float>::quiet_NaN();
+
+        uint64_t seed0 = 0;
+        impulse_vm_param_binding_t b[2]{};
+        b[0].param_id = 0; b[0].kind = IMPULSE_VM_PARAM_FRONTIER_IDS; b[0].domain_id = 0; b[0].count = 1; b[0].data_ptr = &seed0;
+        b[1].param_id = 1; b[1].kind = IMPULSE_VM_PARAM_VEC_F32; b[1].flags = IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY | IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL;
+        b[1].count = E; b[1].data_ptr = w_nan;
+        impulse_vm_params_t p{};
+        p.binding_count = 2;
+        p.bindings = b;
+        check(impulse_vm_execute(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, &p, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+              "MCDC: spmv :weight-vec with NaN edge executes");
+        impulse_vm_output_view_t ov{};
+        check(impulse_vm_get_output(ws, 0, &ov) == 1 && std::fabs(ov.f64_data[5] - 5.0) < 1e-12,
+              "MCDC: spmv :weight-vec node 5 reached with 5.0");
+        check(std::fabs(ov.f64_data[6] - 0.0) < 1e-12, "MCDC: spmv :weight-vec NaN edge 5 skips relaxation to node 6");
+
+        // Length mismatch (E - 1) -> ERR_OUT_OF_BOUNDS
+        b[1].count = E - 1;
+        check(impulse_vm_execute(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, &p, ws, nullptr, 0, nullptr) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: spmv :weight-vec length != E rejected");
+
+        // valid_bits masking edge 3 (3 -> 4) with all finite weights -> node 3 == 3.0, node 4 null
+        alignas(64) float w_fin[E];
+        for (uint32_t e = 0; e < E; ++e) w_fin[e] = 1.0f;
+        alignas(64) uint64_t w_vb[1] = {~0ULL & ~(1ULL << 3)};
+        b[1].count = E; b[1].data_ptr = w_fin; b[1].valid_bits = w_vb; b[1].flags = IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY | IMPULSE_VM_PARAM_FLAG_NAN_REJECT;
+        check(impulse_vm_execute(comp.impb_bytes.data(), comp.impb_bytes.size(), snap, &p, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+              "MCDC: spmv :weight-vec with valid_bits executes");
+        check(impulse_vm_get_output(ws, 0, &ov) == 1 && std::fabs(ov.f64_data[3] - 3.0) < 1e-12,
+              "MCDC: spmv :weight-vec valid_bits node 3 == 3.0");
+        check(std::fabs(ov.f64_data[4] - 0.0) < 1e-12, "MCDC: spmv :weight-vec valid_bits masks edge 3");
+    }
+
+    // 3. P2 Narrow Integer Boundary Values (I8/U8/I16/U16/I32/U32) + F64 NaN overlay + Nullable overlay
+    {
+        alignas(64) int8_t   v_i8[N]{};  v_i8[0]  = -128; v_i8[1]  = 127;
+        alignas(64) uint8_t  v_u8[N]{};  v_u8[0]  = 255u; v_u8[1]  = 128u;
+        alignas(64) int16_t  v_i16[N]{}; v_i16[0] = -32768; v_i16[1] = 32767;
+        alignas(64) uint16_t v_u16[N]{}; v_u16[0] = 65535u;
+        alignas(64) int32_t  v_i32[N]{}; v_i32[0] = INT32_MIN; v_i32[1] = INT32_MAX;
+        alignas(64) uint32_t v_u32[N]{}; v_u32[0] = 0xFFFFFFFFu;
+        alignas(64) double   v_f64[N]{};
+        for (uint32_t i = 0; i < N; ++i) v_f64[i] = static_cast<double>(i);
+        v_f64[2] = std::numeric_limits<double>::quiet_NaN();
+        alignas(64) uint64_t v_vb[2] = {~0ULL & ~(1ULL << 1), 0x1ULL}; // index 1 null
+
+        impulse_composite_builder_t* b = nullptr;
+        check(impulse_composite_builder_create(snap, &b) == IMPULSE_VM_OK, "mcdc comp create");
+        auto att = [&](const char* name, impulse_sidecar_dtype_t dt, const void* ptr, const uint64_t* vb = nullptr, uint32_t flags = 0) {
+            impulse_slice_view_t sv{sizeof(impulse_slice_view_t), static_cast<uint32_t>(dt), N, ptr, vb};
+            return impulse_composite_attach_domain_attr(b, 0, name, &sv, flags);
+        };
+        check(att("a_i8",  IMPULSE_SIDECAR_I8,  v_i8)  == IMPULSE_VM_OK, "attach I8");
+        check(att("a_u8",  IMPULSE_SIDECAR_U8,  v_u8)  == IMPULSE_VM_OK, "attach U8");
+        check(att("a_i16", IMPULSE_SIDECAR_I16, v_i16) == IMPULSE_VM_OK, "attach I16");
+        check(att("a_u16", IMPULSE_SIDECAR_U16, v_u16) == IMPULSE_VM_OK, "attach U16");
+        check(att("a_i32", IMPULSE_SIDECAR_I32, v_i32, v_vb) == IMPULSE_VM_OK, "attach nullable I32");
+        check(att("a_u32", IMPULSE_SIDECAR_U32, v_u32) == IMPULSE_VM_OK, "attach U32");
+        check(att("a_f64", IMPULSE_SIDECAR_F64, v_f64, nullptr, IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL) == IMPULSE_VM_OK, "attach F64 NAN_AS_NULL");
+        // Negative: NAN_REJECT on F64 with NaN
+        check(att("a_f64_rej", IMPULSE_SIDECAR_F64, v_f64, nullptr, IMPULSE_VM_PARAM_FLAG_NAN_REJECT) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: overlay F64 NAN_REJECT rejected");
+        // Negative: unsupported FRONTIER_BITSET as attr
+        check(att("bad_dt", IMPULSE_SIDECAR_FRONTIER_BITSET, v_vb) == IMPULSE_VM_ERR_TYPE_MISMATCH,
+              "MCDC: overlay FRONTIER_BITSET rejected");
+        // Negative: unknown domain_id
+        impulse_slice_view_t sv_ok{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_I8, N, v_i8, nullptr};
+        check(impulse_composite_attach_domain_attr(b, 99, "x", &sv_ok, 0) == IMPULSE_VM_ERR_DOMAIN_MISMATCH,
+              "MCDC: overlay unknown domain_id rejected");
+        // Negative: count mismatch
+        impulse_slice_view_t sv_short{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_I8, N - 1, v_i8, nullptr};
+        check(impulse_composite_attach_domain_attr(b, 0, "x", &sv_short, 0) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: overlay count mismatch rejected");
+
+        // 4. P3 Virtual CSR + Full CSC + csc_edge_ids (U16 targets, U64 offsets!) + E=0 empty virtual relation + negative MC/DC
+        // Build reverse-capable 2-hop relation JUMP2_CSC: u -> u+2 for u in 0..62 (63 edges)
+        constexpr uint32_t E2 = N - 2;
+        alignas(64) uint64_t j_off[N + 1]{};
+        alignas(64) uint16_t j_col[E2]{};
+        alignas(64) uint64_t csc_off[N + 1]{};
+        alignas(64) uint16_t csc_col[E2]{};
+        alignas(64) uint64_t csc_eid[E2]{};
+        alignas(64) float    v_w[E2]{};
+        for (uint32_t u = 0; u < N; ++u) {
+            j_off[u] = (u < E2) ? u : E2;
+            if (u < E2) { j_col[u] = static_cast<uint16_t>(u + 2u); v_w[u] = 3.0f; }
+        }
+        j_off[N] = E2;
+        csc_off[0] = 0; csc_off[1] = 0; csc_off[2] = 0;
+        for (uint32_t v = 2; v < N; ++v) {
+            csc_off[v] = v - 2u;
+            csc_col[v - 2u] = static_cast<uint16_t>(v - 2u);
+            csc_eid[v - 2u] = v - 2u;
+        }
+        csc_off[N] = E2;
+
+        impulse_slice_view_t sv_joff{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U64, N + 1, j_off, nullptr};
+        impulse_slice_view_t sv_jcol{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U16, E2, j_col, nullptr};
+        impulse_slice_view_t sv_coff{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U64, N + 1, csc_off, nullptr};
+        impulse_slice_view_t sv_ccol{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U16, E2, csc_col, nullptr};
+        impulse_slice_view_t sv_ceid{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U64, E2, csc_eid, nullptr};
+
+        uint16_t rel_csc_id = 0;
+        check(impulse_composite_attach_relation_csr(b, "JUMP2_CSC", 0, 0, &sv_joff, &sv_jcol,
+                                                    &sv_coff, &sv_ccol, &sv_ceid, &rel_csc_id) == IMPULSE_VM_OK,
+              "MCDC: attach virtual CSR+CSC+csc_edge_ids (U64 off, U16 col)");
+        impulse_slice_view_t sv_vw{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_F32, E2, v_w, nullptr};
+        check(impulse_composite_attach_edge_attr(b, rel_csc_id, "vw", &sv_vw, IMPULSE_VM_PARAM_FLAG_NAN_REJECT) == IMPULSE_VM_OK,
+              "MCDC: attach edge attr to virtual relation");
+
+        // E=0 empty virtual relation
+        alignas(64) uint32_t zero_off[N + 1]{};
+        impulse_slice_view_t sv_zoff{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U32, N + 1, zero_off, nullptr};
+        impulse_slice_view_t sv_zcol{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U32, 0, nullptr, nullptr};
+        uint16_t rel_empty_id = 0;
+        check(impulse_composite_attach_relation_csr(b, "EMPTY_REL", 0, 0, &sv_zoff, &sv_zcol,
+                                                    nullptr, nullptr, nullptr, &rel_empty_id) == IMPULSE_VM_OK,
+              "MCDC: attach E=0 empty virtual relation");
+
+        // Negative CSC MC/DC: half-CSC, dtype mismatch, OOB csc_col, OOB csc_edge_id, non-zero csc_off[0]
+        uint16_t dummy_id = 0;
+        check(impulse_composite_attach_relation_csr(b, "BAD1", 0, 0, &sv_joff, &sv_jcol, &sv_coff, nullptr, nullptr, &dummy_id) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: csc_off without csc_col rejected");
+        check(impulse_composite_attach_relation_csr(b, "BAD2", 0, 0, &sv_joff, &sv_jcol, nullptr, &sv_ccol, nullptr, &dummy_id) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: csc_col without csc_off rejected");
+        impulse_slice_view_t sv_bad_ceid_dt{sizeof(impulse_slice_view_t), IMPULSE_SIDECAR_U32, E2, csc_eid, nullptr};
+        check(impulse_composite_attach_relation_csr(b, "BAD3", 0, 0, &sv_joff, &sv_jcol, &sv_coff, &sv_ccol, &sv_bad_ceid_dt, &dummy_id) == IMPULSE_VM_ERR_TYPE_MISMATCH,
+              "MCDC: csc_edge_ids dtype mismatch rejected");
+        csc_eid[0] = E2; // == edge_cnt (OOB)
+        check(impulse_composite_attach_relation_csr(b, "BAD4", 0, 0, &sv_joff, &sv_jcol, &sv_coff, &sv_ccol, &sv_ceid, &dummy_id) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: csc_edge_ids OOB rejected");
+        csc_eid[0] = 0;
+        csc_col[0] = N; // == src_card (OOB)
+        check(impulse_composite_attach_relation_csr(b, "BAD5", 0, 0, &sv_joff, &sv_jcol, &sv_coff, &sv_ccol, nullptr, &dummy_id) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: csc_col OOB rejected");
+        csc_col[0] = 0;
+        csc_off[0] = 1; // != 0
+        check(impulse_composite_attach_relation_csr(b, "BAD6", 0, 0, &sv_joff, &sv_jcol, &sv_coff, &sv_ccol, nullptr, &dummy_id) == IMPULSE_VM_ERR_OUT_OF_BOUNDS,
+              "MCDC: csc_off[0] != 0 rejected");
+        csc_off[0] = 0;
+
+        impulse_snapshot_t* comp = nullptr;
+        check(impulse_composite_build(b, &comp) == IMPULSE_VM_OK && comp != nullptr, "mcdc comp build");
+        // Builder after build() must reject further calls
+        check(impulse_composite_attach_domain_attr(b, 0, "late", &sv_ok, 0) == IMPULSE_VM_ERR_INVALID_OPERAND,
+              "MCDC: builder after build() rejected");
+        impulse_composite_builder_destroy(b);
+
+        // Execute narrow boundary verification + reverse walk + reverse weighted SpMV + empty relation walk!
+        const std::string q = R"(
+            (query
+              (param $seed (frontier "Cell"))
+              (let ([i8v  (load-node-attr "Cell" "a_i8")]
+                    [u8v  (load-node-attr "Cell" "a_u8")]
+                    [i16v (load-node-attr "Cell" "a_i16")]
+                    [u16v (load-node-attr "Cell" "a_u16")]
+                    [i32v (load-node-attr "Cell" "a_i32")]
+                    [u32v (load-node-attr "Cell" "a_u32")]
+                    [f64v (load-node-attr "Cell" "a_f64")]
+                    [rev_f (walk :rev "JUMP2_CSC" $seed)]
+                    [rev_s (spmv :rev :max-plus "JUMP2_CSC" $seed 0.0 :edge-attr "vw" :fixpoint)]
+                    [emp_f (walk :fwd "EMPTY_REL" $seed)])
+                (collect :vec "i8v" i8v)
+                (collect :vec "u8v" u8v)
+                (collect :vec "i16v" i16v)
+                (collect :vec "u16v" u16v)
+                (collect :vec "i32v" i32v)
+                (collect :vec "u32v" u32v)
+                (collect :vec "f64v" f64v)
+                (collect :frontier-ids "rev_f" rev_f)
+                (collect :vec "rev_s" rev_s)
+                (collect :frontier-ids "emp_f" emp_f)))
+        )";
+        auto c = impulse::compiler::ImpScmCompiler::compile(q, comp, true);
+        impulse_vm_memory_plan_t plan{};
+        check(impulse_vm_plan_memory(c.impb_bytes.data(), c.impb_bytes.size(), comp, 1u, &plan) == IMPULSE_VM_OK, "mcdc plan");
+        size_t ssz = plan.guaranteed_scratch_bytes + 65536u;
+        std::vector<uint8_t> sb;
+        impulse_vm_workspace_t* ws = nullptr;
+        check(impulse_workspace_init(alloc_aligned_128(sb, ssz), ssz, &ws) == IMPULSE_VM_OK, "mcdc ws");
+        uint64_t seed_hi = 64;
+        impulse_vm_param_binding_t pb{};
+        pb.param_id = 0; pb.kind = IMPULSE_VM_PARAM_FRONTIER_IDS; pb.domain_id = 0; pb.count = 1; pb.data_ptr = &seed_hi;
+        impulse_vm_params_t params{};
+        params.binding_count = 1;
+        params.bindings = &pb;
+        check(impulse_vm_execute(c.impb_bytes.data(), c.impb_bytes.size(), comp, &params, ws, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+              "MCDC: exec narrow + rev CSC + empty rel");
+
+        impulse_vm_output_view_t ov{};
+        check(impulse_vm_get_output(ws, 0, &ov) == 1 && ov.i64_data[0] == -128 && ov.i64_data[1] == 127, "MCDC: I8 sign-ext");
+        check(impulse_vm_get_output(ws, 1, &ov) == 1 && ov.i64_data[0] == 255 && ov.i64_data[1] == 128, "MCDC: U8 zero-ext");
+        check(impulse_vm_get_output(ws, 2, &ov) == 1 && ov.i64_data[0] == -32768 && ov.i64_data[1] == 32767, "MCDC: I16 sign-ext");
+        check(impulse_vm_get_output(ws, 3, &ov) == 1 && ov.i64_data[0] == 65535, "MCDC: U16 zero-ext");
+        check(impulse_vm_get_output(ws, 4, &ov) == 1 && ov.i64_data[0] == INT32_MIN &&
+              ov.valid_bits != nullptr && ((ov.valid_bits[0] >> 1) & 1ULL) == 0ULL, "MCDC: nullable I32");
+        check(impulse_vm_get_output(ws, 5, &ov) == 1 && static_cast<uint64_t>(ov.i64_data[0]) == 0xFFFFFFFFULL, "MCDC: U32 zero-ext");
+        check(impulse_vm_get_output(ws, 6, &ov) == 1 && ov.valid_bits != nullptr && ((ov.valid_bits[0] >> 2) & 1ULL) == 0ULL,
+              "MCDC: F64 NAN_AS_NULL materialized validity");
+        check(impulse_vm_get_output(ws, 7, &ov) == 1 && ov.length == 1 && ov.i64_data[0] == 62,
+              "MCDC: reverse walk on virtual CSC 64 -> 62");
+        // Reverse DAG SpMV from 64 by 2-hops with weight 3.0 -> 32 hops to node 0 => 96.0!
+        check(impulse_vm_get_output(ws, 8, &ov) == 1 && std::fabs(ov.f64_data[0] - 96.0) < 1e-12,
+              "MCDC: reverse weighted SpMV on virtual CSC+csc_edge_ids == 96.0");
+        check(impulse_vm_get_output(ws, 9, &ov) == 1 && ov.length == 0,
+              "MCDC: empty E=0 virtual relation walk returns 0 nodes");
+
+        // 5. Aligned result buffer MC/DC (bad magic, bad index, small cap, unaligned out_buf)
+        size_t req = 0;
+        check(impulse_vm_serialize_outputs_aligned(ws, nullptr, 0, &req) == IMPULSE_VM_OK, "MCDC aligned size");
+        std::vector<uint8_t> ab;
+        uint8_t* ptr = static_cast<uint8_t*>(alloc_aligned_128(ab, req + 64u));
+        check(impulse_vm_serialize_outputs_aligned(ws, ptr + 8, req, nullptr) == IMPULSE_VM_ERR_ALIGNMENT,
+              "MCDC: unaligned result_buf rejected");
+        check(impulse_vm_serialize_outputs_aligned(ws, ptr, req - 1u, nullptr) == IMPULSE_VM_ERR_BUFFER_OVERFLOW,
+              "MCDC: small result_buf cap rejected");
+        check(impulse_vm_serialize_outputs_aligned(ws, ptr, req, &req) == IMPULSE_VM_OK, "MCDC aligned write");
+        impulse_vm_output_view_t av{};
+        check(impulse_vm_result_buf_get_output(ptr, req, 99, &av) == 0, "MCDC: index >= oc rejected");
+        check(impulse_vm_result_buf_get_output(ptr, 32, 0, &av) == 0, "MCDC: buf_bytes < 64 rejected");
+        ptr[0] ^= 0xFF; // corrupt magic
+        check(impulse_vm_result_buf_get_output(ptr, req, 0, &av) == 0, "MCDC: corrupt magic rejected");
+
+        impulse_snapshot_close(comp);
+    }
+
+    // 6. Out-of-order close UAF hardening test:
+    //    Close BOTH base_snap AND attached sidecar BEFORE executing and closing comp!
+    {
+        fs::create_directories(dir + "/uaf_sub");
+        impulse_snapshot_t* fresh_base = build_test_snapshot(dir + "/uaf_sub", N);
+        std::vector<float> dvals(E, 2.0f);
+        std::string dp = dir + "/uaf_delay.f32";
+        write_bytes(dp, dvals.data(), dvals.size() * sizeof(float));
+
+        impulse_sidecar_open_opts_t ropts{};
+        ropts.struct_size = sizeof(ropts);
+        ropts.io_mode = IMPULSE_SIDECAR_IO_MMAP;
+        ropts.flags = IMPULSE_VM_PARAM_FLAG_RELATION_BOUND | IMPULSE_VM_PARAM_FLAG_NAN_REJECT;
+        ropts.domain_id = 0;
+        impulse_sidecar_t* sc_del = nullptr;
+        check(impulse_sidecar_open_raw(dp.c_str(), IMPULSE_SIDECAR_F32, fresh_base, &ropts, &sc_del) == IMPULSE_VM_OK,
+              "UAF: open edge sidecar");
+
+        impulse_composite_builder_t* ub = nullptr;
+        check(impulse_composite_builder_create(fresh_base, &ub) == IMPULSE_VM_OK, "UAF: builder create");
+        check(impulse_composite_attach_edge_sidecar(ub, 0, "uaf_delay", sc_del) == IMPULSE_VM_OK, "UAF: attach edge sidecar");
+        impulse_snapshot_t* ucomp = nullptr;
+        check(impulse_composite_build(ub, &ucomp) == IMPULSE_VM_OK && ucomp != nullptr, "UAF: composite build");
+        impulse_composite_builder_destroy(ub);
+
+        // Close BOTH the sidecar AND the base snapshot BEFORE executing on ucomp!
+        impulse_sidecar_close(sc_del);
+        impulse_snapshot_close(fresh_base);
+
+        const std::string uq = R"(
+            (query (param $seed (frontier "Cell"))
+              (collect :vec "arr" (spmv :fwd :max-plus "NEXT" $seed 0.0 :edge-attr "uaf_delay" :dag)))
+        )";
+        auto uc = impulse::compiler::ImpScmCompiler::compile(uq, ucomp, true);
+        impulse_vm_memory_plan_t uplan{};
+        check(impulse_vm_plan_memory(uc.impb_bytes.data(), uc.impb_bytes.size(), ucomp, 1u, &uplan) == IMPULSE_VM_OK, "UAF: plan");
+        size_t ussz = uplan.guaranteed_scratch_bytes + 65536u;
+        std::vector<uint8_t> usb;
+        impulse_vm_workspace_t* uws = nullptr;
+        check(impulse_workspace_init(alloc_aligned_128(usb, ussz), ussz, &uws) == IMPULSE_VM_OK, "UAF: ws");
+        uint64_t seed0 = 0;
+        impulse_vm_param_binding_t upb{};
+        upb.param_id = 0; upb.kind = IMPULSE_VM_PARAM_FRONTIER_IDS; upb.domain_id = 0; upb.count = 1; upb.data_ptr = &seed0;
+        impulse_vm_params_t uparams{};
+        uparams.binding_count = 1; uparams.bindings = &upb;
+        check(impulse_vm_execute(uc.impb_bytes.data(), uc.impb_bytes.size(), ucomp, &uparams, uws, nullptr, 0, nullptr) == IMPULSE_VM_OK,
+              "UAF: execute composite after base + sidecar closed");
+        impulse_vm_output_view_t uov{};
+        check(impulse_vm_get_output(uws, 0, &uov) == 1 && std::fabs(uov.f64_data[64] - 128.0) < 1e-12,
+              "UAF: composite result == 128.0 after base + sidecar closed");
+        impulse_snapshot_close(ucomp);
+    }
+}
+
 int main() {
     std::string dir = make_temp_dir();
     impulse_snapshot_t* snap = build_test_snapshot(dir, 65);
@@ -1443,6 +1857,7 @@ int main() {
     test_edge_cases_all_null_zero_null_endian_mmap_coercion(dir, snap);
     test_p0_p1_subslab_relbound_alignment_spmv_weightvec_and_aligned_result(dir, snap);
     test_p2_p3_composite_snapshot_overlays_and_virtual_csr(dir, snap);
+    test_mcdc_boundary_and_edge_cases(dir, snap);
 
     impulse_snapshot_close(snap);
     fs::remove_all(dir);
