@@ -3,6 +3,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
     const uint8_t subop = IMP_SUBOP(w);
     const uint8_t flags = IMP_FLAGS(w);
     const uint8_t dst = IMP_DST(w);
+    const uint8_t s1 = IMP_S1(w);
     const uint8_t s3 = IMP_S3(w);
     const uint16_t rel_id = IMP_IMM16_LO(w);
     const uint16_t imm_hi = IMP_IMM16_HI(w);
@@ -10,7 +11,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
     const VmRelView* rel = p3_get_rel(snap, ws, rel_id);
     if (!rel) VM_DISPATCH();
     if (rel->src_dom != rel->tgt_dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; VM_DISPATCH(); }
-    if (subop > 4u) { ws.status = IMPULSE_VM_ERR_INVALID_OPCODE; VM_DISPATCH(); }
+    if (subop > 8u) { ws.status = IMPULSE_VM_ERR_INVALID_OPCODE; VM_DISPATCH(); }
     if (!rel->has_csr) { ws.status = IMPULSE_VM_ERR_INVALID_OPERAND; VM_DISPATCH(); }
 
     const uint16_t dom = rel->src_dom;
@@ -221,6 +222,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
     // Fallback: for directed/unsorted/multi-edge/masked subgraphs, build
     // deduplicated simple undirected adjacency in transient ws.arena and rewind.
     // -------------------------------------------------------------------------
+    if (subop >= 1u && subop <= 4u) {
     const bool direct_csr = rel->is_simple_undirected_csr() && (f_mask == nullptr);
 
     // Pre-allocate persistent output buffers BEFORE transient scratch so we can
@@ -624,6 +626,452 @@ VM_OP_CASE(GRAPH_KERNEL) {
             ws.set_zf(total_tri == 0ULL);
             ws.state.pc += 1u;
         }
+    }
+    } else if (subop == 5u || subop == 6u) {
+        // ---------------------------------------------------------------------
+        // Subops 5 & 6: .bfs_levels / .bfs_parent — Direction-Optimizing BFS
+        // Fixed O(V) scratch (8.25 * V B), deterministic min-u parent tree,
+        // Beamer CSC pull pass when has_csc, and OP_SET_MAX_DOP parallelism.
+        // ---------------------------------------------------------------------
+        const VmFrontier* f_src = p3_get_f1bit(ws, s1);
+        if (!f_src) VM_DISPATCH();
+        if (f_src->domain_id != dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; VM_DISPATCH(); }
+
+        size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
+        if (vwords == 0u) vwords = 1u;
+        int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
+        uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+
+        const size_t tmp_mark = ws.arena.pos;
+        const size_t bwords = (static_cast<size_t>(n) + 63u) >> 6;
+        int32_t* level = (n > 0u) ? ws.arena.alloc_array<int32_t>(n, 8) : nullptr;
+        uint32_t* parent = (subop == 6u && n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint64_t* cur_bits = (bwords > 0u) ? ws.arena.alloc_array<uint64_t>(bwords, 8) : nullptr;
+        uint64_t* next_bits = (bwords > 0u) ? ws.arena.alloc_array<uint64_t>(bwords, 8) : nullptr;
+        if ((n > 0u && (!level || (subop == 6u && !parent))) || (bwords > 0u && (!cur_bits || !next_bits))) {
+            ws.arena.pos = tmp_mark;
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+        for (uint32_t i = 0; i < n; ++i) level[i] = -1;
+        if (parent) {
+            for (uint32_t i = 0; i < n; ++i) parent[i] = UINT32_MAX;
+        }
+        if (bwords > 0u) std::memset(cur_bits, 0, bwords * sizeof(uint64_t));
+
+        uint64_t cur_cnt = 0ULL;
+        bool any_reached = false;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (f_src->contains_1bit(u) && node_in(u)) {
+                level[u] = 0;
+                if (parent) parent[u] = u;
+                cur_bits[u >> 6] |= (1ULL << (u & 63u));
+                ++cur_cnt;
+                any_reached = true;
+            }
+        }
+
+        const uint32_t max_depth = (imm_hi == 0u) ? UINT32_MAX : static_cast<uint32_t>(imm_hi);
+        const uint32_t eff_dop = vm_effective_dop(ws.state.max_dop, ws.geometry.max_dop);
+        uint32_t depth = 0u;
+        while (cur_cnt > 0ULL && depth < max_depth) {
+            const int32_t next_d = static_cast<int32_t>(depth + 1u);
+            std::memset(next_bits, 0, bwords * sizeof(uint64_t));
+            uint64_t next_cnt = 0ULL;
+
+            const bool use_pull = (rel->has_csc && rel->csc_row_off_len >= n + 1u && cur_cnt * 14ULL > n);
+            if (use_pull) {
+                if (eff_dop > 1u && n >= 2048u) {
+                    uint64_t thread_cnts[64] = {};
+                    const uint32_t nw = (eff_dop > 64u) ? 64u : eff_dop;
+                    vm_parallel_for_chunks(nw, static_cast<uint32_t>(bwords), 32u,
+                        [&](uint32_t tid, uint32_t w_lo, uint32_t w_hi) noexcept {
+                            uint64_t local_cnt = 0ULL;
+                            for (uint32_t w_idx = w_lo; w_idx < w_hi; ++w_idx) {
+                                const uint32_t v_base = w_idx << 6;
+                                const uint32_t v_end = (v_base + 64u < n) ? (v_base + 64u) : n;
+                                uint64_t out_w = 0ULL;
+                                for (uint32_t v = v_base; v < v_end; ++v) {
+                                    if (level[v] != -1 || !node_in(v)) continue;
+                                    const uint64_t rs = rel->csc_row_off(v);
+                                    const uint64_t re = rel->csc_row_off(v + 1u);
+                                    uint32_t min_p = UINT32_MAX;
+                                    for (uint64_t e = rs; e < re; ++e) {
+                                        const uint64_t u64 = rel->csc_col_src(e);
+                                        if (u64 < n) {
+                                            const uint32_t u = static_cast<uint32_t>(u64);
+                                            if ((cur_bits[u >> 6] & (1ULL << (u & 63u))) != 0ULL) {
+                                                if (u < min_p) min_p = u;
+                                                if (!parent) break;
+                                            }
+                                        }
+                                    }
+                                    if (min_p != UINT32_MAX) {
+                                        level[v] = next_d;
+                                        if (parent) parent[v] = min_p;
+                                        out_w |= (1ULL << (v & 63u));
+                                        ++local_cnt;
+                                    }
+                                }
+                                next_bits[w_idx] = out_w;
+                            }
+                            thread_cnts[tid] += local_cnt;
+                        });
+                    for (uint32_t t = 0; t < nw; ++t) next_cnt += thread_cnts[t];
+                } else {
+                    for (uint32_t v = 0; v < n; ++v) {
+                        if (level[v] != -1 || !node_in(v)) continue;
+                        const uint64_t rs = rel->csc_row_off(v);
+                        const uint64_t re = rel->csc_row_off(v + 1u);
+                        uint32_t min_p = UINT32_MAX;
+                        for (uint64_t e = rs; e < re; ++e) {
+                            const uint64_t u64 = rel->csc_col_src(e);
+                            if (u64 < n) {
+                                const uint32_t u = static_cast<uint32_t>(u64);
+                                if ((cur_bits[u >> 6] & (1ULL << (u & 63u))) != 0ULL) {
+                                    if (u < min_p) min_p = u;
+                                    if (!parent) break;
+                                }
+                            }
+                        }
+                        if (min_p != UINT32_MAX) {
+                            level[v] = next_d;
+                            if (parent) parent[v] = min_p;
+                            next_bits[v >> 6] |= (1ULL << (v & 63u));
+                            ++next_cnt;
+                        }
+                    }
+                }
+            } else {
+                // Push pass (ascending u guarantees first discoverer is min-u parent!)
+                for (size_t wi = 0; wi < bwords; ++wi) {
+                    uint64_t bw = cur_bits[wi];
+                    while (bw != 0ULL) {
+                        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bw));
+                        bw &= (bw - 1ULL);
+                        const uint32_t u = static_cast<uint32_t>((wi << 6) | bit);
+                        if (u >= n || u + 1u >= rel->row_off_len) continue;
+                        const uint64_t rs = rel->csr_row_off(u);
+                        const uint64_t re = rel->csr_row_off(u + 1u);
+                        for (uint64_t e = rs; e < re; ++e) {
+                            const uint64_t v64 = rel->csr_col_tgt(e);
+                            if (v64 < n) {
+                                const uint32_t v = static_cast<uint32_t>(v64);
+                                if (!node_in(v)) continue;
+                                if (level[v] == -1) {
+                                    level[v] = next_d;
+                                    if (parent) parent[v] = u;
+                                    next_bits[v >> 6] |= (1ULL << (v & 63u));
+                                    ++next_cnt;
+                                } else if (parent && level[v] == next_d && u < parent[v]) {
+                                    parent[v] = u;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            uint64_t* tmp_b = cur_bits;
+            cur_bits = next_bits;
+            next_bits = tmp_b;
+            cur_cnt = next_cnt;
+            ++depth;
+        }
+
+        std::memset(vbits, 0, vwords * sizeof(uint64_t));
+        for (uint32_t i = 0; i < n; ++i) {
+            if (subop == 5u) {
+                out[i] = static_cast<int64_t>(level[i]);
+            } else {
+                out[i] = (parent[i] == UINT32_MAX) ? -1LL : static_cast<int64_t>(parent[i]);
+            }
+            vbits[i >> 6] |= (1ULL << (i & 63u));
+        }
+        ws.arena.pos = tmp_mark;
+        new (ov) VmVector();
+        ov->elem_tag = kVecTagI64;
+        ov->length = n;
+        ov->i64_data = out;
+        ov->valid_bits = vbits;
+        ws.v_regs[dst] = ov;
+        ws.set_zf(!any_reached);
+        ws.state.pc += 1u;
+    } else if (subop == 7u) {
+        // ---------------------------------------------------------------------
+        // Subop 7: .sssp_delta — Fixed-memory O(V) indexed min-heap SSSP
+        // (16 * V B scratch, non-negative finite edge weights, +Inf unreachable).
+        // ---------------------------------------------------------------------
+        const VmFrontier* f_src = p3_get_f1bit(ws, s1);
+        if (!f_src) VM_DISPATCH();
+        if (f_src->domain_id != dom) { ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH; VM_DISPATCH(); }
+
+        const VmVector* weight_col = nullptr;
+        if (imm_hi != 0xFFFFu) {
+            weight_col = p3_find_edge_attr(*rel, imm_hi);
+            if (!weight_col) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
+            if (!p2_is_numeric_vec(weight_col)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
+        }
+
+        size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
+        if (vwords == 0u) vwords = 1u;
+        double* out = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
+        uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+
+        const size_t tmp_mark = ws.arena.pos;
+        uint32_t* heap = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        uint32_t* pos = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        if (n > 0u && (!heap || !pos)) {
+            ws.arena.pos = tmp_mark;
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+        const double kInf = std::numeric_limits<double>::infinity();
+        for (uint32_t i = 0; i < n; ++i) {
+            out[i] = kInf;
+            pos[i] = UINT32_MAX;
+        }
+        uint32_t hsz = 0u;
+        auto sift_up = [&](uint32_t idx) noexcept {
+            const uint32_t u = heap[idx];
+            const double du = out[u];
+            while (idx > 0u) {
+                const uint32_t p = (idx - 1u) >> 1;
+                const uint32_t pu = heap[p];
+                if (out[pu] <= du) break;
+                heap[idx] = pu;
+                pos[pu] = idx;
+                idx = p;
+            }
+            heap[idx] = u;
+            pos[u] = idx;
+        };
+        auto sift_down = [&](uint32_t idx) noexcept {
+            const uint32_t u = heap[idx];
+            const double du = out[u];
+            for (;;) {
+                uint32_t l = (idx << 1) + 1u;
+                if (l >= hsz) break;
+                uint32_t r = l + 1u;
+                uint32_t best = (r < hsz && out[heap[r]] < out[heap[l]]) ? r : l;
+                if (du <= out[heap[best]]) break;
+                heap[idx] = heap[best];
+                pos[heap[idx]] = idx;
+                idx = best;
+            }
+            heap[idx] = u;
+            pos[u] = idx;
+        };
+        auto push_or_dec = [&](uint32_t v, double nd) noexcept {
+            out[v] = nd;
+            if (pos[v] == UINT32_MAX) {
+                const uint32_t idx = hsz++;
+                heap[idx] = v;
+                pos[v] = idx;
+                sift_up(idx);
+            } else {
+                sift_up(pos[v]);
+            }
+        };
+
+        bool any_reached = false;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (f_src->contains_1bit(u) && node_in(u)) {
+                push_or_dec(u, 0.0);
+                any_reached = true;
+            }
+        }
+
+        while (hsz > 0u) {
+            const uint32_t u = heap[0];
+            pos[u] = UINT32_MAX;
+            --hsz;
+            if (hsz > 0u) {
+                heap[0] = heap[hsz];
+                pos[heap[0]] = 0u;
+                sift_down(0u);
+            }
+            const double du = out[u];
+            if (u + 1u >= rel->row_off_len) continue;
+            const uint64_t rs = rel->csr_row_off(u);
+            const uint64_t re = rel->csr_row_off(u + 1u);
+            for (uint64_t e = rs; e < re; ++e) {
+                const uint64_t v64 = rel->csr_col_tgt(e);
+                if (v64 >= n) continue;
+                const uint32_t v = static_cast<uint32_t>(v64);
+                if (!node_in(v)) continue;
+                double ew = 1.0;
+                if (weight_col) {
+                    if (e >= weight_col->length) {
+                        ws.arena.pos = tmp_mark;
+                        ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                        VM_DISPATCH();
+                    }
+                    if (!weight_col->is_valid_at(static_cast<uint32_t>(e))) {
+                        ws.arena.pos = tmp_mark;
+                        ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+                        VM_DISPATCH();
+                    }
+                    ew = p2_read_numeric_as_f64(*weight_col, static_cast<uint32_t>(e));
+                }
+                if (std::isnan(ew) || ew < 0.0) {
+                    ws.arena.pos = tmp_mark;
+                    ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+                    VM_DISPATCH();
+                }
+                const double nd = du + ew;
+                if (nd < out[v]) {
+                    push_or_dec(v, nd);
+                }
+            }
+        }
+
+        std::memset(vbits, 0, vwords * sizeof(uint64_t));
+        for (uint32_t i = 0; i < n; ++i) vbits[i >> 6] |= (1ULL << (i & 63u));
+        ws.arena.pos = tmp_mark;
+        new (ov) VmVector();
+        ov->elem_tag = kVecTagF64;
+        ov->length = n;
+        ov->f64_data = out;
+        ov->valid_bits = vbits;
+        ws.v_regs[dst] = ov;
+        ws.set_zf(!any_reached);
+        ws.state.pc += 1u;
+    } else if (subop == 8u) {
+        // ---------------------------------------------------------------------
+        // Subop 8: .pagerank_pull — Fused Pull PageRank (constant 20 * V B
+        // ping-pong scratch, parallel zero-atomic CSC pull when has_csc, CSR
+        // push fallback when !has_csc, exact dangling mass redistribution).
+        // ---------------------------------------------------------------------
+        if (!ws.is_r_valid(s1) || ws.read_r_type(s1) != static_cast<uint8_t>(ScalarType::SCALAR_F64)) {
+            ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH;
+            VM_DISPATCH();
+        }
+        const double damp = p1_bits_to_f64(ws.read_r_raw(s1));
+        if (std::isnan(damp) || damp <= 0.0 || damp >= 1.0) {
+            ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
+            VM_DISPATCH();
+        }
+        const uint32_t iters = (imm_hi == 0u) ? 20u : static_cast<uint32_t>(imm_hi);
+
+        size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
+        if (vwords == 0u) vwords = 1u;
+        double* out = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
+        uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+        auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+
+        const size_t tmp_mark = ws.arena.pos;
+        double* r_buf = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
+        uint32_t* out_deg = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
+        if (n > 0u && (!r_buf || !out_deg)) {
+            ws.arena.pos = tmp_mark;
+            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+            VM_DISPATCH();
+        }
+
+        uint32_t active_n = 0u;
+        for (uint32_t u = 0; u < n; ++u) {
+            out_deg[u] = 0u;
+            if (!node_in(u)) continue;
+            ++active_n;
+            if (u + 1u < rel->row_off_len) {
+                const uint64_t rs = rel->csr_row_off(u);
+                const uint64_t re = rel->csr_row_off(u + 1u);
+                if (f_mask == nullptr) {
+                    out_deg[u] = static_cast<uint32_t>(re - rs);
+                } else {
+                    uint32_t deg = 0u;
+                    for (uint64_t e = rs; e < re; ++e) {
+                        const uint64_t v64 = rel->csr_col_tgt(e);
+                        if (v64 < n && node_in(static_cast<uint32_t>(v64))) ++deg;
+                    }
+                    out_deg[u] = deg;
+                }
+            }
+        }
+
+        if (active_n == 0u) {
+            for (uint32_t i = 0; i < n; ++i) out[i] = 0.0;
+        } else {
+            const double inv_n = 1.0 / static_cast<double>(active_n);
+            double* r_cur = out;
+            double* r_next = r_buf;
+            for (uint32_t u = 0; u < n; ++u) r_cur[u] = node_in(u) ? inv_n : 0.0;
+
+            const bool use_pull = (rel->has_csc && rel->csc_row_off_len >= n + 1u);
+            const uint32_t eff_dop = vm_effective_dop(ws.state.max_dop, ws.geometry.max_dop);
+            for (uint32_t it = 0; it < iters; ++it) {
+                double dangling = 0.0;
+                for (uint32_t u = 0; u < n; ++u) {
+                    if (node_in(u) && out_deg[u] == 0u) dangling += r_cur[u];
+                }
+                const double base = ((1.0 - damp) + damp * dangling) * inv_n;
+
+                if (use_pull) {
+                    auto pull_range = [&](uint32_t lo, uint32_t hi) noexcept {
+                        for (uint32_t v = lo; v < hi; ++v) {
+                            if (!node_in(v)) { r_next[v] = 0.0; continue; }
+                            double acc = base;
+                            const uint64_t rs = rel->csc_row_off(v);
+                            const uint64_t re = rel->csc_row_off(v + 1u);
+                            for (uint64_t e = rs; e < re; ++e) {
+                                const uint64_t u64 = rel->csc_col_src(e);
+                                if (u64 < n) {
+                                    const uint32_t u = static_cast<uint32_t>(u64);
+                                    if (node_in(u) && out_deg[u] > 0u) {
+                                        acc += damp * (r_cur[u] / static_cast<double>(out_deg[u]));
+                                    }
+                                }
+                            }
+                            r_next[v] = acc;
+                        }
+                    };
+                    if (eff_dop > 1u && n >= 2048u) {
+                        vm_parallel_for_chunks(eff_dop, n, 1024u,
+                            [&](uint32_t, uint32_t lo, uint32_t hi) noexcept { pull_range(lo, hi); });
+                    } else {
+                        pull_range(0u, n);
+                    }
+                } else {
+                    for (uint32_t v = 0; v < n; ++v) r_next[v] = node_in(v) ? base : 0.0;
+                    for (uint32_t u = 0; u < n; ++u) {
+                        if (!node_in(u) || out_deg[u] == 0u || u + 1u >= rel->row_off_len) continue;
+                        const double contrib = damp * (r_cur[u] / static_cast<double>(out_deg[u]));
+                        const uint64_t rs = rel->csr_row_off(u);
+                        const uint64_t re = rel->csr_row_off(u + 1u);
+                        for (uint64_t e = rs; e < re; ++e) {
+                            const uint64_t v64 = rel->csr_col_tgt(e);
+                            if (v64 < n) {
+                                const uint32_t v = static_cast<uint32_t>(v64);
+                                if (node_in(v)) r_next[v] += contrib;
+                            }
+                        }
+                    }
+                }
+                double* tmp_p = r_cur;
+                r_cur = r_next;
+                r_next = tmp_p;
+            }
+            if (r_cur != out && n > 0u) {
+                std::memcpy(out, r_cur, static_cast<size_t>(n) * sizeof(double));
+            }
+        }
+
+        std::memset(vbits, 0, vwords * sizeof(uint64_t));
+        for (uint32_t i = 0; i < n; ++i) vbits[i >> 6] |= (1ULL << (i & 63u));
+        ws.arena.pos = tmp_mark;
+        new (ov) VmVector();
+        ov->elem_tag = kVecTagF64;
+        ov->length = n;
+        ov->f64_data = out;
+        ov->valid_bits = vbits;
+        ws.v_regs[dst] = ov;
+        ws.set_zf(active_n == 0u);
+        ws.state.pc += 1u;
     }
     VM_DISPATCH();
 }

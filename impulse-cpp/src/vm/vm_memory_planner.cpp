@@ -611,7 +611,7 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     const auto* rel = lookup_rel(imm_lo);
                     bool known = false;
                     uint64_t c = (rel != nullptr) ? lookup_dom_card(rel->src_domain_id, &known) : max_dom_card;
-                    if (subop == 0u || subop == 1u || subop == 4u) {
+                    if (subop == 0u || subop == 1u || subop == 4u || (subop >= 5u && subop <= 8u)) {
                         mark_v_card(dst, c, known, changed);
                         set_flag(v_scratch[dst], true, changed);
                     } else if (subop == 2u) {
@@ -1140,6 +1140,14 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 case Opcode::OP_GRAPH_KERNEL: {
                     const auto* rel = lookup_rel(imm_lo);
                     uint64_t c = (rel != nullptr) ? lookup_dom_card(rel->src_domain_id, nullptr) : max_dom_card;
+                    if (subop >= 5u && subop <= 8u) {
+                        if (!v_slot_bound_for(c, 0u, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        // Fixed O(V) scratch: bfs_levels/parent (8.25*V), sssp_delta (8*V), pagerank_pull (12*V)
+                        size_t p0_tmp = 0u;
+                        if (!safe_mul(static_cast<size_t>(c) + 64u, 24u, &p0_tmp)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        inst_non_rewound_tmp = p0_tmp;
+                        break;
+                    }
                     if (subop == 0u || subop == 1u || subop == 4u) {
                         if (!v_slot_bound_for(c, 0u, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     } else if (subop == 2u) {
