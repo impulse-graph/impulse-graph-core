@@ -37,17 +37,16 @@ VM_OP_CASE(WALK_MORSEL) {
         if (!fe->materialize_1bit(ws.arena, &s_excl, &s_excl_len)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
     }
 
-    if (!is_coo && !is_rev && !f_src->multi_lane) {
-        const uint32_t* src_ids = nullptr; uint32_t src_len = 0u;
-        if (!f_src->materialize_1bit(ws.arena, &src_ids, &src_len)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-        VmMorselFwdCsr fwd_csr{rel, src_ids, src_len, s_excl, s_excl_len};
-        p3_run_morsel_block(ws, *snap, words, word_count, hdr_pc, end_pc, out_dom, false, nullptr, 0u, steps, max_steps, &fwd_csr);
-        VM_DISPATCH();
-    }
+    // Stream ALL walk modes (Fwd CSR, Rev CSC, COO Fwd/Rev, 1-bit & multi-lane)
+    // in bounded O(morsel_max) chunks — zero O(E) VmMorselItem[] materialization!
+    VmMorselWalkStream stream{};
+    stream.rel = rel;
+    stream.multi_lane = f_src->multi_lane;
+    stream.s_excl = s_excl;
+    stream.s_excl_len = s_excl_len;
 
-    VmMorselItem* items = nullptr;
-    uint32_t item_cnt = 0u;
     if (is_coo) {
+        stream.mode = is_rev ? VmMorselWalkMode::kCooRev : VmMorselWalkMode::kCooFwd;
         uint64_t in_card = (in_dom < snap->domain_count) ? snap->domain_cards[in_dom] : 0ULL;
         const uint32_t n_in = static_cast<uint32_t>(in_card);
         uint64_t* src_lanes = (n_in > 0u) ? ws.arena.alloc_array<uint64_t>(n_in, 8) : nullptr;
@@ -65,111 +64,22 @@ VM_OP_CASE(WALK_MORSEL) {
                 if (src_ids[i] < n_in) src_lanes[src_ids[i]] = 1ULL;
             }
         }
-        const uint32_t m = rel->coo_edge_count;
-        size_t cap = 0u;
-        for (uint32_t i = 0; i < m; ++i) {
-            uint64_t key = is_rev ? rel->coo_tgt(i) : rel->coo_src(i);
-            if (key < n_in && src_lanes[key] != 0ULL) ++cap;
-        }
-        if (cap > 0u) {
-            items = ws.arena.alloc_array<VmMorselItem>(cap, 8);
-            if (!items) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-            for (uint32_t i = 0; i < m; ++i) {
-                uint64_t u = rel->coo_src(i);
-                uint64_t v = rel->coo_tgt(i);
-                uint64_t eid = rel->coo_edge_id(i);
-                if (!is_rev) {
-                    uint64_t lm = (u < n_in) ? src_lanes[u] : 0ULL;
-                    if (lm != 0ULL && !p3_sorted_contains(s_excl, s_excl_len, static_cast<uint32_t>(v))) {
-                        items[item_cnt++] = {u, v, eid, lm};
-                    }
-                } else {
-                    uint64_t lm = (v < n_in) ? src_lanes[v] : 0ULL;
-                    if (lm != 0ULL && !p3_sorted_contains(s_excl, s_excl_len, static_cast<uint32_t>(u))) {
-                        items[item_cnt++] = {u, v, eid, lm};
-                    }
-                }
-            }
-        }
-    } else if (!is_rev) {
-        // Multi-lane CSR forward morsel
-        size_t cap = 0u;
-        for (uint32_t k = 0; k < f_src->ml_count; ++k) {
-            if (f_src->ml_masks[k] == 0ULL) continue;
-            uint32_t u = static_cast<uint32_t>(f_src->ml_nodes[k]);
-            if (u + 1u < rel->row_off_len) cap += (rel->csr_row_off(u + 1u) - rel->csr_row_off(u));
-        }
-        if (cap > 0u) {
-            items = ws.arena.alloc_array<VmMorselItem>(cap, 8);
-            if (!items) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-            for (uint32_t k = 0; k < f_src->ml_count; ++k) {
-                uint64_t lm = f_src->ml_masks[k];
-                if (lm == 0ULL) continue;
-                uint32_t u = static_cast<uint32_t>(f_src->ml_nodes[k]);
-                if (u + 1u < rel->row_off_len) {
-                    uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
-                    for (uint32_t e = e0; e < e1; ++e) {
-                        uint64_t v = rel->csr_col_tgt(e);
-                        if (!p3_sorted_contains(s_excl, s_excl_len, static_cast<uint32_t>(v))) {
-                            items[item_cnt++] = {u, v, e, lm};
-                        }
-                    }
-                }
-            }
-        }
+        stream.coo_src_lanes = src_lanes;
+        stream.coo_n_in = n_in;
     } else {
+        stream.mode = is_rev ? VmMorselWalkMode::kRevCsc : VmMorselWalkMode::kFwdCsr;
         if (f_src->multi_lane) {
-            size_t cap = 0u;
-            for (uint32_t k = 0; k < f_src->ml_count; ++k) {
-                if (f_src->ml_masks[k] == 0ULL) continue;
-                uint32_t v = static_cast<uint32_t>(f_src->ml_nodes[k]);
-                if (rel->csc_row_off_len > 0u && v < rel->csc_row_off_len - 1u) cap += (rel->csc_row_off(v + 1u) - rel->csc_row_off(v));
-            }
-            if (cap > 0u) {
-                items = ws.arena.alloc_array<VmMorselItem>(cap, 8);
-                if (!items) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-                for (uint32_t k = 0; k < f_src->ml_count; ++k) {
-                    uint64_t lm = f_src->ml_masks[k];
-                    if (lm == 0ULL) continue;
-                    uint32_t v = static_cast<uint32_t>(f_src->ml_nodes[k]);
-                    if (rel->csc_row_off_len > 0u && v < rel->csc_row_off_len - 1u) {
-                        uint32_t e0 = rel->csc_row_off(v), e1 = rel->csc_row_off(v + 1u);
-                        for (uint32_t p = e0; p < e1; ++p) {
-                            uint64_t u = rel->csc_col_src(p);
-                            if (!p3_sorted_contains(s_excl, s_excl_len, static_cast<uint32_t>(u))) {
-                                items[item_cnt++] = {u, v, rel->csc_edge_id(p), lm};
-                            }
-                        }
-                    }
-                }
-            }
+            stream.ml_nodes = f_src->ml_nodes;
+            stream.ml_masks = f_src->ml_masks;
+            stream.ml_count = f_src->ml_count;
         } else {
             const uint32_t* src_ids = nullptr; uint32_t src_len = 0u;
             if (!f_src->materialize_1bit(ws.arena, &src_ids, &src_len)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-            size_t cap = 0u;
-            for (uint32_t i = 0; i < src_len; ++i) {
-                uint32_t v = src_ids[i];
-                if (rel->csc_row_off_len > 0u && v < rel->csc_row_off_len - 1u) cap += (rel->csc_row_off(v + 1u) - rel->csc_row_off(v));
-            }
-            if (cap > 0u) {
-                items = ws.arena.alloc_array<VmMorselItem>(cap, 8);
-                if (!items) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-                for (uint32_t i = 0; i < src_len; ++i) {
-                    uint32_t v = src_ids[i];
-                    if (rel->csc_row_off_len > 0u && v < rel->csc_row_off_len - 1u) {
-                        uint32_t e0 = rel->csc_row_off(v), e1 = rel->csc_row_off(v + 1u);
-                        for (uint32_t p = e0; p < e1; ++p) {
-                            uint64_t u = rel->csc_col_src(p);
-                            if (!p3_sorted_contains(s_excl, s_excl_len, static_cast<uint32_t>(u))) {
-                                items[item_cnt++] = {u, v, rel->csc_edge_id(p), 1ULL};
-                            }
-                        }
-                    }
-                }
-            }
+            stream.src_ids = src_ids;
+            stream.src_len = src_len;
         }
     }
 
-    p3_run_morsel_block(ws, *snap, words, word_count, hdr_pc, end_pc, out_dom, false, items, item_cnt, steps, max_steps);
+    p3_run_morsel_block(ws, *snap, words, word_count, hdr_pc, end_pc, out_dom, false, nullptr, 0u, steps, max_steps, &stream);
     VM_DISPATCH();
 }

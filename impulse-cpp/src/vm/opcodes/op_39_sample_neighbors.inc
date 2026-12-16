@@ -34,10 +34,12 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
         uint32_t* out_buf = (cap > 0u) ? ws.arena.alloc_array<uint32_t>(cap, 8) : nullptr;
         if (cap > 0u && !out_buf) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
-        // Lazy-allocate Floyd open-addressing hash table only if some node has deg > k
+        // Lazy-allocate epoch-stamped Floyd open-addressing hash table (zero per-vertex memset!)
         size_t ht_cap = 1u;
         while (ht_cap < static_cast<size_t>(k) * 2u) ht_cap <<= 1;
-        uint32_t* ht = nullptr;
+        uint32_t* ht_val = nullptr;
+        uint32_t* ht_epoch = nullptr;
+        uint32_t cur_epoch = 0u;
         const size_t ht_mask = ht_cap - 1u;
 
         uint32_t cnt = 0u;
@@ -49,26 +51,32 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
             if (deg <= k) {
                 for (uint32_t e = lo; e < hi; ++e) out_buf[cnt++] = static_cast<uint32_t>(rel->csr_col_tgt(e));
             } else {
-                if (!ht) {
-                    ht = ws.arena.alloc_array<uint32_t>(ht_cap, 8);
-                    if (!ht) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+                if (!ht_val) {
+                    ht_val = ws.arena.alloc_array<uint32_t>(ht_cap, 8);
+                    ht_epoch = ws.arena.alloc_array<uint32_t>(ht_cap, 8);
+                    if (!ht_val || !ht_epoch) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+                    std::memset(ht_epoch, 0, ht_cap * sizeof(uint32_t));
                 }
-                std::memset(ht, 0xFF, ht_cap * sizeof(uint32_t));
+                if (++cur_epoch == 0u) {
+                    std::memset(ht_epoch, 0, ht_cap * sizeof(uint32_t));
+                    cur_epoch = 1u;
+                }
                 for (uint32_t t = deg - k; t < deg; ++t) {
                     uint64_t r = p3_splitmix_sample(seed, static_cast<uint64_t>(u), static_cast<uint64_t>(t));
                     uint32_t p = static_cast<uint32_t>(r % (static_cast<uint64_t>(t) + 1ULL));
                     // Probe hash table for p
                     size_t slot = (static_cast<size_t>(p) * 2654435761u) & ht_mask;
                     bool found = false;
-                    while (ht[slot] != UINT32_MAX) {
-                        if (ht[slot] == p) { found = true; break; }
+                    while (ht_epoch[slot] == cur_epoch) {
+                        if (ht_val[slot] == p) { found = true; break; }
                         slot = (slot + 1u) & ht_mask;
                     }
                     uint32_t pick = found ? t : p;
                     // Insert pick
                     size_t islot = (static_cast<size_t>(pick) * 2654435761u) & ht_mask;
-                    while (ht[islot] != UINT32_MAX && ht[islot] != pick) islot = (islot + 1u) & ht_mask;
-                    ht[islot] = pick;
+                    while (ht_epoch[islot] == cur_epoch && ht_val[islot] != pick) islot = (islot + 1u) & ht_mask;
+                    ht_epoch[islot] = cur_epoch;
+                    ht_val[islot] = pick;
                     out_buf[cnt++] = static_cast<uint32_t>(rel->csr_col_tgt(lo + pick));
                 }
             }

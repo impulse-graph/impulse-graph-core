@@ -717,6 +717,39 @@ impulse_status_t impulse_writer_finalize(impulse_writer_t* writer) {
         if (coo_src_bytes > 0 || coo_tgt_bytes > 0) sec_feats |= IMPULSE_SECTION_FEAT_HAS_COO;
         if (coo_edge_id_bytes > 0) sec_feats |= IMPULSE_SECTION_FEAT_COO_EXPLICIT_EDGE_IDS;
         if (csc_edge_id_bytes > 0) sec_feats |= IMPULSE_SECTION_FEAT_CSC_EDGE_IDS;
+        // Auto-detect CSR_SORTED (strictly ascending unique targets per row) and NO_SELF_LOOPS
+        // in a single O(V + E) pass over raw CSR buffers (zero extra RAM).
+        if (!rel.row_offsets.empty() && (rel.encoding_id == 0u || rel.encoding_id == 1u)) {
+            const size_t eidx_w = (rel.edge_index_width == 8u) ? 8u : 4u;
+            const size_t nid_w = (rel.node_id_width == 2u || rel.node_id_width == 8u) ? rel.node_id_width : 4u;
+            if (rel.row_offsets.size() >= (static_cast<size_t>(rel.node_count) + 1u) * eidx_w &&
+                rel.col_indices.size() >= static_cast<size_t>(rel.edge_count) * nid_w) {
+                auto rd_off = [&](uint64_t idx) noexcept -> uint64_t {
+                    if (eidx_w == 8u) { uint64_t v = 0; std::memcpy(&v, rel.row_offsets.data() + idx * 8u, 8u); return v; }
+                    uint32_t v = 0; std::memcpy(&v, rel.row_offsets.data() + idx * 4u, 4u); return v;
+                };
+                auto rd_tgt = [&](uint64_t idx) noexcept -> uint64_t {
+                    if (nid_w == 2u) { uint16_t v = 0; std::memcpy(&v, rel.col_indices.data() + idx * 2u, 2u); return v; }
+                    if (nid_w == 8u) { uint64_t v = 0; std::memcpy(&v, rel.col_indices.data() + idx * 8u, 8u); return v; }
+                    uint32_t v = 0; std::memcpy(&v, rel.col_indices.data() + idx * 4u, 4u); return v;
+                };
+                bool sorted_unique = true;
+                bool no_self = true;
+                const bool same_dom = (rel.src_domain_id == rel.tgt_domain_id);
+                for (uint64_t u = 0; u < rel.node_count && (sorted_unique || no_self); ++u) {
+                    const uint64_t e0 = rd_off(u);
+                    const uint64_t e1 = rd_off(u + 1u);
+                    if (e0 > e1 || e1 > rel.edge_count) { sorted_unique = false; no_self = false; break; }
+                    for (uint64_t e = e0; e < e1; ++e) {
+                        const uint64_t v = rd_tgt(e);
+                        if (same_dom && v == u) no_self = false;
+                        if (e > e0 && v <= rd_tgt(e - 1u)) sorted_unique = false;
+                    }
+                }
+                if (sorted_unique) sec_feats |= IMPULSE_SECTION_FEAT_CSR_SORTED;
+                if (no_self) sec_feats |= IMPULSE_SECTION_FEAT_NO_SELF_LOOPS;
+            }
+        }
         entry.section_features = sec_feats;
         entry.csr_row_off_offset = csr_row_off_offset;
         entry.csr_row_off_bytes = csr_row_off_bytes;
