@@ -13,6 +13,7 @@
 /* 1. Header purity: include every public C header in strict C11 mode. */
 #include "impulse_graph.h"
 #include "impulse_vm.h"
+#include "impulse_sidecar.h"
 #include "impulse_index.h"
 #include "impulse_format_v0_9.h"
 #include "impulse_format_v0_10.h"

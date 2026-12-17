@@ -63,6 +63,18 @@ pub enum Commands {
         /// Report IMP_VM_BRANCH_TAG coverage count and bitmap after execution
         #[arg(long)]
         branch_cov: bool,
+
+        /// Bind external sidecar file as query param: <param_id>=<path>[:<dtype>[:<domain_id>]] (.npy auto-detected)
+        #[arg(long = "param-file", value_name = "SPEC")]
+        param_files: Vec<String>,
+
+        /// Export collected output vector slot to file: <slot>=<path>[:<f32|f64|i64|u64|bitset>] (.npy auto-detected)
+        #[arg(long = "export-vec", value_name = "SPEC")]
+        export_vecs: Vec<String>,
+
+        /// Export frontier register (0..15) to file: <f_reg>=<path>[:<bitset|u32|u64>] (.npy auto-detected)
+        #[arg(long = "export-frontier", value_name = "SPEC")]
+        export_frontiers: Vec<String>,
     },
 
     /// Compile DSL source script (.impscm, .impk, .implog) into .impas assembly text or .impb bytecode (Code Only)

@@ -69,6 +69,51 @@ VM_OP_CASE(LOAD_PARAM) {
                 } else {
                     p1_load_frontier_ids(ws, snap, dst, hi, e->f_ids, e->f_len, (flags & FLAG_ACCUM) != 0u);
                 }
+            } else if (e->kind == ParamKind::FrontierBitset) {
+                if (e->dom_id != hi) {
+                    ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+                } else {
+                    uint64_t dom_card = 0;
+                    impulse_vm_status_t st = vm_lookup_domain_card(snap, hi, &dom_card);
+                    if (st != IMPULSE_VM_OK) {
+                        ws.status = st;
+                        break;
+                    }
+                    if (static_cast<uint64_t>(e->f_len) != dom_card) {
+                        ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                        break;
+                    }
+                    const uint32_t nw = (e->f_len > 0u) ? static_cast<uint32_t>((static_cast<size_t>(e->f_len) + 63u) >> 6) : 0u;
+                    if ((flags & FLAG_ACCUM) != 0u && ws.is_f_init(dst)) {
+                        // Accumulate (union) into existing frontier in dst
+                        uint64_t* merged = (nw > 0u) ? ws.arena.alloc_array<uint64_t>(nw, 64) : nullptr;
+                        if (nw > 0u && !merged) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
+                        if (nw > 0u) std::memcpy(merged, e->f_ids, static_cast<size_t>(nw) * sizeof(uint64_t));
+                        const uint32_t* existing_ids = nullptr; uint32_t existing_cnt = 0u;
+                        if (!ws.f_regs[dst].materialize_1bit(ws.arena, &existing_ids, &existing_cnt)) {
+                            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break;
+                        }
+                        for (uint32_t i = 0; i < existing_cnt; ++i) {
+                            uint32_t u = existing_ids[i];
+                            if (u < dom_card) merged[u >> 6] |= (1ULL << (u & 63u));
+                        }
+                        if (!ws.f_regs[dst].init_from_dense_bitset(
+                                ws.arena, hi, dom_card, merged, nw, true, ws.geometry)) {
+                            ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                            break;
+                        }
+                    } else {
+                        if (!ws.f_regs[dst].init_from_dense_bitset(
+                                ws.arena, hi, dom_card, e->f_ids, nw,
+                                e->scalar_valid, ws.geometry)) {
+                            ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                            break;
+                        }
+                    }
+                    ws.set_f_init(dst, true);
+                    ws.set_zf(ws.f_regs[dst].is_empty());
+                    ws.state.pc += 1u;
+                }
             } else if (e->kind == ParamKind::MultiLane) {
                 if (e->dom_id != hi) {
                     ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH;

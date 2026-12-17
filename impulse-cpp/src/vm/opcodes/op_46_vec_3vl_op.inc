@@ -21,7 +21,7 @@ VM_OP_CASE(VEC_3VL_OP) {
         if (subop == 11u) {
             for (uint32_t i = 0; i < n; ++i) {
                 if (!p4_lane_active(mask, i)) continue;
-                if (va->is_valid_at(i) && !std::isfinite(va->f64_data[i])) {
+                if (va->is_valid_at(i) && !std::isfinite(va->read_f64_at(i))) {
                     ws.status = IMPULSE_VM_ERR_ASSERTION_FAILED; VM_DISPATCH();
                 }
             }
@@ -38,7 +38,7 @@ VM_OP_CASE(VEC_3VL_OP) {
             if (!p4_lane_active(mask, i)) continue;
             bool res = false;
             if (va->is_valid_at(i)) {
-                double x = va->f64_data[i];
+                double x = va->read_f64_at(i);
                 if (subop == 8u) res = std::isnan(x);
                 else if (subop == 9u) res = std::isinf(x);
                 else if (subop == 10u) res = std::isfinite(x);

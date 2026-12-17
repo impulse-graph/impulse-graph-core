@@ -94,6 +94,7 @@ ext_modules = [
             f"{rel_src_prefix}/impulse_simd.cpp",
             f"{rel_src_prefix}/impulse_test_control.cpp",
             f"{rel_src_prefix}/impulse_statement_c_api.cpp",
+            f"{rel_src_prefix}/impulse_sidecar.cpp",
             f"{rel_src_prefix}/vm/vm_bytecode_emitter.cpp",
             f"{rel_src_prefix}/vm/vm_impscm_compiler.cpp",
             f"{rel_src_prefix}/vm/vm_ictx_v2.cpp",

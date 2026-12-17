@@ -184,7 +184,7 @@ inline bool p3_eval_edge_pred(const VmVector& col, uint32_t e, uint8_t cmp_op,
     if (cmp_op == 7u) return !col.is_valid_at(e);
     if (!rhs_valid || !col.is_valid_at(e)) return false;
     if (col.elem_tag == kVecTagF64) {
-        double lv = col.f64_data[e];
+        double lv = col.read_f64_at(e);
         double rv = (rhs_ty == static_cast<uint8_t>(ScalarType::SCALAR_I64))
             ? static_cast<double>(static_cast<int64_t>(rhs_bits))
             : (rhs_ty == static_cast<uint8_t>(ScalarType::SCALAR_U64))
@@ -505,7 +505,11 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 if (need_vf64_accum[d]) {
                     acc_vf64_valid[d] = ws.arena.alloc_array<uint8_t>(vd->length, 8);
                     if (!acc_vf64_valid[d]) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; return; }
-                    std::memcpy(acc_vf64[d], vd->f64_data, static_cast<size_t>(vd->length) * sizeof(double));
+                    if (vd->f64_data != nullptr) {
+                        std::memcpy(acc_vf64[d], vd->f64_data, static_cast<size_t>(vd->length) * sizeof(double));
+                    } else {
+                        for (uint32_t i = 0; i < vd->length; ++i) acc_vf64[d][i] = vd->read_f64_at(i);
+                    }
                     for (uint32_t i = 0; i < vd->length; ++i) acc_vf64_valid[d][i] = vd->is_valid_at(i) ? 1u : 0u;
                 } else if (need_vf64_zero[d]) {
                     std::memset(acc_vf64[d], 0, static_cast<size_t>(vd->length) * sizeof(double));
@@ -911,7 +915,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                     }
                     if (!col) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break; }
                     // Fast path: unmasked, all-valid u64 index vector (M0/M1/M2) into f64 column
-                    if (!use_sparse_mask && col->elem_tag == kVecTagF64 && idx_vec->valid_bits == nullptr) {
+                    if (!use_sparse_mask && col->elem_tag == kVecTagF64 && col->f64_data != nullptr && idx_vec->valid_bits == nullptr) {
                         size_t vwords = (static_cast<size_t>(len) + 63u) >> 6;
                         if (vwords == 0u) vwords = 1u;
                         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
@@ -988,7 +992,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                             if (!idx_vec->is_valid_at(i)) return;
                             uint32_t id = static_cast<uint32_t>(idx_vec->i64_data[i]);
                             if (col->is_valid_at(id)) {
-                                ov->f64_data[i] = col->f64_data[id];
+                                ov->f64_data[i] = col->read_f64_at(id);
                                 vbits[i >> 6] |= (1ULL << (i & 63u));
                             }
                         });
@@ -1044,12 +1048,12 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         bool r_sc_ok = scalar && ws.is_r_valid(s2) && !std::isnan(r_sc);
                         for_each_lane([&](uint32_t i) {
                             if (i < lhs->length && lhs->is_valid_at(i)) {
-                                ov->f64_data[i] = lhs->f64_data[i];
+                                ov->f64_data[i] = lhs->read_f64_at(i);
                                 vbits[i >> 6] |= (1ULL << (i & 63u));
                             } else if (scalar) {
                                 if (r_sc_ok) { ov->f64_data[i] = r_sc; vbits[i >> 6] |= (1ULL << (i & 63u)); }
                             } else if (rv && rv->elem_tag == kVecTagF64 && i < rv->length && rv->is_valid_at(i)) {
-                                ov->f64_data[i] = rv->f64_data[i];
+                                ov->f64_data[i] = rv->read_f64_at(i);
                                 vbits[i >> 6] |= (1ULL << (i & 63u));
                             }
                         });
@@ -1090,7 +1094,8 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                     bool r_sc_ok = scalar && ws.is_r_valid(s2) && !std::isnan(r_sc);
                     if (!use_sparse_mask && lhs->length >= len &&
                         (subop <= 3u || subop == 8u || subop == 9u || subop == 10u) &&
-                        (subop >= 8u || scalar || (rv && rv->elem_tag == kVecTagF64 && rv->length >= len))) {
+                        lhs->f64_data != nullptr &&
+                        (subop >= 8u || scalar || (rv && rv->elem_tag == kVecTagF64 && rv->f64_data != nullptr && rv->length >= len))) {
                         if (subop >= 8u) {
                             simd::f64_arith_unary_valid(subop, lhs->f64_data, lhs->valid_bits, out, vbits, len);
                         } else if (scalar) {
@@ -1106,7 +1111,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         std::memset(vbits, 0, vwords * sizeof(uint64_t));
                         for_each_lane([&](uint32_t i) {
                             if (i >= lhs->length || !lhs->is_valid_at(i)) return;
-                            double x = lhs->f64_data[i];
+                            double x = lhs->read_f64_at(i);
                             double r = std::numeric_limits<double>::quiet_NaN();
                             if (subop == 8u) r = -x;
                             else if (subop == 9u) r = std::fabs(x);
@@ -1114,7 +1119,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                             else {
                                 bool has_y = scalar ? r_sc_ok : (rv && rv->elem_tag == kVecTagF64 && i < rv->length && rv->is_valid_at(i));
                                 if (!has_y) return;
-                                double y = scalar ? r_sc : rv->f64_data[i];
+                                double y = scalar ? r_sc : rv->read_f64_at(i);
                                 if (subop == 0u) r = x + y;
                                 else if (subop == 1u) r = x - y;
                                 else if (subop == 2u) r = x * y;
@@ -1185,7 +1190,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                             if (i >= lhs->length || !lhs->is_valid_at(i)) return;
                             bool has_y = scalar ? r_sc_ok : (rv && rv->elem_tag == kVecTagF64 && i < rv->length && rv->is_valid_at(i));
                             if (!has_y) return;
-                            double x = lhs->f64_data[i];
+                            double x = lhs->read_f64_at(i);
                             double y = scalar ? r_sc : rv->f64_data[i];
                             if (std::isnan(x) || std::isnan(y)) return;
                             bool res = false;

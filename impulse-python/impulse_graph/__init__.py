@@ -1387,7 +1387,9 @@ class CompiledProgram:
                 raise KeyError(f"Missing required query parameter '{name}'")
 
             pid = pm["param_id"]
-            if val is None:
+            if Sidecar is not None and isinstance(val, Sidecar):
+                bindings.append({"param_id": pid, "sidecar": val})
+            elif val is None:
                 bindings.append({"param_id": pid, "kind": 0})
             elif pm["is_decimal"]:
                 if isinstance(val, Decimal64):
@@ -1418,6 +1420,11 @@ class CompiledProgram:
                         "ids": [int(x) for x in val],
                     }
                 )
+            elif str(pm.get("type", "")).startswith("VEC_") or hasattr(val, "__array__"):
+                b_dict = {"param_id": pid, "array": val}
+                if "domain_id" in pm and pm["domain_id"] is not None:
+                    b_dict["domain_id"] = pm["domain_id"]
+                bindings.append(b_dict)
             else:
                 bindings.append({"param_id": pid, "kind": 1, "scalar_i64": int(val)})
 
@@ -1486,6 +1493,9 @@ try:
 except Exception:
     __version__ = "0.11.0"
 
+Sidecar = getattr(_impulse_native, "Sidecar", None)
+CompositeBuilder = getattr(_impulse_native, "CompositeBuilder", None)
+
 __all__ = [
     "ATTR_TYPE_BOOL",
     "ATTR_TYPE_DECIMAL64",
@@ -1499,6 +1509,7 @@ __all__ = [
     "CompiledProgram",
     "compile_impscm",
     "compile_cypher",
+    "Sidecar",
     "Snapshot",
     "DomainView",
     "Writer",

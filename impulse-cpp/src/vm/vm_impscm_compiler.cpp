@@ -312,6 +312,9 @@ struct TypedVal {
     bool is_null_lit = false;
     bool is_spilled = false;
     uint8_t spill_slot = 0;
+    bool is_lazy_param = false;
+    uint16_t lazy_param_id = 0;
+    uint16_t lazy_param_tag = 0;
 
     static TypedVal scalar(ValBank bank, uint8_t reg) noexcept {
         return {bank, reg, 0xFFFFu, 0, 0, false, 0, false, false, false};
@@ -353,6 +356,13 @@ struct TypedVal {
     }
     static TypedVal vec_decimal(uint8_t reg, uint16_t dom_id, uint16_t precision, uint8_t scale) noexcept {
         return {ValBank::VecDecimal, reg, dom_id, precision, scale, false, 0, false, false, false};
+    }
+    static TypedVal lazy_vec_param(ValBank bank, uint16_t dom_id, uint16_t pid, uint16_t vtag) noexcept {
+        TypedVal tv = vec(bank, 0xFFu, dom_id);
+        tv.is_lazy_param = true;
+        tv.lazy_param_id = pid;
+        tv.lazy_param_tag = vtag;
+        return tv;
     }
 
     OutputColumnMeta to_output_meta(const std::string& name, const std::string& collect_kind) const {
@@ -3550,6 +3560,15 @@ struct CompilerCtx {
                 throw std::runtime_error("UNBOUND_SYMBOL: '" + e->text + "'");
             }
             TypedVal& v = it->second;
+            if (v.is_lazy_param) {
+                const uint8_t vreg = alloc_v();
+                b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, vreg, 0, 0, 0,
+                           v.lazy_param_id, v.lazy_param_tag);
+                TypedVal loaded = v;
+                loaded.reg = vreg;
+                loaded.is_lazy_param = false;
+                return loaded;
+            }
             if (v.is_spilled) {
                 const uint8_t slot = v.spill_slot;
                 const uint8_t sub = (v.bank == ValBank::Frontier) ? 1u
@@ -3863,6 +3882,7 @@ struct CompilerCtx {
             SExprPtr rhs_expr;
             std::string edge_attr_name;
             bool has_edge_attr = false;
+            SExprPtr weight_vec_expr;
             SExprPtr mask_expr;
             SExprPtr accum_expr;
             bool is_fixpoint = false;
@@ -3898,6 +3918,14 @@ struct CompilerCtx {
                         }
                         edge_attr_name = e->elems[++i]->text;
                         has_edge_attr = true;
+                    } else if (kw == ":weight-vec") {
+                        if (i + 1u >= e->elems.size()) {
+                            throw std::runtime_error("PARSE_ERROR: spmv :weight-vec requires vector expression");
+                        }
+                        if (weight_vec_expr) {
+                            throw std::runtime_error("PARSE_ERROR: duplicate spmv :weight-vec");
+                        }
+                        weight_vec_expr = e->elems[++i];
                     } else if (kw == ":mask") {
                         if (i + 1u >= e->elems.size()) {
                             throw std::runtime_error("PARSE_ERROR: spmv :mask requires frontier argument");
@@ -3980,8 +4008,11 @@ struct CompilerCtx {
             if (accum_expr && sub >= subop::kSPMV_FWD_FIRST_SRC) {
                 throw std::runtime_error("PARSE_ERROR: spmv :accum is forbidden on :first-src, :argmin-plus, :fixpoint, and :dag");
             }
-            if (has_edge_attr && sub == subop::kSPMV_FWD_FIRST_SRC) {
-                throw std::runtime_error("PARSE_ERROR: spmv :first-src forbids :edge-attr");
+            if (has_edge_attr && weight_vec_expr) {
+                throw std::runtime_error("PARSE_ERROR: spmv :edge-attr and :weight-vec are mutually exclusive");
+            }
+            if ((has_edge_attr || weight_vec_expr) && sub == subop::kSPMV_FWD_FIRST_SRC) {
+                throw std::runtime_error("PARSE_ERROR: spmv :first-src forbids :edge-attr / :weight-vec");
             }
 
             RelInfo rel = resolve_rel(rel_name);
@@ -4011,6 +4042,15 @@ struct CompilerCtx {
             }
 
             PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            if (weight_vec_expr) {
+                TypedVal wv = eval_expr(weight_vec_expr);
+                if (!is_vec_bank(wv.bank) || wv.bank == ValBank::VecDecimal ||
+                    (!is_float_bank(wv.bank) && !is_int_bank(wv.bank))) {
+                    throw std::runtime_error("TYPE_MISMATCH: spmv :weight-vec expects numeric non-decimal vector");
+                }
+                pin_v(wv);
+                attr_id = static_cast<uint16_t>(0xFFE0u | (wv.reg & 0xFu));
+            }
             TypedVal src_f = eval_expr(src_f_expr);
             if (src_f.bank != ValBank::Frontier) {
                 throw std::runtime_error("TYPE_MISMATCH: spmv expects 1-bit FRONTIER");
@@ -5095,6 +5135,12 @@ uint32_t read_rv_masks(uint64_t w) noexcept {
                 if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
                 else v_mask |= static_cast<uint16_t>(1u << s2);
             }
+            {
+                const uint16_t spmv_attr = IMP_IMM16_HI(w);
+                if (spmv_attr >= 0xFFE0u && spmv_attr <= 0xFFEFu) {
+                    v_mask |= static_cast<uint16_t>(1u << (spmv_attr & 0xFu));
+                }
+            }
             break;
         case Opcode::OP_GATHER_NODE_ATTR:
             if (subop == subop::kGATHER_NODE_ATTR_VEC) {
@@ -5413,6 +5459,13 @@ uint64_t rewrite_src_operands(
         case Opcode::OP_SPMV:
             if (subop != subop::kSPMV_FWD_FIRST_SRC) {
                 w = replace_s2(w, scalar_rhs ? map_r(s2) : map_v(s2));
+            }
+            {
+                const uint16_t spmv_attr = IMP_IMM16_HI(w);
+                if (spmv_attr >= 0xFFE0u && spmv_attr <= 0xFFEFu) {
+                    const uint16_t mapped_attr = static_cast<uint16_t>(0xFFE0u | (map_v(static_cast<uint8_t>(spmv_attr & 0xFu)) & 0xFu));
+                    w = (w & 0x0000FFFFFFFFFFFFULL) | (static_cast<uint64_t>(mapped_attr) << 48);
+                }
             }
             return w;
         case Opcode::OP_GATHER_NODE_ATTR:
@@ -5994,6 +6047,12 @@ bool mark_insn_reads(
             if (subop != subop::kSPMV_FWD_FIRST_SRC) {
                 if (scalar_rhs) r_mask |= static_cast<uint16_t>(1u << s2);
                 else v_mask |= static_cast<uint16_t>(1u << s2);
+            }
+            {
+                const uint16_t spmv_attr = IMP_IMM16_HI(w);
+                if (spmv_attr >= 0xFFE0u && spmv_attr <= 0xFFEFu) {
+                    v_mask |= static_cast<uint16_t>(1u << (spmv_attr & 0xFu));
+                }
             }
             if (masked) f_mask |= static_cast<uint16_t>(1u << s3);
             return true;
@@ -6674,6 +6733,59 @@ ImpScmCompileResult ImpScmCompiler::compile_with_flags(
                                static_cast<uint16_t>(pid), dom);
                 ctx.env[pname] = TypedVal::frontier(f, dom);
                 ctx.param_schema.push_back({pname, pid, "FRONTIER", false, 0, 0, dom});
+            } else if (ty->kind == SExprKind::List &&
+                       (ty->elems.size() == 2 || ty->elems.size() == 3) &&
+                       ty->elems[0]->kind == SExprKind::Symbol && ty->elems[0]->text == "vec") {
+                // Accept (vec f32), (vec f32 "Domain"), or (vec "Domain" f32)
+                std::string elem_sym;
+                uint16_t dom = 0xFFFFu;
+                if (ty->elems.size() == 2) {
+                    if (ty->elems[1]->kind != SExprKind::Symbol) {
+                        throw std::runtime_error("PARSE_ERROR: malformed (vec elem_type [\"Domain\"])");
+                    }
+                    elem_sym = ty->elems[1]->text;
+                } else {
+                    if (ty->elems[1]->kind == SExprKind::Symbol && ty->elems[2]->kind == SExprKind::String) {
+                        elem_sym = ty->elems[1]->text;
+                        dom = ctx.resolve_domain(ty->elems[2]->text);
+                    } else if (ty->elems[1]->kind == SExprKind::String && ty->elems[2]->kind == SExprKind::Symbol) {
+                        dom = ctx.resolve_domain(ty->elems[1]->text);
+                        elem_sym = ty->elems[2]->text;
+                    } else {
+                        throw std::runtime_error("PARSE_ERROR: malformed (vec elem_type \"Domain\")");
+                    }
+                }
+                ValBank vb = ValBank::VecF64;
+                uint16_t vtag = 3u; // F64
+                std::string ptype = "VEC<F64>";
+                if (elem_sym == "f32" || elem_sym == "f64") {
+                    vb = ValBank::VecF64;
+                    vtag = 3u;
+                    ptype = (elem_sym == "f32") ? "VEC<F32>" : "VEC<F64>";
+                } else if (elem_sym == "i64" || elem_sym == "i32") {
+                    vb = ValBank::VecI64;
+                    vtag = 1u;
+                    ptype = "VEC<I64>";
+                } else if (elem_sym == "u64" || elem_sym == "u32") {
+                    vb = ValBank::VecU64;
+                    vtag = 2u;
+                    ptype = "VEC<U64>";
+                } else if (elem_sym == "bool") {
+                    vb = ValBank::VecBool;
+                    vtag = 4u;
+                    ptype = "VEC<BOOL>";
+                } else {
+                    throw std::runtime_error("PARSE_ERROR: unsupported vec element type '" + elem_sym + "'");
+                }
+                if (ctx.has_opt(kOPT_REGISTER_REUSE)) {
+                    ctx.env[pname] = TypedVal::lazy_vec_param(vb, dom, static_cast<uint16_t>(pid), vtag);
+                } else {
+                    uint8_t v = ctx.alloc_v();
+                    ctx.b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_VEC, 0, v, 0, 0, 0,
+                                   static_cast<uint16_t>(pid), vtag);
+                    ctx.env[pname] = TypedVal::vec(vb, v, dom);
+                }
+                ctx.param_schema.push_back({pname, pid, ptype, false, 0, 0, dom});
             } else if (ty->kind == SExprKind::List && ty->elems.size() == 3 &&
                        ty->elems[0]->kind == SExprKind::Symbol && ty->elems[0]->text == "decimal") {
                 TypeSpec ts = CompilerCtx::parse_scalar_type_spec(ty);

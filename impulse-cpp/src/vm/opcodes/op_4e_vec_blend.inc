@@ -111,14 +111,14 @@ VM_OP_CASE(VEC_BLEND) {
             if (t_is_r) {
                 if (st_valid) { out[i] = st_val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             } else if (vt->is_valid_at(i)) {
-                double val = vt->f64_data[i];
+                double val = vt->read_f64_at(i);
                 if (!std::isnan(val)) { out[i] = val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             }
         } else {
             if (f_is_r) {
                 if (sf_valid) { out[i] = sf_val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             } else if (vf->is_valid_at(i)) {
-                double val = vf->f64_data[i];
+                double val = vf->read_f64_at(i);
                 if (!std::isnan(val)) { out[i] = val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             }
         }

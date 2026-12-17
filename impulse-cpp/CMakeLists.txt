@@ -90,6 +90,7 @@ set(IMPULSE_CORE_SOURCES
     src/impulse_simd.cpp
     src/impulse_test_control.cpp
     src/impulse_statement_c_api.cpp
+    src/impulse_sidecar.cpp
     src/vm/vm_bytecode_emitter.cpp
     src/vm/vm_impscm_compiler.cpp
     src/vm/vm_ictx_v2.cpp
@@ -148,6 +149,7 @@ install(FILES
     include/impulse_math_ops.h
     include/impulse_index.h
     include/impulse_vm.h
+    include/impulse_sidecar.h
     include/impulse_cel.h
     include/impulse_scm_ast.hpp
     include/impulse_compiler.hpp
@@ -222,6 +224,8 @@ if(IMPULSE_BUILD_TESTS)
         test_imps_malicious_hardening
         test_property_snapshot
         test_vm
+        test_sidecar
+        test_sidecar_soak
         test_vm_validator_mcdc
         test_vm_concurrent_tsan
     )
