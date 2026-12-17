@@ -23,7 +23,7 @@ pub use spec::{
 };
 pub use stats::*;
 pub use vamana::{BuiltVamanaIndex, VamanaBuildConfig};
-pub use writer::{AttributeField, SnapshotWriter};
+pub use writer::{AttributeField, PayloadSource, SnapshotWriter, StreamingRelationFiles};
 
 #[cfg(test)]
 mod tests {
@@ -1126,5 +1126,263 @@ mod tests_issue_78 {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed.get("env").map(String::as_str), Some("prod"));
         assert_eq!(parsed.get("ver").map(String::as_str), Some("0.10.1"));
+    }
+
+    #[test]
+    fn test_streaming_writer_byte_identical_to_in_memory() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("impulse_streaming_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let write_tmp = |name: &str, bytes: &[u8]| -> PayloadSource {
+            let p = tmp_dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            PayloadSource::from_temp_file(p, bytes.len() as u64)
+        };
+
+        // Forward CSR: 4 source nodes -> 3 target nodes, 5 edges:
+        // 0 -> [1, 2], 1 -> [0], 2 -> [1], 3 -> [0]
+        let csr_row_offsets: Vec<u32> = vec![0, 2, 3, 4, 5];
+        let csr_col_indices: Vec<u32> = vec![1, 2, 0, 1, 0];
+
+        // Expected reverse CSC for 3 target nodes:
+        // Target 0: [1, 3] (edge ids 2, 4)
+        // Target 1: [0, 2] (edge ids 0, 3)
+        // Target 2: [0]    (edge ids 1)
+        let csc_row_offsets: Vec<u32> = vec![0, 2, 4, 5];
+        let csc_col_indices: Vec<u32> = vec![1, 3, 0, 2, 0];
+        let csc_edge_ids: Vec<u32> = vec![2, 4, 0, 3, 1];
+
+        let u32_to_le = |s: &[u32]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        let weight_bytes: Vec<u8> = [1.5f32, 2.5, 3.5, 4.5, 5.5]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let age_bytes: Vec<u8> = [21i32, 32, 43, 54]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let idx_bytes: Vec<u8> = vec![0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+
+        // 1. In-memory SnapshotWriter
+        let mut mem_writer = SnapshotWriter::new("__unused_mem_parity.imps");
+        mem_writer.add_domain(0, KeyType::Int32, "User");
+        mem_writer.set_domain_node_count(0, 4);
+        mem_writer.add_domain(1, KeyType::Int32, "Item");
+        mem_writer.set_domain_node_count(1, 3);
+        mem_writer.add_attribute_to_domain(
+            0,
+            "age",
+            BaseDataType::Int32 as u8,
+            1,
+            age_bytes.clone(),
+            None,
+        );
+        mem_writer.add_relation(0, 1, 4, 5, csr_row_offsets.clone(), csr_col_indices.clone());
+        mem_writer.set_relation_name(0, "LIKES");
+        mem_writer.set_relation_include_csc(0, true);
+        mem_writer.add_attribute_to_relation(
+            0,
+            "weight",
+            BaseDataType::Float32 as u8,
+            1,
+            weight_bytes.clone(),
+            None,
+        );
+        mem_writer.add_index(
+            0,
+            0xFFFF,
+            0,
+            crate::spec::IMP_INDEX_ZONE_MAP,
+            "User_age_zm",
+            idx_bytes.clone(),
+        );
+        let mem_bytes = mem_writer.finalize_to_bytes().unwrap();
+
+        // 2. Streaming SnapshotWriter backed by temp files
+        let mut stream_writer = SnapshotWriter::new("__unused_stream_parity.imps");
+        stream_writer.add_domain(0, KeyType::Int32, "User");
+        stream_writer.set_domain_node_count(0, 4);
+        stream_writer.add_domain(1, KeyType::Int32, "Item");
+        stream_writer.set_domain_node_count(1, 3);
+        stream_writer.add_attribute_to_domain_file(
+            0,
+            "age",
+            BaseDataType::Int32 as u8,
+            1,
+            0,
+            0,
+            write_tmp("age.bin", &age_bytes),
+            None,
+        );
+        let rel_idx = stream_writer.add_relation_streaming(
+            0,
+            1,
+            4,
+            5,
+            StreamingRelationFiles {
+                csr_row_off: Some(write_tmp("csr_row.bin", &u32_to_le(&csr_row_offsets))),
+                csr_col_idx: Some(write_tmp("csr_col.bin", &u32_to_le(&csr_col_indices))),
+                csc_row_off: Some(write_tmp("csc_row.bin", &u32_to_le(&csc_row_offsets))),
+                csc_col_idx: Some(write_tmp("csc_col.bin", &u32_to_le(&csc_col_indices))),
+                csc_edge_ids: Some(write_tmp("csc_eid.bin", &u32_to_le(&csc_edge_ids))),
+                coo_src: None,
+                coo_tgt: None,
+            },
+        );
+        stream_writer.set_relation_name(rel_idx, "LIKES");
+        stream_writer.add_attribute_to_relation_file(
+            rel_idx,
+            "weight",
+            BaseDataType::Float32 as u8,
+            1,
+            0,
+            0,
+            write_tmp("weight.bin", &weight_bytes),
+            None,
+        );
+        stream_writer.add_index_file(
+            0,
+            0xFFFF,
+            0,
+            crate::spec::IMP_INDEX_ZONE_MAP,
+            "User_age_zm",
+            write_tmp("idx.bin", &idx_bytes),
+        );
+        let stream_bytes = stream_writer.finalize_to_bytes().unwrap();
+
+        assert_eq!(
+            mem_bytes, stream_bytes,
+            "Streaming SnapshotWriter output must be byte-for-byte identical to in-memory SnapshotWriter"
+        );
+
+        // Verify SnapshotReader can parse the streamed bytes cleanly
+        let reader = SnapshotReader::from_bytes(stream_bytes).unwrap();
+        assert_eq!(reader.relation_count(), 1);
+        assert_eq!(reader.get_neighbors(0, 0).unwrap(), &[1, 2]);
+        assert_eq!(
+            reader.get_csc_row_offsets(0).unwrap().unwrap(),
+            &[0, 2, 4, 5]
+        );
+        assert_eq!(
+            reader.get_csc_col_indices(0).unwrap().unwrap(),
+            &[1, 3, 0, 2, 0]
+        );
+
+        drop(stream_writer);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_payload_source_temp_files_deleted_on_drop() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("impulse_payload_drop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let csr_row_path = tmp_dir.join("csr_row.tmp");
+        let csr_col_path = tmp_dir.join("csr_col.tmp");
+        let attr_path = tmp_dir.join("attr.tmp");
+        let idx_path = tmp_dir.join("idx.tmp");
+        let keep_path = tmp_dir.join("keep.tmp");
+
+        let row_bytes: Vec<u8> = [0u32, 1, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let col_bytes: Vec<u8> = [1u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let attr_bytes: Vec<u8> = [42i32, 99].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let idx_bytes: Vec<u8> = vec![1, 2, 3, 4];
+
+        std::fs::write(&csr_row_path, &row_bytes).unwrap();
+        std::fs::write(&csr_col_path, &col_bytes).unwrap();
+        std::fs::write(&attr_path, &attr_bytes).unwrap();
+        std::fs::write(&idx_path, &idx_bytes).unwrap();
+        std::fs::write(&keep_path, &idx_bytes).unwrap();
+
+        {
+            let mut writer = SnapshotWriter::new("__unused_drop_test.imps");
+            writer.add_domain(0, KeyType::Int32, "Node");
+            writer.set_domain_node_count(0, 2);
+            writer.add_attribute_to_domain_file(
+                0,
+                "val",
+                BaseDataType::Int32 as u8,
+                1,
+                0,
+                0,
+                PayloadSource::from_temp_file(attr_path.clone(), attr_bytes.len() as u64),
+                None,
+            );
+            writer.add_relation_streaming(
+                0,
+                0,
+                2,
+                1,
+                StreamingRelationFiles {
+                    csr_row_off: Some(PayloadSource::from_temp_file(
+                        csr_row_path.clone(),
+                        row_bytes.len() as u64,
+                    )),
+                    csr_col_idx: Some(PayloadSource::from_temp_file(
+                        csr_col_path.clone(),
+                        col_bytes.len() as u64,
+                    )),
+                    csc_row_off: None,
+                    csc_col_idx: None,
+                    csc_edge_ids: None,
+                    coo_src: None,
+                    coo_tgt: None,
+                },
+            );
+            writer.add_index_file(
+                0,
+                0xFFFF,
+                0,
+                crate::spec::IMP_INDEX_ZONE_MAP,
+                "tmp_idx",
+                PayloadSource::from_temp_file(idx_path.clone(), idx_bytes.len() as u64),
+            );
+            writer.add_index_file(
+                0,
+                0xFFFF,
+                0,
+                crate::spec::IMP_INDEX_ZONE_MAP,
+                "keep_idx",
+                PayloadSource::File {
+                    path: keep_path.clone(),
+                    len: idx_bytes.len() as u64,
+                    delete_on_drop: false,
+                },
+            );
+
+            assert!(csr_row_path.exists());
+            assert!(csr_col_path.exists());
+            assert!(attr_path.exists());
+            assert!(idx_path.exists());
+            assert!(keep_path.exists());
+
+            let _bytes = writer.finalize_to_bytes().unwrap();
+            // Still alive until SnapshotWriter drops
+            assert!(csr_row_path.exists());
+        }
+
+        // All delete_on_drop: true temp files must be deleted after SnapshotWriter drops
+        assert!(
+            !csr_row_path.exists(),
+            "csr_row.tmp should be deleted on drop"
+        );
+        assert!(
+            !csr_col_path.exists(),
+            "csr_col.tmp should be deleted on drop"
+        );
+        assert!(!attr_path.exists(), "attr.tmp should be deleted on drop");
+        assert!(!idx_path.exists(), "idx.tmp should be deleted on drop");
+        // delete_on_drop: false file must remain
+        assert!(
+            keep_path.exists(),
+            "keep.tmp must NOT be deleted when delete_on_drop is false"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

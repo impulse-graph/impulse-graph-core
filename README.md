@@ -454,6 +454,23 @@ cd impulse-node && npm install && npm test
 
 ---
 
+## Citation
+
+If you use Impulse Graph Engine in academic research, please cite it using the GitHub **"Cite this repository"** button ([`CITATION.cff`](CITATION.cff)) or the BibTeX entry below:
+
+```bibtex
+@software{granden2026impulsegraph,
+  author  = {Granden, Jesse},
+  title   = {{Impulse Graph Engine}},
+  version = {0.11.0},
+  year    = {2026},
+  license = {Apache-2.0},
+  url     = {https://github.com/impulse-graph/impulse-graph-core}
+}
+```
+
+---
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE) for details.
