@@ -51,7 +51,7 @@
   X(OP_MORSEL_END, 0x38, MORSEL_END, 3, 0x0, 0x0001, EndOnly) \
   X(OP_SAMPLE_NEIGHBORS, 0x39, SAMPLE_NEIGHBORS, 3, 0x0, 0x000F, Forbidden) \
   X(OP_HAS_TOPOLOGY, 0x3A, HAS_TOPOLOGY, 3, 0x0, 0x03FF, Forbidden) \
-  X(OP_GRAPH_KERNEL, 0x3B, GRAPH_KERNEL, 3, 0x1, 0x1FFF, Forbidden) \
+  X(OP_GRAPH_KERNEL, 0x3B, GRAPH_KERNEL, 3, 0x1, 0xFFFF, Forbidden) \
   X(OP_LOAD_COLUMN, 0x40, LOAD_COLUMN, 4, 0x0, 0x0003, Forbidden) \
   X(OP_GATHER_NODE_ATTR, 0x41, GATHER_NODE_ATTR, 4, 0x1, 0x0007, BodyOk) \
   X(OP_GATHER_EDGE_ATTR, 0x42, GATHER_EDGE_ATTR, 4, 0x1, 0x0003, BodyOk) \
@@ -148,8 +148,6 @@ enum class Status : uint32_t {
   IMPULSE_VM_ERR_VALIDATION_FAILED = 15u,
   IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW = 16u,
   IMPULSE_VM_ERR_DIV_BY_ZERO = 17u,
-  IMPULSE_VM_ERR_IO = 18u,
-  IMPULSE_VM_ERR_ALIGNMENT = 19u,
 };
 
 enum class ScalarType : uint8_t {
@@ -419,6 +417,9 @@ inline constexpr uint8_t kGRAPH_KERNEL_SCC_FB_COLOR = 9u;
 inline constexpr uint8_t kGRAPH_KERNEL_TOPO_SORT = 10u;
 inline constexpr uint8_t kGRAPH_KERNEL_LPA = 11u;
 inline constexpr uint8_t kGRAPH_KERNEL_MSF_BORUVKA = 12u;
+inline constexpr uint8_t kGRAPH_KERNEL_PPR_ACL = 13u;
+inline constexpr uint8_t kGRAPH_KERNEL_LINK_PRED_CN = 14u;
+inline constexpr uint8_t kGRAPH_KERNEL_LINK_PRED_JACCARD = 15u;
 inline constexpr uint8_t kLOAD_COLUMN_NODE_ATTR = 0u;
 inline constexpr uint8_t kLOAD_COLUMN_EDGE_ATTR = 1u;
 inline constexpr uint8_t kGATHER_NODE_ATTR_VEC = 0u;
