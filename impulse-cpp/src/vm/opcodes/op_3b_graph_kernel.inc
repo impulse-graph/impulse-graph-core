@@ -749,7 +749,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 for (size_t wi = 0; wi < bwords; ++wi) {
                     uint64_t bw = cur_bits[wi];
                     while (bw != 0ULL) {
-                        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bw));
+                        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(bw));
                         bw &= (bw - 1ULL);
                         const uint32_t u = static_cast<uint32_t>((wi << 6) | bit);
                         if (u >= n || u + 1u >= rel->row_off_len) continue;
