@@ -249,6 +249,10 @@ fn main() {
         "cargo:rerun-if-changed={}/src/impulse_statement_c_api.cpp",
         cpp_root
     );
+    println!(
+        "cargo:rerun-if-changed={}/src/impulse_sidecar.cpp",
+        cpp_root
+    );
     println!("cargo:rerun-if-changed={}/src/impulse_graph.cpp", cpp_root);
     println!(
         "cargo:rerun-if-changed={}/src/impulse_snapshot_writer.cpp",
@@ -303,6 +307,7 @@ fn main() {
         compile("impulse_simd.cpp"),
         compile("impulse_test_control.cpp"),
         compile("impulse_statement_c_api.cpp"),
+        compile("impulse_sidecar.cpp"),
         compile("impulse_graph.cpp"),
         compile("impulse_snapshot_writer.cpp"),
         compile("impulse_index.cpp"),

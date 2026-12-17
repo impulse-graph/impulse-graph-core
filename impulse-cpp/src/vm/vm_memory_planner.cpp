@@ -297,8 +297,10 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                         mark_f_card(dst, dc, known, changed);
                         set_flag(f_scratch[dst], true, changed);
                     } else if (subop == subop::kLOAD_PARAM_VEC) {
-                        // Zero-copy pointer to param vector (param payload billed separately)
+                        // Zero-copy pointer to param vector (Option B mmap f32 / borrowed f64).
+                        // Reserve scratch headroom for worst-case non-borrowed param copies.
                         mark_v_card(dst, max_dom_card, false, changed);
+                        set_flag(v_scratch[dst], true, changed);
                     }
                     break;
 

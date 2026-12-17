@@ -356,6 +356,8 @@ extern "C" IMPULSE_API const char* impulse_vm_status_string(impulse_vm_status_t 
         case IMPULSE_VM_ERR_VALIDATION_FAILED:   return "IMPULSE_VM_ERR_VALIDATION_FAILED";
         case IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW: return "IMPULSE_VM_ERR_ARITHMETIC_OVERFLOW";
         case IMPULSE_VM_ERR_DIV_BY_ZERO:         return "IMPULSE_VM_ERR_DIV_BY_ZERO";
+        case IMPULSE_VM_ERR_IO:                  return "IMPULSE_VM_ERR_IO";
+        case IMPULSE_VM_ERR_ALIGNMENT:           return "IMPULSE_VM_ERR_ALIGNMENT";
         default:                                 return "UNKNOWN_VM_STATUS";
     }
 }
@@ -567,6 +569,86 @@ VmVector* decode_imps_attr_to_vec(const uint8_t* raw,
     return nullptr;
 }
 
+static VmVector* build_overlay_attr_vec(
+    const impulse_external_attr_backing& ext,
+    VmArena& arena
+) noexcept {
+    auto* vec = static_cast<VmVector*>(arena.alloc(sizeof(VmVector), alignof(VmVector)));
+    if (!vec) return nullptr;
+    new (vec) VmVector();
+    const uint32_t n = ext.count;
+    vec->length = n;
+    vec->valid_bits = const_cast<uint64_t*>(ext.valid_bits);
+    vec->nullable = (ext.valid_bits != nullptr);
+
+    const uint8_t base = static_cast<uint8_t>(ext.type_code & 0x7Fu);
+    if (base == 0x06u) { // F32 (Option B zero-copy read-only float*)
+        vec->elem_tag = kVecTagF64;
+        vec->f32_ro_data = (n > 0u) ? static_cast<const float*>(ext.data_ptr) : nullptr;
+        vec->f32_nan_as_null = ext.nan_as_null;
+        if (ext.nan_as_null) vec->nullable = true;
+        return vec;
+    }
+    if (base == 0x07u) { // F64
+        vec->elem_tag = kVecTagF64;
+        const auto* src = static_cast<const double*>(ext.data_ptr);
+        bool any_nan = false;
+        if (ext.nan_as_null && n > 0u) {
+            for (uint32_t i = 0; i < n; ++i) {
+                if (std::isnan(src[i])) { any_nan = true; break; }
+            }
+        }
+        if (!any_nan) {
+            vec->f64_data = (n > 0u) ? const_cast<double*>(src) : nullptr;
+        } else {
+            double* d = arena.alloc_array<double>(n, 8);
+            size_t nw = (static_cast<size_t>(n) + 63u) >> 6;
+            uint64_t* vb = arena.alloc_array<uint64_t>(nw, 8);
+            if (!d || !vb) return nullptr;
+            std::memcpy(d, src, static_cast<size_t>(n) * sizeof(double));
+            if (ext.valid_bits) {
+                std::memcpy(vb, ext.valid_bits, nw * sizeof(uint64_t));
+            } else {
+                std::memset(vb, 0xFF, nw * sizeof(uint64_t));
+                if ((n & 63u) != 0u) vb[nw - 1u] = (1ULL << (n & 63u)) - 1ULL;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                if (std::isnan(d[i])) {
+                    vb[i >> 6] &= ~(1ULL << (i & 63u));
+                    d[i] = 0.0;
+                }
+            }
+            vec->f64_data = d;
+            vec->valid_bits = vb;
+            vec->nullable = true;
+        }
+        return vec;
+    }
+    if (base == 0x04u || base == 0x14u) { // I64 / U64 (zero-copy)
+        vec->elem_tag = (base == 0x14u) ? kVecTagU64 : kVecTagI64;
+        vec->i64_data = (n > 0u) ? const_cast<int64_t*>(static_cast<const int64_t*>(ext.data_ptr)) : nullptr;
+        return vec;
+    }
+    if ((base >= 0x01u && base <= 0x03u) || (base >= 0x11u && base <= 0x13u)) { // Narrow I8..I32 / U8..U32
+        const bool is_unsigned = (base >= 0x11u);
+        vec->elem_tag = is_unsigned ? kVecTagU64 : kVecTagI64;
+        int64_t* out = (n > 0u) ? arena.alloc_array<int64_t>(n, 8) : nullptr;
+        if (n > 0u && !out) return nullptr;
+        const auto* ptr = static_cast<const uint8_t*>(ext.data_ptr);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (base == 0x01u) { int8_t x; std::memcpy(&x, ptr + i, 1); out[i] = x; }
+            else if (base == 0x02u) { int16_t x; std::memcpy(&x, ptr + i * 2u, 2); out[i] = x; }
+            else if (base == 0x03u) { int32_t x; std::memcpy(&x, ptr + i * 4u, 4); out[i] = x; }
+            else if (base == 0x11u) { uint8_t x; std::memcpy(&x, ptr + i, 1); out[i] = static_cast<int64_t>(x); }
+            else if (base == 0x12u) { uint16_t x; std::memcpy(&x, ptr + i * 2u, 2); out[i] = static_cast<int64_t>(x); }
+            else { uint32_t x; std::memcpy(&x, ptr + i * 4u, 4); out[i] = static_cast<int64_t>(x); }
+        }
+        vec->i64_data = out;
+        return vec;
+    }
+    return nullptr;
+}
+
 bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
                                    VmArena& arena,
                                    VmSnapshotView& view) noexcept {
@@ -643,6 +725,28 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
             if (rd.node_count >= UINT32_MAX || rd.edge_count > UINT32_MAX) {
                 return false;
             }
+            auto orel_it = snapshot->overlay_relations.find(static_cast<uint16_t>(r));
+            if (orel_it != snapshot->overlay_relations.end()) {
+                const auto& ext = orel_it->second;
+                rels[r].has_csr = true;
+                rels[r].csr_row_off_raw = ext.csr_off;
+                rels[r].csr_col_idx_raw = (ext.edge_count > 0u) ? ext.csr_col : nullptr;
+                rels[r].row_off_len = static_cast<uint32_t>(ext.node_count) + 1u;
+                rels[r].col_tgt_len = static_cast<uint32_t>(ext.edge_count);
+                rels[r].node_id_width = ext.node_id_width;
+                rels[r].src_node_width = ext.node_id_width;
+                rels[r].tgt_node_width = ext.node_id_width;
+                rels[r].edge_idx_width = ext.edge_idx_width;
+                if (ext.csc_off != nullptr) {
+                    rels[r].has_csc = true;
+                    rels[r].csc_row_off_raw = ext.csc_off;
+                    rels[r].csc_col_idx_raw = (ext.edge_count > 0u) ? ext.csc_col : nullptr;
+                    rels[r].csc_edge_id_raw = (ext.edge_count > 0u) ? ext.csc_eid : nullptr;
+                    rels[r].csc_row_off_len = static_cast<uint32_t>(rd.csc_row_off_bytes / ext.edge_idx_width);
+                } else {
+                    rels[r].has_csc = false;
+                }
+            } else {
             if (rels[r].has_csr) {
                 const uint32_t n_rows = static_cast<uint32_t>(rd.node_count) + 1u;
                 const uint32_t n_edges = static_cast<uint32_t>(rd.edge_count);
@@ -701,6 +805,7 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
                 rels[r].coo_tgt_raw = (n_edges > 0u) ? (raw + rd.coo_tgt_offset) : nullptr;
                 rels[r].coo_edge_count = n_edges;
             }
+            } // end else !overlay_relations
 
             if (r < snapshot->relation_attributes.size() && !snapshot->relation_attributes[r].empty()) {
                 const auto& attrs = snapshot->relation_attributes[r];
@@ -709,7 +814,11 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
                 if (!ids || !vecs) return false;
                 uint32_t cnt = 0u;
                 for (size_t a = 0; a < attrs.size(); ++a) {
-                    VmVector* v = decode_imps_attr_to_vec(raw, fsz, attrs[a], rd.edge_count, arena);
+                    const uint32_t okey = (static_cast<uint32_t>(r) << 16) | static_cast<uint32_t>(a);
+                    auto oit = snapshot->overlay_edge_attrs.find(okey);
+                    VmVector* v = (oit != snapshot->overlay_edge_attrs.end())
+                                      ? build_overlay_attr_vec(oit->second, arena)
+                                      : decode_imps_attr_to_vec(raw, fsz, attrs[a], rd.edge_count, arena);
                     if (v) {
                         ids[cnt] = static_cast<uint32_t>(a);
                         vecs[cnt] = v;
@@ -730,7 +839,7 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
     for (size_t d = 0; d < snapshot->domain_attributes.size(); ++d) {
         total_na += snapshot->domain_attributes[d].size();
     }
-    if (total_na > 0 && raw != nullptr) {
+    if (total_na > 0 && (raw != nullptr || !snapshot->overlay_domain_attrs.empty())) {
         VmDomAttrEntry* entries = arena.alloc_array<VmDomAttrEntry>(total_na, alignof(VmDomAttrEntry));
         if (!entries) return false;
         uint32_t cnt = 0u;
@@ -739,7 +848,11 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
             const uint16_t did = snapshot->domains[d].domain_id;
             const uint64_t n_nodes = snapshot->domains[d].node_count;
             for (size_t a = 0; a < attrs.size(); ++a) {
-                VmVector* v = decode_imps_attr_to_vec(raw, fsz, attrs[a], n_nodes, arena);
+                const uint32_t okey = (static_cast<uint32_t>(d) << 16) | static_cast<uint32_t>(a);
+                auto oit = snapshot->overlay_domain_attrs.find(okey);
+                VmVector* v = (oit != snapshot->overlay_domain_attrs.end())
+                                  ? build_overlay_attr_vec(oit->second, arena)
+                                  : decode_imps_attr_to_vec(raw, fsz, attrs[a], n_nodes, arena);
                 if (v) {
                     entries[cnt++] = {did, static_cast<uint16_t>(a), v};
                 }
@@ -897,15 +1010,25 @@ bool decode_impb_const_pool(const uint8_t* ptr,
     return off <= len;
 }
 
-bool bind_c_abi_params(const impulse_vm_params_t* params,
-                       impulse_vm_workspace_t& ws) noexcept {
-    if (!params || !params->bindings || params->binding_count == 0u) return true;
-    if (params->binding_count > kMaxParams) return false;
+impulse_vm_status_t bind_c_abi_params(const impulse_vm_params_t* params,
+                                      const VmSnapshotView* snap,
+                                      impulse_vm_workspace_t& ws) noexcept {
+    if (!params || !params->bindings || params->binding_count == 0u) return IMPULSE_VM_OK;
+    if (params->binding_count > kMaxParams) return IMPULSE_VM_ERR_INVALID_OPERAND;
     for (uint32_t i = 0; i < params->binding_count; ++i) {
         const auto& b = params->bindings[i];
         VmParamEntry& e = ws.params[ws.param_count];
         e = VmParamEntry{};
         e.id = b.param_id;
+        const bool domain_bound    = (b.flags & IMPULSE_VM_PARAM_FLAG_DOMAIN_BOUND) != 0u;
+        const bool relation_bound  = (b.flags & IMPULSE_VM_PARAM_FLAG_RELATION_BOUND) != 0u;
+        const bool strict_align_64 = (b.flags & IMPULSE_VM_PARAM_FLAG_STRICT_ALIGN_64) != 0u;
+        const bool borrow_zc       = (b.flags & IMPULSE_VM_PARAM_FLAG_BORROW_ZERO_COPY) != 0u;
+        const bool nan_as_null     = (b.flags & IMPULSE_VM_PARAM_FLAG_NAN_AS_NULL) != 0u;
+        const bool nan_reject      = (b.flags & IMPULSE_VM_PARAM_FLAG_NAN_REJECT) != 0u;
+        if (nan_as_null && nan_reject) return IMPULSE_VM_ERR_INVALID_OPERAND;
+        if (domain_bound && relation_bound) return IMPULSE_VM_ERR_INVALID_OPERAND;
+
         switch (b.kind) {
             case IMPULSE_VM_PARAM_SCALAR_NULL:
                 e.kind = ParamKind::Scalar;
@@ -940,7 +1063,7 @@ bool bind_c_abi_params(const impulse_vm_params_t* params,
             case IMPULSE_VM_PARAM_SCALAR_STR: {
                 e.kind = ParamKind::Str;
                 char* sbuf = (b.count > 0u) ? ws.arena.alloc_array<char>(b.count, 1) : nullptr;
-                if (b.count > 0u && (!sbuf || !b.data_ptr)) return false;
+                if (b.count > 0u && (!sbuf || !b.data_ptr)) return !b.data_ptr ? IMPULSE_VM_ERR_INVALID_OPERAND : IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 if (b.count > 0u) std::memcpy(sbuf, b.data_ptr, b.count);
                 e.str = {sbuf, b.count, 1u};
                 break;
@@ -949,49 +1072,169 @@ bool bind_c_abi_params(const impulse_vm_params_t* params,
                 e.kind = ParamKind::Frontier;
                 e.dom_id = b.domain_id;
                 uint64_t* ids = (b.count > 0u) ? ws.arena.alloc_array<uint64_t>(b.count, 8) : nullptr;
-                if (b.count > 0u && (!ids || !b.data_ptr)) return false;
+                if (b.count > 0u && (!ids || !b.data_ptr)) return !b.data_ptr ? IMPULSE_VM_ERR_INVALID_OPERAND : IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 if (b.count > 0u) std::memcpy(ids, b.data_ptr, static_cast<size_t>(b.count) * sizeof(uint64_t));
                 e.f_ids = ids;
                 e.f_len = b.count;
                 break;
             }
+            case IMPULSE_VM_PARAM_FRONTIER_BITSET: {
+                if (domain_bound || snap != nullptr) {
+                    uint64_t dom_card = 0;
+                    impulse_vm_status_t dst = vm_lookup_domain_card(snap, b.domain_id, &dom_card);
+                    if (dst != IMPULSE_VM_OK) return dst;
+                    if (static_cast<uint64_t>(b.count) != dom_card) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                }
+                const uint32_t nw = (b.count > 0u) ? static_cast<uint32_t>((static_cast<size_t>(b.count) + 63u) >> 6) : 0u;
+                if (nw > 0u && !b.data_ptr) return IMPULSE_VM_ERR_INVALID_OPERAND;
+                const auto* src_words = static_cast<const uint64_t*>(b.data_ptr);
+                if (nw > 0u && (b.count & 63u) != 0u) {
+                    const uint64_t tail_mask = ~((1ULL << (b.count & 63u)) - 1ULL);
+                    if ((src_words[nw - 1u] & tail_mask) != 0ULL) return IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                }
+                e.kind = ParamKind::FrontierBitset;
+                e.dom_id = b.domain_id;
+                e.f_len = b.count;
+                if (borrow_zc && (nw == 0u || (reinterpret_cast<uintptr_t>(src_words) & 7u) == 0u)) {
+                    e.f_ids = const_cast<uint64_t*>(src_words);
+                    e.scalar_valid = true;
+                } else {
+                    uint64_t* words = (nw > 0u) ? ws.arena.alloc_array<uint64_t>(nw, 64) : nullptr;
+                    if (nw > 0u && !words) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (nw > 0u) std::memcpy(words, src_words, static_cast<size_t>(nw) * sizeof(uint64_t));
+                    e.f_ids = words;
+                    e.scalar_valid = false;
+                }
+                break;
+            }
             case IMPULSE_VM_PARAM_VEC_I64:
             case IMPULSE_VM_PARAM_VEC_U64:
-            case IMPULSE_VM_PARAM_VEC_F64: {
+            case IMPULSE_VM_PARAM_VEC_F64:
+            case IMPULSE_VM_PARAM_VEC_F32: {
+                if (domain_bound) {
+                    uint64_t dom_card = 0;
+                    impulse_vm_status_t dst = vm_lookup_domain_card(snap, b.domain_id, &dom_card);
+                    if (dst != IMPULSE_VM_OK) return dst;
+                    if (static_cast<uint64_t>(b.count) != dom_card) return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+                } else if (relation_bound) {
+                    if (!snap) return IMPULSE_VM_ERR_NULL_SNAPSHOT;
+                    if (b.domain_id >= snap->relation_count) return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+                    const uint64_t edge_cnt = snap->relations[b.domain_id].col_tgt_len;
+                    if (static_cast<uint64_t>(b.count) != edge_cnt) return IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+                }
+                if (b.count > 0u && !b.data_ptr) return IMPULSE_VM_ERR_INVALID_OPERAND;
+                // Explicit alignment contract for BORROW_ZERO_COPY / STRICT_ALIGN_64
+                if (b.count > 0u && (borrow_zc || strict_align_64)) {
+                    const size_t elem_align = (b.kind == IMPULSE_VM_PARAM_VEC_F32) ? 4u : 8u;
+                    const size_t req_align = strict_align_64 ? 64u : elem_align;
+                    if ((reinterpret_cast<uintptr_t>(b.data_ptr) & (req_align - 1u)) != 0u) {
+                        return IMPULSE_VM_ERR_ALIGNMENT;
+                    }
+                    if (b.valid_bits && ((reinterpret_cast<uintptr_t>(b.valid_bits) & 7u) != 0u)) {
+                        return IMPULSE_VM_ERR_ALIGNMENT;
+                    }
+                }
                 auto* vec = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-                if (!vec) return false;
+                if (!vec) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 new (vec) VmVector();
                 vec->length = b.count;
                 if (b.valid_bits && b.count > 0u) {
                     size_t nw = (static_cast<size_t>(b.count) + 63u) >> 6;
-                    uint64_t* vb = ws.arena.alloc_array<uint64_t>(nw, 8);
-                    if (!vb) return false;
-                    std::memcpy(vb, b.valid_bits, nw * sizeof(uint64_t));
-                    vec->valid_bits = vb;
+                    if (borrow_zc && ((reinterpret_cast<uintptr_t>(b.valid_bits) & 7u) == 0u)) {
+                        vec->valid_bits = const_cast<uint64_t*>(b.valid_bits);
+                    } else {
+                        uint64_t* vb = ws.arena.alloc_array<uint64_t>(nw, 8);
+                        if (!vb) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        std::memcpy(vb, b.valid_bits, nw * sizeof(uint64_t));
+                        vec->valid_bits = vb;
+                    }
+                    vec->nullable = true;
                 }
-                if (b.kind == IMPULSE_VM_PARAM_VEC_F64) {
+                if (b.kind == IMPULSE_VM_PARAM_VEC_F32) {
+                    // Option B: mmap-friendly read-only float* (zero-copy, widens on read)
                     vec->elem_tag = kVecTagF64;
-                    double* d = (b.count > 0u) ? ws.arena.alloc_array<double>(b.count, 8) : nullptr;
-                    if (b.count > 0u && (!d || !b.data_ptr)) return false;
-                    if (b.count > 0u) std::memcpy(d, b.data_ptr, static_cast<size_t>(b.count) * sizeof(double));
-                    vec->f64_data = d;
+                    const auto* src_f32 = static_cast<const float*>(b.data_ptr);
+                    if (nan_reject && b.count > 0u) {
+                        for (uint32_t k = 0; k < b.count; ++k) {
+                            if (std::isnan(src_f32[k])) return IMPULSE_VM_ERR_INVALID_OPERAND;
+                        }
+                    }
+                    const bool aligned4 = (b.count == 0u) || ((reinterpret_cast<uintptr_t>(src_f32) & 3u) == 0u);
+                    if (aligned4) {
+                        vec->f32_ro_data = (b.count > 0u) ? src_f32 : nullptr;
+                        vec->f32_nan_as_null = !nan_reject;
+                        if (vec->f32_nan_as_null) vec->nullable = true;
+                    } else {
+                        float* fbuf = ws.arena.alloc_array<float>(b.count, 64);
+                        if (!fbuf) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        std::memcpy(fbuf, src_f32, static_cast<size_t>(b.count) * sizeof(float));
+                        vec->f32_ro_data = fbuf;
+                        vec->f32_nan_as_null = !nan_reject;
+                        if (vec->f32_nan_as_null) vec->nullable = true;
+                    }
+                } else if (b.kind == IMPULSE_VM_PARAM_VEC_F64) {
+                    vec->elem_tag = kVecTagF64;
+                    const auto* src_f64 = static_cast<const double*>(b.data_ptr);
+                    bool any_nan = false;
+                    if ((nan_reject || nan_as_null) && b.count > 0u) {
+                        for (uint32_t k = 0; k < b.count; ++k) {
+                            if (std::isnan(src_f64[k])) {
+                                if (nan_reject) return IMPULSE_VM_ERR_INVALID_OPERAND;
+                                any_nan = true;
+                                break;
+                            }
+                        }
+                    }
+                    const bool aligned8 = (b.count == 0u) || ((reinterpret_cast<uintptr_t>(src_f64) & 7u) == 0u);
+                    if (borrow_zc && aligned8 && !any_nan) {
+                        vec->f64_data = (b.count > 0u) ? const_cast<double*>(src_f64) : nullptr;
+                    } else {
+                        double* d = (b.count > 0u) ? ws.arena.alloc_array<double>(b.count, 8) : nullptr;
+                        if (b.count > 0u && !d) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (b.count > 0u) std::memcpy(d, src_f64, static_cast<size_t>(b.count) * sizeof(double));
+                        if (any_nan && nan_as_null) {
+                            size_t nw = (static_cast<size_t>(b.count) + 63u) >> 6;
+                            uint64_t* vb = ws.arena.alloc_array<uint64_t>(nw, 8);
+                            if (!vb) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                            if (vec->valid_bits) {
+                                std::memcpy(vb, vec->valid_bits, nw * sizeof(uint64_t));
+                            } else {
+                                std::memset(vb, 0xFF, nw * sizeof(uint64_t));
+                                if ((b.count & 63u) != 0u) vb[nw - 1u] = (1ULL << (b.count & 63u)) - 1ULL;
+                            }
+                            for (uint32_t k = 0; k < b.count; ++k) {
+                                if (std::isnan(d[k])) {
+                                    vb[k >> 6] &= ~(1ULL << (k & 63u));
+                                    d[k] = 0.0;
+                                }
+                            }
+                            vec->valid_bits = vb;
+                            vec->nullable = true;
+                        }
+                        vec->f64_data = d;
+                    }
                 } else {
                     vec->elem_tag = (b.kind == IMPULSE_VM_PARAM_VEC_U64) ? kVecTagU64 : kVecTagI64;
-                    int64_t* d = (b.count > 0u) ? ws.arena.alloc_array<int64_t>(b.count, 8) : nullptr;
-                    if (b.count > 0u && (!d || !b.data_ptr)) return false;
-                    if (b.count > 0u) std::memcpy(d, b.data_ptr, static_cast<size_t>(b.count) * sizeof(int64_t));
-                    vec->i64_data = d;
+                    const bool aligned8 = (b.count == 0u) || ((reinterpret_cast<uintptr_t>(b.data_ptr) & 7u) == 0u);
+                    if (borrow_zc && aligned8) {
+                        vec->i64_data = (b.count > 0u) ? const_cast<int64_t*>(static_cast<const int64_t*>(b.data_ptr)) : nullptr;
+                    } else {
+                        int64_t* d = (b.count > 0u) ? ws.arena.alloc_array<int64_t>(b.count, 8) : nullptr;
+                        if (b.count > 0u && !d) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        if (b.count > 0u) std::memcpy(d, b.data_ptr, static_cast<size_t>(b.count) * sizeof(int64_t));
+                        vec->i64_data = d;
+                    }
                 }
                 e.kind = ParamKind::Vec;
                 e.vec = vec;
                 break;
             }
             default:
-                return false;
+                return IMPULSE_VM_ERR_INVALID_OPERAND;
         }
         ws.param_count += 1u;
     }
-    return true;
+    return IMPULSE_VM_OK;
 }
 
 impulse_vm_status_t serialize_outputs_to_result_buf(
@@ -1055,6 +1298,12 @@ impulse_vm_status_t serialize_outputs_to_result_buf(
             pos += static_cast<size_t>(n) * 8u;
         } else if (tag == kVecTagF64 && n > 0u && v->f64_data) {
             std::memcpy(dst + pos, v->f64_data, static_cast<size_t>(n) * 8u);
+            pos += static_cast<size_t>(n) * 8u;
+        } else if (tag == kVecTagF64 && n > 0u && v->f32_ro_data) {
+            for (uint32_t k = 0; k < n; ++k) {
+                double d = v->read_f64_at(k);
+                std::memcpy(dst + pos + static_cast<size_t>(k) * 8u, &d, 8u);
+            }
             pos += static_cast<size_t>(n) * 8u;
         } else if (tag == kVecTagBool3vl && nw > 0u && v->bool_data_bits) {
             std::memcpy(dst + pos, v->bool_data_bits, nw * 8u);
@@ -1132,7 +1381,8 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_prepare_snapshot(
             if (!safe_add(acc, total * sizeof(double) + 64u)) return false;
             if (n > (std::numeric_limits<size_t>::max)() / sizeof(double*)) return false;
             if (!safe_add(acc, n * sizeof(double*) + 64u)) return false;
-        } else if ((base_type >= 1u && base_type <= 4u) || (base_type >= 6u && base_type <= 9u) || base_type == 0x15u) {
+        } else if ((base_type >= 1u && base_type <= 4u) || (base_type >= 6u && base_type <= 9u) ||
+                   (base_type >= 0x11u && base_type <= 0x14u) || base_type == 0x15u) {
             const bool zero_copy_dec64 = (base_type == 0x15u) && ((desc.data_offset & 7u) == 0u);
             if (!zero_copy_dec64) {
                 if (n > (std::numeric_limits<size_t>::max)() / 8u) return false;
@@ -1319,12 +1569,6 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
         }
     }
 
-    if (!bind_c_abi_params(params, *scratch_ws)) {
-        scratch_ws->status = IMPULSE_VM_ERR_INVALID_OPERAND;
-        impulse_set_last_error("impulse_vm_execute: invalid host parameter binding");
-        return IMPULSE_VM_ERR_INVALID_OPERAND;
-    }
-
     VmSnapshotView view{};
     const VmSnapshotView* view_ptr = nullptr;
     if (snapshot != nullptr) {
@@ -1339,6 +1583,14 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_execute(
             }
             view_ptr = &view;
         }
+    }
+
+    impulse_vm_status_t bind_st = bind_c_abi_params(params, view_ptr, *scratch_ws);
+    if (bind_st != IMPULSE_VM_OK) {
+        scratch_ws->status = bind_st;
+        impulse_set_last_error(std::string("impulse_vm_execute: invalid host parameter binding (") +
+                               impulse_vm_status_string(bind_st) + ")");
+        return bind_st;
     }
 
     impulse_vm_status_t st = run_words_unlocked(words, hdr.code_word_count, view_ptr, *scratch_ws, gas, hdr.entry_pc, true);
@@ -1389,6 +1641,168 @@ extern "C" IMPULSE_API int impulse_vm_get_output(
     out->f64_data = v ? v->f64_data : nullptr;
     out->valid_bits = v ? v->valid_bits : nullptr;
     out->bool_data_bits = v ? v->bool_data_bits : nullptr;
+    return 1;
+}
+
+// 64-byte-aligned detached result buffer format ('IMPA' v1):
+// [0..63]   Header: magic:u32(0x494D5041), version:u32(1), output_count:u32, reserved:u32, pad[48]
+// [64..]    Directory: output_count x 32-byte slot descriptors (padded up to 64B boundary)
+//           { slot:u16, elem_tag:u8, flags:u8, length:u32, valid_offset:u64, data_offset:u64, reserved:u64 }
+// [payload] Each non-empty valid_bits and data array starts at a 64-byte aligned offset.
+static constexpr uint32_t kAlignedResultMagic = 0x494D5041u;
+
+struct AlignedSlotDirEntry {
+    uint16_t slot;
+    uint8_t  elem_tag;
+    uint8_t  flags;
+    uint32_t length;
+    uint64_t valid_offset;
+    uint64_t data_offset;
+    uint64_t reserved;
+};
+static_assert(sizeof(AlignedSlotDirEntry) == 32, "AlignedSlotDirEntry must be 32 bytes");
+
+extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_serialize_outputs_aligned(
+    const impulse_vm_workspace_t* ws,
+    void* out_buf,
+    size_t out_cap,
+    size_t* out_bytes
+) {
+    if (!ws) return IMPULSE_VM_ERR_INVALID_OPERAND;
+    if (out_buf != nullptr && (reinterpret_cast<uintptr_t>(out_buf) & 63u) != 0u) {
+        return IMPULSE_VM_ERR_ALIGNMENT;
+    }
+    auto align64 = [](size_t x) noexcept -> size_t { return (x + 63u) & ~size_t(63u); };
+
+    const uint32_t oc = ws->output_count;
+    size_t pos = align64(64u + static_cast<size_t>(oc) * sizeof(AlignedSlotDirEntry));
+
+    // Pass 1: compute total aligned size
+    for (uint32_t i = 0; i < oc; ++i) {
+        const VmVector* v = ws->outputs[i].vec;
+        if (!v || v->length == 0u) continue;
+        const size_t nw = (static_cast<size_t>(v->length) + 63u) >> 6;
+        if (v->valid_bits) pos = align64(pos + nw * 8u);
+        if (v->elem_tag == kVecTagI64 || v->elem_tag == kVecTagU64 || v->elem_tag == kVecTagF64) {
+            pos = align64(pos + static_cast<size_t>(v->length) * 8u);
+        } else if (v->elem_tag == kVecTagBool3vl) {
+            pos = align64(pos + nw * 8u);
+        }
+    }
+    if (out_bytes) *out_bytes = pos;
+    if (!out_buf) return IMPULSE_VM_OK;
+    if (pos > out_cap) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+
+    auto* dst = static_cast<uint8_t*>(out_buf);
+    std::memset(dst, 0, 64u);
+    uint32_t magic = kAlignedResultMagic;
+    uint32_t ver = 1u;
+    std::memcpy(dst + 0u, &magic, 4u);
+    std::memcpy(dst + 4u, &ver, 4u);
+    std::memcpy(dst + 8u, &oc, 4u);
+
+    size_t pay_pos = align64(64u + static_cast<size_t>(oc) * sizeof(AlignedSlotDirEntry));
+    for (uint32_t i = 0; i < oc; ++i) {
+        const VmVector* v = ws->outputs[i].vec;
+        AlignedSlotDirEntry ent{};
+        ent.slot = ws->outputs[i].slot;
+        ent.elem_tag = v ? v->elem_tag : 0u;
+        ent.length = v ? v->length : 0u;
+        ent.flags = (v && v->valid_bits && v->length > 0u) ? 1u : 0u;
+        if (v && v->length > 0u) {
+            const size_t nw = (static_cast<size_t>(v->length) + 63u) >> 6;
+            if (v->valid_bits) {
+                ent.valid_offset = pay_pos;
+                std::memcpy(dst + pay_pos, v->valid_bits, nw * 8u);
+                pay_pos = align64(pay_pos + nw * 8u);
+            }
+            if (v->elem_tag == kVecTagI64 || v->elem_tag == kVecTagU64) {
+                ent.data_offset = pay_pos;
+                if (v->i64_data) {
+                    std::memcpy(dst + pay_pos, v->i64_data, static_cast<size_t>(v->length) * 8u);
+                } else {
+                    std::memset(dst + pay_pos, 0, static_cast<size_t>(v->length) * 8u);
+                }
+                pay_pos = align64(pay_pos + static_cast<size_t>(v->length) * 8u);
+            } else if (v->elem_tag == kVecTagF64) {
+                ent.data_offset = pay_pos;
+                if (v->f64_data) {
+                    std::memcpy(dst + pay_pos, v->f64_data, static_cast<size_t>(v->length) * 8u);
+                } else if (v->f32_ro_data) {
+                    auto* out_d = reinterpret_cast<double*>(dst + pay_pos);
+                    for (uint32_t k = 0; k < v->length; ++k) out_d[k] = v->read_f64_at(k);
+                } else {
+                    std::memset(dst + pay_pos, 0, static_cast<size_t>(v->length) * 8u);
+                }
+                pay_pos = align64(pay_pos + static_cast<size_t>(v->length) * 8u);
+            } else if (v->elem_tag == kVecTagBool3vl) {
+                ent.data_offset = pay_pos;
+                if (v->bool_data_bits) {
+                    std::memcpy(dst + pay_pos, v->bool_data_bits, nw * 8u);
+                } else {
+                    std::memset(dst + pay_pos, 0, nw * 8u);
+                }
+                pay_pos = align64(pay_pos + nw * 8u);
+            }
+        }
+        std::memcpy(dst + 64u + static_cast<size_t>(i) * sizeof(AlignedSlotDirEntry), &ent, sizeof(ent));
+    }
+    return IMPULSE_VM_OK;
+}
+
+extern "C" IMPULSE_API int impulse_vm_result_buf_get_output(
+    const void* aligned_buf,
+    size_t buf_bytes,
+    uint32_t index,
+    impulse_vm_output_view_t* out
+) {
+    if (!aligned_buf || !out || buf_bytes < 64u) return 0;
+    if ((reinterpret_cast<uintptr_t>(aligned_buf) & 7u) != 0u) return 0;
+    const auto* src = static_cast<const uint8_t*>(aligned_buf);
+    uint32_t magic = 0u, ver = 0u, oc = 0u;
+    std::memcpy(&magic, src + 0u, 4u);
+    std::memcpy(&ver, src + 4u, 4u);
+    std::memcpy(&oc, src + 8u, 4u);
+    if (magic != kAlignedResultMagic || ver != 1u || index >= oc) return 0;
+    const size_t dir_off = 64u + static_cast<size_t>(index) * sizeof(AlignedSlotDirEntry);
+    if (dir_off > buf_bytes || sizeof(AlignedSlotDirEntry) > buf_bytes - dir_off) return 0;
+
+    AlignedSlotDirEntry ent{};
+    std::memcpy(&ent, src + dir_off, sizeof(ent));
+    std::memset(out, 0, sizeof(*out));
+    out->slot = ent.slot;
+    out->elem_tag = ent.elem_tag;
+    out->length = ent.length;
+    const size_t nw = (ent.length > 0u) ? ((static_cast<size_t>(ent.length) + 63u) >> 6) : 0u;
+    if (ent.valid_offset != 0ULL) {
+        const size_t valid_bytes = nw * 8u;
+        if ((ent.valid_offset & 7ULL) != 0ULL || ent.valid_offset > buf_bytes ||
+            valid_bytes > buf_bytes - static_cast<size_t>(ent.valid_offset)) {
+            return 0;
+        }
+        out->valid_bits = reinterpret_cast<const uint64_t*>(src + ent.valid_offset);
+    }
+    if (ent.data_offset != 0ULL) {
+        size_t data_bytes = 0u;
+        if (ent.elem_tag == kVecTagI64 || ent.elem_tag == kVecTagU64 || ent.elem_tag == kVecTagF64) {
+            data_bytes = static_cast<size_t>(ent.length) * 8u;
+        } else if (ent.elem_tag == kVecTagBool3vl) {
+            data_bytes = nw * 8u;
+        } else {
+            return 0;
+        }
+        if ((ent.data_offset & 7ULL) != 0ULL || ent.data_offset > buf_bytes ||
+            data_bytes > buf_bytes - static_cast<size_t>(ent.data_offset)) {
+            return 0;
+        }
+        if (ent.elem_tag == kVecTagI64 || ent.elem_tag == kVecTagU64) {
+            out->i64_data = reinterpret_cast<const int64_t*>(src + ent.data_offset);
+        } else if (ent.elem_tag == kVecTagF64) {
+            out->f64_data = reinterpret_cast<const double*>(src + ent.data_offset);
+        } else if (ent.elem_tag == kVecTagBool3vl) {
+            out->bool_data_bits = reinterpret_cast<const uint64_t*>(src + ent.data_offset);
+        }
+    }
     return 1;
 }
 

@@ -50,7 +50,7 @@ VM_OP_CASE(NODE_FILTER) {
             keep = col_valid;
         } else if (col_valid) {
             if (col->elem_tag == kVecTagF64) {
-                double x = col->f64_data[u];
+                double x = col->read_f64_at(u);
                 bool rhs_ok = scalar_rhs
                     ? p4_is_scalar_f64_valid(ws, s2)
                     : (p4_is_numeric_vec(v_s2) && u < v_s2->length && v_s2->is_valid_at(u));
