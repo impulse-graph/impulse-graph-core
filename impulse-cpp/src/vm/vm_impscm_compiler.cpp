@@ -4176,6 +4176,131 @@ struct CompilerCtx {
             return TypedVal::scalar(ValBank::ScalarBool, dst);
         }
 
+        if (head == "graph-kernel") {
+            // (graph-kernel :cc|:kcore|:kcore-frontier|:triangles|:triangles-vec
+            //               |:bfs-levels|:bfs-parent|:sssp-delta|:pagerank-pull "REL" ...)
+            if (e->elems.size() < 3 || e->elems.size() > 5 ||
+                e->elems[1]->kind != SExprKind::Keyword || e->elems[2]->kind != SExprKind::String) {
+                throw std::runtime_error("PARSE_ERROR: (graph-kernel :kind \"REL\" ...)");
+            }
+            const std::string& kind = e->elems[1]->text;
+            const std::string& rel_name = e->elems[2]->text;
+            RelInfo rel = resolve_rel(rel_name);
+            if (rel.src_dom != rel.tgt_dom) {
+                throw std::runtime_error("DOMAIN_MISMATCH: graph-kernel requires endo relation '" + rel_name + "'");
+            }
+            if (kind == ":bfs-levels" || kind == ":bfs-parent") {
+                if (e->elems.size() < 4 || e->elems.size() > 5) {
+                    throw std::runtime_error("PARSE_ERROR: (graph-kernel " + kind + " \"REL\" seed-frontier [max-depth])");
+                }
+                PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                TypedVal seed_f = eval_expr(e->elems[3]);
+                pin_val(seed_f);
+                if (seed_f.bank != ValBank::Frontier) {
+                    throw std::runtime_error("TYPE_MISMATCH: " + kind + " requires frontier seed");
+                }
+                if (seed_f.dom_id != rel.src_dom) {
+                    throw std::runtime_error("DOMAIN_MISMATCH: " + kind + " seed domain mismatch");
+                }
+                uint16_t max_depth = 0u;
+                if (e->elems.size() == 5) {
+                    if (e->elems[4]->kind != SExprKind::Int || e->elems[4]->i_val < 0 || e->elems[4]->i_val > 65535) {
+                        throw std::runtime_error("PARSE_ERROR: " + kind + " max-depth must be u16");
+                    }
+                    max_depth = static_cast<uint16_t>(e->elems[4]->i_val);
+                }
+                uint8_t dst_v = alloc_v();
+                uint8_t sub = (kind == ":bfs-levels") ? subop::kGRAPH_KERNEL_BFS_LEVELS
+                                                      : subop::kGRAPH_KERNEL_BFS_PARENT;
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, sub, 0, dst_v, seed_f.reg, 0, 0, rel.rel_id, max_depth);
+                return TypedVal::vec(ValBank::VecI64, dst_v, rel.src_dom);
+            }
+            if (kind == ":sssp-delta") {
+                if (e->elems.size() < 4 || e->elems.size() > 5) {
+                    throw std::runtime_error("PARSE_ERROR: (graph-kernel :sssp-delta \"REL\" seed-frontier [\"weight-attr\"])");
+                }
+                PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                TypedVal seed_f = eval_expr(e->elems[3]);
+                pin_val(seed_f);
+                if (seed_f.bank != ValBank::Frontier) {
+                    throw std::runtime_error("TYPE_MISMATCH: :sssp-delta requires frontier seed");
+                }
+                if (seed_f.dom_id != rel.src_dom) {
+                    throw std::runtime_error("DOMAIN_MISMATCH: :sssp-delta seed domain mismatch");
+                }
+                uint16_t attr_id = 0xFFFFu;
+                if (e->elems.size() == 5) {
+                    if (e->elems[4]->kind != SExprKind::String) {
+                        throw std::runtime_error("PARSE_ERROR: :sssp-delta weight attr must be string");
+                    }
+                    AttrInfo ai = resolve_edge_attr(rel, e->elems[4]->text);
+                    attr_id = ai.attr_id;
+                }
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_SSSP_DELTA, 0, dst_v, seed_f.reg, 0, 0,
+                           rel.rel_id, attr_id);
+                return TypedVal::vec(ValBank::VecF64, dst_v, rel.src_dom);
+            }
+            if (kind == ":pagerank-pull") {
+                if (e->elems.size() < 4 || e->elems.size() > 5) {
+                    throw std::runtime_error("PARSE_ERROR: (graph-kernel :pagerank-pull \"REL\" damping [iters])");
+                }
+                PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                TypedVal damp_r = eval_expr(e->elems[3]);
+                pin_val(damp_r);
+                if (damp_r.bank != ValBank::ScalarF64) {
+                    throw std::runtime_error("TYPE_MISMATCH: :pagerank-pull requires f64 damping scalar");
+                }
+                uint16_t iters = 20u;
+                if (e->elems.size() == 5) {
+                    if (e->elems[4]->kind != SExprKind::Int || e->elems[4]->i_val < 0 || e->elems[4]->i_val > 65535) {
+                        throw std::runtime_error("PARSE_ERROR: :pagerank-pull iters must be u16");
+                    }
+                    iters = static_cast<uint16_t>(e->elems[4]->i_val);
+                }
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_PAGERANK_PULL, 0, dst_v, damp_r.reg, 0, 0,
+                           rel.rel_id, iters);
+                return TypedVal::vec(ValBank::VecF64, dst_v, rel.src_dom);
+            }
+            if (kind == ":cc") {
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_CC_AFFOREST, 0, dst_v, 0, 0, 0, rel.rel_id, 0);
+                return TypedVal::vec(ValBank::VecU64, dst_v, rel.src_dom);
+            }
+            if (kind == ":kcore") {
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_KCORE_NUMS, 0, dst_v, 0, 0, 0, rel.rel_id, 0);
+                return TypedVal::vec(ValBank::VecU64, dst_v, rel.src_dom);
+            }
+            if (kind == ":kcore-frontier") {
+                uint16_t k_arg = 0u;
+                if (e->elems.size() == 4) {
+                    if (e->elems[3]->kind != SExprKind::Int || e->elems[3]->i_val < 0 || e->elems[3]->i_val > 65535) {
+                        throw std::runtime_error("PARSE_ERROR: :kcore-frontier k must be u16");
+                    }
+                    k_arg = static_cast<uint16_t>(e->elems[3]->i_val);
+                }
+                uint8_t dst_f = alloc_f();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_KCORE_FRONTIER, 0, dst_f, 0, 0, 0,
+                           rel.rel_id, k_arg);
+                return TypedVal::frontier(dst_f, rel.src_dom);
+            }
+            if (kind == ":triangles") {
+                uint8_t dst_r = alloc_r();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_TRI_COUNT_TOTAL, 0, dst_r, 0, 0, 0,
+                           rel.rel_id, 0);
+                return TypedVal::scalar(ValBank::ScalarU64, dst_r);
+            }
+            if (kind == ":triangles-vec") {
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_TRI_COUNT_VEC, 0, dst_v, 0, 0, 0,
+                           rel.rel_id, 0);
+                return TypedVal::vec(ValBank::VecU64, dst_v, rel.src_dom);
+            }
+            throw std::runtime_error("PARSE_ERROR: unknown graph-kernel kind '" + kind + "'");
+        }
+
         if (head == "load-node-attr") {
             if (e->elems.size() != 3 || e->elems[1]->kind != SExprKind::String || e->elems[2]->kind != SExprKind::String)
                 throw std::runtime_error("PARSE_ERROR: (load-node-attr \"Dom\" \"attr\")");
@@ -4794,6 +4919,14 @@ int pure_dst_bank(uint8_t op_raw, uint8_t subop) noexcept {
         case Opcode::OP_NODE_FILTER:
         case Opcode::OP_INDEX_SCAN:
             return 1; // F
+        case Opcode::OP_GRAPH_KERNEL:
+            if (subop == subop::kGRAPH_KERNEL_TRI_COUNT_TOTAL) return 0;
+            if (subop == subop::kGRAPH_KERNEL_KCORE_FRONTIER) return 1;
+            if (subop == subop::kGRAPH_KERNEL_CC_AFFOREST || subop == subop::kGRAPH_KERNEL_KCORE_NUMS ||
+                subop == subop::kGRAPH_KERNEL_TRI_COUNT_VEC || subop == subop::kGRAPH_KERNEL_BFS_LEVELS ||
+                subop == subop::kGRAPH_KERNEL_BFS_PARENT || subop == subop::kGRAPH_KERNEL_SSSP_DELTA ||
+                subop == subop::kGRAPH_KERNEL_PAGERANK_PULL) return 2;
+            return -1;
         case Opcode::OP_SPMV:
         case Opcode::OP_LOAD_COLUMN:
         case Opcode::OP_GATHER_VEC:
@@ -4901,6 +5034,11 @@ uint32_t read_rv_masks(uint64_t w) noexcept {
             break;
         case Opcode::OP_SET_MAX_DOP:
             if (subop == subop::kSET_MAX_DOP_REG) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
+            break;
+        case Opcode::OP_GRAPH_KERNEL:
+            if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL) {
                 r_mask |= static_cast<uint16_t>(1u << s1);
             }
             break;
@@ -5221,6 +5359,11 @@ uint64_t rewrite_src_operands(
             return w;
         case Opcode::OP_SET_MAX_DOP:
             if (subop == subop::kSET_MAX_DOP_REG) {
+                w = replace_s1(w, map_r(s1));
+            }
+            return w;
+        case Opcode::OP_GRAPH_KERNEL:
+            if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL) {
                 w = replace_s1(w, map_r(s1));
             }
             return w;
@@ -5872,6 +6015,16 @@ bool mark_insn_reads(
             return true;
         case Opcode::OP_WALK:
             f_mask |= static_cast<uint16_t>(1u << s1);
+            if (masked) f_mask |= static_cast<uint16_t>(1u << s3);
+            return true;
+        case Opcode::OP_GRAPH_KERNEL:
+            if (subop == subop::kGRAPH_KERNEL_BFS_LEVELS ||
+                subop == subop::kGRAPH_KERNEL_BFS_PARENT ||
+                subop == subop::kGRAPH_KERNEL_SSSP_DELTA) {
+                f_mask |= static_cast<uint16_t>(1u << s1);
+            } else if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL) {
+                r_mask |= static_cast<uint16_t>(1u << s1);
+            }
             if (masked) f_mask |= static_cast<uint16_t>(1u << s3);
             return true;
         case Opcode::OP_WALK_FILTERED:

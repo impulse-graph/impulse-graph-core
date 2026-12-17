@@ -153,10 +153,10 @@ VM_OP_CASE(WALK) {
         VM_DISPATCH();
     }
 
-    // Fast level-synchronous dense bitset BFS path for forward walks (subops 0, 3, 4, 7)
-    // when target domain fits in <= 4M nodes; rewinds arena & falls back to sparse path on tight arena.
+    // Fast level-synchronous dense bitset BFS path for forward walks (subops 0, 3, 4, 7);
+    // rewinds arena & falls back to sparse path on tight arena.
     if ((subop == 0u || subop == 3u || subop == 4u || subop == 7u) &&
-        out_card > 0ULL && out_card <= (1ULL << 22)) {
+        out_card > 0ULL && out_card <= static_cast<uint64_t>(UINT32_MAX)) {
         const uint32_t n_out = static_cast<uint32_t>(out_card);
         const size_t n_words = (static_cast<size_t>(n_out) + 63u) >> 6;
         const size_t saved_mark = ws.arena.pos;
@@ -189,7 +189,58 @@ VM_OP_CASE(WALK) {
             uint32_t vis_cnt = 0u;
             bool oob_err = false;
 
-            auto expand_bitset_level = [&](size_t min_w, size_t max_w) {
+            const bool can_dobfs_pull = (rel->has_csc && rel->csc_row_off_raw != nullptr &&
+                                         rel->csc_col_idx_raw != nullptr && rel->src_dom == rel->tgt_dom &&
+                                         n_out >= 1024u);
+            const uint64_t last_word_mask = ((n_out & 63u) != 0u) ? ((1ULL << (n_out & 63u)) - 1ULL) : ~0ULL;
+
+            auto expand_bitset_level = [&](size_t min_w, size_t max_w, uint32_t cur_cnt) {
+                // Beamer DOBFS bottom-up pull pass when frontier is dense (> 5% of V) and CSC is available
+                if (can_dobfs_pull && cur_cnt > (n_out / 20u)) {
+                    const uint32_t csc_rows = rel->csc_row_off_len;
+                    const uint32_t eff_dop = vm_effective_dop(ws.state.max_dop, ws.geometry.max_dop);
+                    auto pull_range = [&](size_t w_lo, size_t w_hi, std::atomic<bool>* par_oob) noexcept {
+                        for (size_t w = w_lo; w < w_hi; ++w) {
+                            uint64_t blocked = vis_bits[w] | (excl_bits ? excl_bits[w] : 0ULL);
+                            uint64_t unvis = ~blocked;
+                            if (w + 1u == n_words) unvis &= last_word_mask;
+                            if (!unvis) continue;
+                            const uint32_t base = static_cast<uint32_t>(w << 6);
+                            uint64_t hit = 0ULL;
+                            do {
+                                uint32_t b = static_cast<uint32_t>(std::countr_zero(unvis));
+                                unvis &= (unvis - 1ULL);
+                                uint32_t v = base + b;
+                                if (v + 1u >= csc_rows) continue;
+                                uint32_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
+                                if (p0 > p1 || p1 > col_len) {
+                                    if (par_oob) par_oob->store(true, std::memory_order_relaxed);
+                                    else oob_err = true;
+                                    return;
+                                }
+                                for (uint32_t p = p0; p < p1; ++p) {
+                                    uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
+                                    if (u < n_out && ((cur_bits[u >> 6] >> (u & 63u)) & 1ULL) != 0ULL) {
+                                        hit |= (1ULL << b);
+                                        break; // Early-break on first active incoming neighbor!
+                                    }
+                                }
+                            } while (unvis != 0ULL);
+                            if (hit) next_bits[w] |= hit;
+                        }
+                    };
+                    if (eff_dop > 1u && n_words >= 64u) {
+                        std::atomic<bool> par_oob{false};
+                        vm_parallel_for_chunks(eff_dop, static_cast<uint32_t>(n_words), 16u,
+                            [&](uint32_t, uint32_t lo, uint32_t hi) noexcept {
+                                pull_range(static_cast<size_t>(lo), static_cast<size_t>(hi), &par_oob);
+                            });
+                        if (par_oob.load(std::memory_order_acquire)) oob_err = true;
+                    } else {
+                        pull_range(0u, n_words, nullptr);
+                    }
+                    return;
+                }
                 if (fast32_mmap) {
                     for (size_t w = min_w; w <= max_w; ++w) {
                         uint64_t word = cur_bits[w];
@@ -264,8 +315,9 @@ VM_OP_CASE(WALK) {
                 }
             };
 
-            auto merge_next_level = [&](size_t& out_min_w, size_t& out_max_w) {
+            auto merge_next_level = [&](size_t& out_min_w, size_t& out_max_w, uint32_t& out_cur_cnt) {
                 size_t nmin = n_words, nmax = 0u;
+                uint32_t ccnt = 0u;
                 if (!excl_bits) {
                     for (size_t w = 0; w < n_words; ++w) {
                         uint64_t nw = next_bits[w] & ~vis_bits[w];
@@ -275,7 +327,9 @@ VM_OP_CASE(WALK) {
                             vis_bits[w] |= nw;
                             if (nmin > w) nmin = w;
                             nmax = w;
-                            vis_cnt += static_cast<uint32_t>(std::popcount(nw));
+                            uint32_t pc = static_cast<uint32_t>(std::popcount(nw));
+                            ccnt += pc;
+                            vis_cnt += pc;
                         }
                     }
                 } else {
@@ -287,12 +341,15 @@ VM_OP_CASE(WALK) {
                             vis_bits[w] |= nw;
                             if (nmin > w) nmin = w;
                             nmax = w;
-                            vis_cnt += static_cast<uint32_t>(std::popcount(nw));
+                            uint32_t pc = static_cast<uint32_t>(std::popcount(nw));
+                            ccnt += pc;
+                            vis_cnt += pc;
                         }
                     }
                 }
                 out_min_w = nmin;
                 out_max_w = nmax;
+                out_cur_cnt = ccnt;
             };
 
             if (subop == 0u) {
@@ -377,17 +434,19 @@ VM_OP_CASE(WALK) {
                     }
                 }
                 size_t min_w = n_words, max_w = 0u;
-                merge_next_level(min_w, max_w);
+                uint32_t cur_cnt = 0u;
+                merge_next_level(min_w, max_w, cur_cnt);
                 while (min_w <= max_w) {
-                    expand_bitset_level(min_w, max_w);
+                    expand_bitset_level(min_w, max_w, cur_cnt);
                     if (oob_err) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                    merge_next_level(min_w, max_w);
+                    merge_next_level(min_w, max_w, cur_cnt);
                 }
                 st_flag = true;
             } else if (subop == 4u) { // fixpoint_star
                 std::memset(cur_bits, 0, n_words * sizeof(uint64_t));
                 std::memset(next_bits, 0, n_words * sizeof(uint64_t));
                 size_t min_w = n_words, max_w = 0u;
+                uint32_t cur_cnt = 0u;
                 for (uint32_t i = 0; i < s_src_len; ++i) {
                     uint32_t u = s_src[i];
                     if (u >= n_out) continue;
@@ -400,12 +459,13 @@ VM_OP_CASE(WALK) {
                         if (min_w > wi) min_w = wi;
                         if (max_w < wi) max_w = wi;
                         ++vis_cnt;
+                        ++cur_cnt;
                     }
                 }
                 while (min_w <= max_w) {
-                    expand_bitset_level(min_w, max_w);
+                    expand_bitset_level(min_w, max_w, cur_cnt);
                     if (oob_err) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                    merge_next_level(min_w, max_w);
+                    merge_next_level(min_w, max_w, cur_cnt);
                 }
                 st_flag = true;
             } else { // subop == 7u: fwd_bounded k
@@ -423,14 +483,15 @@ VM_OP_CASE(WALK) {
                     }
                 }
                 size_t min_w = n_words, max_w = 0u;
-                merge_next_level(min_w, max_w);
+                uint32_t cur_cnt = 0u;
+                merge_next_level(min_w, max_w, cur_cnt);
                 if (min_w > max_w) {
                     converged = true;
                 } else {
                     for (uint16_t hop = 1u; hop < imm_hi; ++hop) {
-                        expand_bitset_level(min_w, max_w);
+                        expand_bitset_level(min_w, max_w, cur_cnt);
                         if (oob_err) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        merge_next_level(min_w, max_w);
+                        merge_next_level(min_w, max_w, cur_cnt);
                         if (min_w > max_w) {
                             converged = true;
                             break;
@@ -509,7 +570,7 @@ VM_OP_CASE(WALK) {
 
     // Fast dense bitset path for reverse 1-hop walk (subop 1) directly over off-heap CSC
     if (subop == 1u && rel->csc_row_off_raw != nullptr &&
-        out_card > 0ULL && out_card <= (1ULL << 22)) {
+        out_card > 0ULL && out_card <= static_cast<uint64_t>(UINT32_MAX)) {
         const uint32_t n_out = static_cast<uint32_t>(out_card);
         const size_t n_words = (static_cast<size_t>(n_out) + 63u) >> 6;
         const size_t saved_mark = ws.arena.pos;

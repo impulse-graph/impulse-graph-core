@@ -88,6 +88,12 @@ VM_OP_CASE(LANE_STATE_WALK) {
     uint64_t hits = 0ULL;
     if (!is_rev) {
         for (uint32_t u = 0; u < ls->length; ++u) {
+            const uint8_t* u_valid = ls->ls_valid + static_cast<size_t>(u) * k;
+            bool u_active = false;
+            for (uint32_t l = 0; l < k; ++l) {
+                if (u_valid[l] != 0u) { u_active = true; break; }
+            }
+            if (!u_active) continue;
             if (rel->row_off_len == 0u || u >= rel->row_off_len - 1u) continue;
             for (uint32_t e = rel->csr_row_off(u); e < rel->csr_row_off(u + 1u); ++e) {
                 uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
@@ -98,6 +104,12 @@ VM_OP_CASE(LANE_STATE_WALK) {
         }
     } else {
         for (uint32_t v = 0; v < ls->length; ++v) {
+            const uint8_t* v_valid = ls->ls_valid + static_cast<size_t>(v) * k;
+            bool v_active = false;
+            for (uint32_t l = 0; l < k; ++l) {
+                if (v_valid[l] != 0u) { v_active = true; break; }
+            }
+            if (!v_active) continue;
             if (rel->csc_row_off_len == 0u || v >= rel->csc_row_off_len - 1u) continue;
             for (uint32_t p = rel->csc_row_off(v); p < rel->csc_row_off(v + 1u); ++p) {
                 uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));

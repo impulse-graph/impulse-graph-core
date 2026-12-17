@@ -2377,6 +2377,116 @@ static void test_impscm_spmv_dag_and_fixpoint() {
     std::printf("test_impscm_spmv_dag_and_fixpoint: PASS\n");
 }
 
+static void test_graph_kernel_p0_zero_copy_and_parity() {
+    // Build a V=2200 symmetric simple undirected graph exercising:
+    // - Giant component (0..2099) with hub vertex 0 connected to 1..400 (deg=400, triggers lv > 16*lu DODG binary search)
+    //   plus chain 1-2-3-...-2099 (forms 399 triangles with hub 0, triggers Afforest Phase 2 modal skip at V >= 2048)
+    // - Secondary K4 component (2100..2103: core=3, 4 triangles, 3 tris/node)
+    // - Isolated vertices (2104..2199: core=0, 0 triangles)
+    constexpr uint32_t V = 2200;
+    std::vector<std::vector<uint32_t>> adj(V);
+    auto add_undir = [&](uint32_t u, uint32_t v) {
+        adj[u].push_back(v);
+        adj[v].push_back(u);
+    };
+    for (uint32_t i = 1; i <= 400; ++i) add_undir(0, i);
+    for (uint32_t i = 1; i < 2099; ++i) add_undir(i, i + 1);
+    for (uint32_t a = 2100; a <= 2103; ++a)
+        for (uint32_t b = a + 1; b <= 2103; ++b)
+            add_undir(a, b);
+
+    std::vector<uint32_t> row_off(V + 1, 0);
+    std::vector<uint64_t> col_tgt;
+    for (uint32_t u = 0; u < V; ++u) {
+        std::sort(adj[u].begin(), adj[u].end());
+        adj[u].erase(std::unique(adj[u].begin(), adj[u].end()), adj[u].end());
+        row_off[u] = static_cast<uint32_t>(col_tgt.size());
+        for (uint32_t v : adj[u]) col_tgt.push_back(v);
+    }
+    row_off[V] = static_cast<uint32_t>(col_tgt.size());
+
+    auto run_with_features = [&](uint64_t feat_bits,
+                                 uint16_t dop,
+                                 std::vector<int64_t>& out_cc,
+                                 std::vector<int64_t>& out_kcore,
+                                 std::vector<uint32_t>& out_kfront,
+                                 uint64_t& out_tri_tot,
+                                 std::vector<int64_t>& out_tri_vec) {
+        uint64_t dom_cards[1] = { V };
+        VmRelView rel{};
+        rel.rel_id = 0;
+        rel.src_dom = 0;
+        rel.tgt_dom = 0;
+        rel.row_offsets = row_off.data();
+        rel.row_off_len = V + 1;
+        rel.col_targets = col_tgt.data();
+        rel.col_tgt_len = static_cast<uint32_t>(col_tgt.size());
+        rel.has_csr = true;
+        rel.section_features = feat_bits;
+
+        VmSnapshotView sv{};
+        sv.domain_cards = dom_cards;
+        sv.domain_count = 1;
+        sv.relations = &rel;
+        sv.relation_count = 1;
+
+        std::vector<uint64_t> prog = {
+            enc(0x14, 0, 0, 0, 0, 0, 0, dop),          // OP_SET_MAX_DOP.imm dop
+            enc(0x3B, 0, 0, 0, 0, 0, 0, 0),            // V0 = cc_afforest(rel=0)
+            enc(0x3B, 0, 1, 1, 0, 0, 0, 0),            // V1 = kcore_nums(rel=0)
+            enc(0x3B, 0, 2, 0, 0, 0, 0, (3u << 16)),   // F0 = kcore_frontier(rel=0, k=3)
+            enc(0x3B, 0, 3, 0, 0, 0, 0, 0),            // R0 = tri_count_total(rel=0)
+            enc(0x3B, 0, 4, 2, 0, 0, 0, 0),            // V2 = tri_count_vec(rel=0)
+            enc(0x00, 0, 0, 0, 0, 0, 0, 0),            // HALT
+        };
+        auto impb = build_impb(prog);
+        // Tight O(V) scratch when SIMPLE_UNDIRECTED is set; larger when fallback builds 2*E copy
+        const size_t arena_sz = (feat_bits != 0ULL) ? (256u * 1024u) : (2u * 1024u * 1024u);
+        std::vector<uint8_t> buf(arena_sz + 128u, 0);
+        void* aligned_buf = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(buf.data()) + 127u) & ~uintptr_t(127u));
+        impulse_vm_workspace_t* ws = nullptr;
+        CHECK(impulse_workspace_init(aligned_buf, arena_sz, &ws) == IMPULSE_VM_OK);
+        CHECK(execute_words_internal(prog.data(), prog.size(), &sv, *ws, 1000, 0u, true) == IMPULSE_VM_OK);
+
+        out_cc.assign(ws->v_regs[0]->i64_data, ws->v_regs[0]->i64_data + V);
+        out_kcore.assign(ws->v_regs[1]->i64_data, ws->v_regs[1]->i64_data + V);
+        const uint32_t* fptr = nullptr;
+        uint32_t flen = 0;
+        CHECK(ws->f_regs[0].materialize_1bit(ws->arena, &fptr, &flen));
+        out_kfront.assign(fptr, fptr + flen);
+        out_tri_tot = ws->read_r_raw(0);
+        out_tri_vec.assign(ws->v_regs[2]->i64_data, ws->v_regs[2]->i64_data + V);
+    };
+
+    std::vector<int64_t> cc0, kc0, tv0, cc1, kc1, tv1, cc4, kc4, tv4, cc8, kc8, tv8;
+    std::vector<uint32_t> kf0, kf1, kf4, kf8;
+    uint64_t tt0 = 0, tt1 = 0, tt4 = 0, tt8 = 0;
+    run_with_features(0ULL, 1u, cc0, kc0, kf0, tt0, tv0);
+    run_with_features(IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED, 1u, cc1, kc1, kf1, tt1, tv1);
+    run_with_features(IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED, 4u, cc4, kc4, kf4, tt4, tv4);
+    run_with_features(IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED, 8u, cc8, kc8, kf8, tt8, tv8);
+
+    // Exact bit-for-bit parity across fallback, SIMPLE_UNDIRECTED (dop=1), dop=4, and dop=8!
+    CHECK(cc0 == cc1 && cc1 == cc4 && cc4 == cc8);
+    CHECK(kc0 == kc1 && kc1 == kc4 && kc4 == kc8);
+    CHECK(kf0 == kf1 && kf1 == kf4 && kf4 == kf8);
+    CHECK(tt0 == tt1 && tt1 == tt4 && tt4 == tt8);
+    CHECK(tv0 == tv1 && tv1 == tv4 && tv4 == tv8);
+
+    // Verify exact mathematical answers:
+    // - 399 triangles in giant component (hub 0 with chain 1..400) + 4 triangles in K4 = 403 total
+    CHECK(tt1 == 403ULL);
+    CHECK(tv1[0] == 399);
+    CHECK(tv1[2100] == 3 && tv1[2103] == 3);
+    CHECK(tv1[2104] == 0);
+    // - Components: 0..2099 -> 0, 2100..2103 -> 2100, 2104 -> 2104
+    CHECK(cc1[0] == 0 && cc1[2099] == 0 && cc1[2100] == 2100 && cc1[2103] == 2100 && cc1[2104] == 2104);
+    // - 3-core frontier: ONLY K4 {2100, 2101, 2102, 2103} (hub 0 + chain 1..400 is 2-core!)
+    CHECK(kf1.size() == 4u && kf1[0] == 2100u && kf1[3] == 2103u);
+    CHECK(kc1[0] == 2 && kc1[2099] == 1 && kc1[2100] == 3 && kc1[2104] == 0);
+    std::printf("test_graph_kernel_p0_zero_copy_and_parity: PASS\n");
+}
+
 int main() {
     test_xxh3_known_answers();
     test_workspace_guards_and_zero_malloc();
@@ -2397,6 +2507,7 @@ int main() {
     test_swe_sweep_spmv_fixpoint_dag_compact_and_spill();
     test_memory_planner_183_tight_and_sound();
     test_impscm_spmv_dag_and_fixpoint();
+    test_graph_kernel_p0_zero_copy_and_parity();
     std::printf("test_vm: ALL PASSED\n");
     return 0;
 }

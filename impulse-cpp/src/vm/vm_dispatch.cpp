@@ -14,6 +14,7 @@
 #include "opcodes/shared/vm_decimal64.hpp"
 #include "opcodes/shared/p2_helpers.hpp"
 #include "opcodes/shared/p3_helpers.hpp"
+#include "opcodes/shared/vm_parallel.hpp"
 #include "opcodes/shared/p4_helpers.hpp"
 #include "opcodes/shared/p5_helpers.hpp"
 #include "impulse_graph_internal.hpp"
@@ -721,6 +722,7 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
             rels[r].coo_src_width = src_w;
             rels[r].coo_tgt_width = tgt_w;
             rels[r].coo_order = rd.coo_order;
+            rels[r].section_features = rd.section_features;
 
             if (rd.node_count >= UINT32_MAX || rd.edge_count > UINT32_MAX) {
                 return false;
