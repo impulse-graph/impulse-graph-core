@@ -1142,12 +1142,19 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                 case Opcode::OP_GRAPH_KERNEL: {
                     const auto* rel = lookup_rel(imm_lo);
                     uint64_t c = (rel != nullptr) ? lookup_dom_card(rel->src_domain_id, nullptr) : max_dom_card;
+                    const size_t e_cnt = (rel != nullptr) ? static_cast<size_t>(rel->edge_count) : 0u;
                     if (subop >= 5u && subop <= 15u) {
                         if (subop != 12u && !v_slot_bound_for(c, 0u, 0u, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
-                        // Fixed O(V) scratch: bfs/sssp/pagerank/scc/topo/lpa/boruvka/ppr/link_pred (<= 32 * V B)
+                        // Fixed O(V) scratch (<= 32 * V B); subop 11 (LPA) also allocates 4 * max_deg <= 4 * E for multigraphs
                         size_t p0_tmp = 0u;
                         if (!safe_mul(static_cast<size_t>(c) + 64u, 32u, &p0_tmp)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
-                        inst_non_rewound_tmp = p0_tmp;
+                        if (subop == 11u && e_cnt > 0u) {
+                            size_t lpa_nbr = 0u;
+                            if (!safe_mul(e_cnt, 4u, &lpa_nbr) || !safe_add_inplace(p0_tmp, lpa_nbr)) {
+                                return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                            }
+                        }
+                        inst_rewound = p0_tmp;
                         break;
                     }
                     if (subop == 0u || subop == 1u || subop == 4u) {
@@ -1155,28 +1162,43 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                     } else if (subop == 2u) {
                         if (!f_slot_bound_for(c, false, &inst_persist)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                     }
-                    // Undirected symmetric adjacency buffer: (c + 1) * 4 + 2 * E * 4
-                    size_t sym_off = 0u, sym_adj = 0u;
-                    if (!safe_mul(static_cast<size_t>(c) + 1u, 4u, &sym_off)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
-                    if (rel != nullptr && !safe_mul(static_cast<size_t>(rel->edge_count), 8u, &sym_adj)) {
-                        return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (subop == 0u) {
+                        // Afforest CC uses strictly 4 * V bytes of rewound parent[] scratch
+                        if (!safe_mul(static_cast<size_t>(c) + 16u, 4u, &inst_rewound)) {
+                            return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        }
+                        break;
                     }
-                    if (!safe_add(sym_off, sym_adj, &inst_non_rewound_tmp)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
-                    if (subop == 1u || subop == 2u) {
-                        size_t kcore_tmp = 0u;
-                        if (!safe_mul(static_cast<size_t>(c), 16u, &kcore_tmp) ||
-                            !safe_add_inplace(inst_non_rewound_tmp, kcore_tmp)) {
+                    // Undirected symmetric adjacency buffer (8 * E + 4 * (V + 1)) + per-subop transient arrays
+                    size_t sym_off = 0u, sym_adj = 0u, tmp_total = 0u;
+                    if (!safe_mul(static_cast<size_t>(c) + 1u, 4u, &sym_off)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (!safe_mul(e_cnt, 8u, &sym_adj)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (!safe_add(sym_off, sym_adj, &tmp_total)) return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                    if (subop == 1u) {
+                        // kcore_nums: cur/adj_len/deg/core/removed/bin/pos/vert <= 36 * V + 64 B
+                        size_t extra = 0u;
+                        if (!safe_mul(static_cast<size_t>(c) + 16u, 36u, &extra) ||
+                            !safe_add_inplace(tmp_total, extra)) {
+                            return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+                        }
+                    } else if (subop == 2u) {
+                        // kcore_frontier: cur/adj_len/deg/queue/removed/surv <= 28 * V + 64 B
+                        size_t extra = 0u;
+                        if (!safe_mul(static_cast<size_t>(c) + 16u, 28u, &extra) ||
+                            !safe_add_inplace(tmp_total, extra)) {
                             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         }
                     } else if (subop == 3u || subop == 4u) {
+                        // tri_count: cur/adj_len/tri_u + dop * bitset <= 24 * V + 64 + dop * ceil(V/8)
                         size_t tri_a = 0u, tri_b = 0u;
-                        if (!safe_mul(static_cast<size_t>(c), 8u, &tri_a) ||
+                        if (!safe_mul(static_cast<size_t>(c) + 16u, 24u, &tri_a) ||
                             !safe_mul(static_cast<size_t>(dop), (static_cast<size_t>(c) + 7u) / 8u, &tri_b) ||
-                            !safe_add_inplace(inst_non_rewound_tmp, tri_a) ||
-                            !safe_add_inplace(inst_non_rewound_tmp, tri_b)) {
+                            !safe_add_inplace(tmp_total, tri_a) ||
+                            !safe_add_inplace(tmp_total, tri_b)) {
                             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         }
                     }
+                    inst_rewound = tmp_total;
                     break;
                 }
 

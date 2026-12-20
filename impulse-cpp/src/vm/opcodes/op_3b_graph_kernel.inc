@@ -29,6 +29,9 @@ VM_OP_CASE(GRAPH_KERNEL) {
     auto node_in = [&](uint32_t u) noexcept -> bool {
         return f_mask == nullptr || f_mask->contains_1bit(u);
     };
+    const bool has_valid_csc = (rel->has_csc && rel->csc_row_off_raw != nullptr &&
+                                static_cast<uint64_t>(rel->csc_row_off_len) >= n64 + 1ULL);
+    const size_t full_mark = ws.arena.pos;
 
     // -------------------------------------------------------------------------
     // Subop 0: .cc_afforest — Zero-copy direct-CSR Afforest with neighbor
@@ -41,7 +44,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
         int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if ((n > 0u && !out) || !vbits || !ov) { ws.arena.pos = full_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
         const size_t tmp_mark = ws.arena.pos;
         uint32_t* parent = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
@@ -102,7 +105,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                         if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
                         const uint32_t e0 = rel->csr_row_off(u);
                         const uint32_t e1 = rel->csr_row_off(u + 1u);
-                        if (e0 + r < e1) {
+                        if (e1 > e0 && r < e1 - e0) {
                             const uint64_t v64 = rel->csr_col_tgt(e0 + r);
                             if (v64 < n) {
                                 const uint32_t v = static_cast<uint32_t>(v64);
@@ -117,7 +120,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                     if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
                     const uint32_t e0 = rel->csr_row_off(u);
                     const uint32_t e1 = rel->csr_row_off(u + 1u);
-                    if (e0 + r < e1) {
+                    if (e1 > e0 && r < e1 - e0) {
                         const uint64_t v64 = rel->csr_col_tgt(e0 + r);
                         if (v64 < n) {
                             const uint32_t v = static_cast<uint32_t>(v64);
@@ -168,7 +171,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                     if (skip_modal && vm_atomic_load_u32(&parent[u]) == modal_root) continue;
                     const uint32_t e0 = rel->csr_row_off(u);
                     const uint32_t e1 = rel->csr_row_off(u + 1u);
-                    const uint32_t e_start = (e0 + kNeighborRounds < e1) ? (e0 + kNeighborRounds) : e1;
+                    const uint32_t e_start = (e1 > e0 && kNeighborRounds < e1 - e0) ? (e0 + kNeighborRounds) : e1;
                     for (uint32_t e = e_start; e < e1; ++e) {
                         const uint64_t v64 = rel->csr_col_tgt(e);
                         if (v64 < n) {
@@ -185,7 +188,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 if (skip_modal && parent[u] == modal_root) continue;
                 const uint32_t e0 = rel->csr_row_off(u);
                 const uint32_t e1 = rel->csr_row_off(u + 1u);
-                const uint32_t e_start = (e0 + kNeighborRounds < e1) ? (e0 + kNeighborRounds) : e1;
+                const uint32_t e_start = (e1 > e0 && kNeighborRounds < e1 - e0) ? (e0 + kNeighborRounds) : e1;
                 for (uint32_t e = e_start; e < e1; ++e) {
                     const uint64_t v64 = rel->csr_col_tgt(e);
                     if (v64 < n) {
@@ -459,17 +462,20 @@ VM_OP_CASE(GRAPH_KERNEL) {
         // Copy survivors into a tiny stack/arena slice after rewinding? Better: init_from_sorted_ids copies into ws.arena;
         // if we copy queue[0..cnt) to a temporary or just move it down before init:
         if (cnt > 0u) {
+            // Copy survivors down before init_from_sorted_ids; rewind fully on failure so no scratch leaks.
             const size_t aligned_mark = (tmp_mark + 7u) & ~size_t(7u);
             std::memmove(ws.arena.base + aligned_mark, queue, static_cast<size_t>(cnt) * sizeof(uint32_t));
             const uint32_t* surv = reinterpret_cast<const uint32_t*>(ws.arena.base + aligned_mark);
             ws.arena.pos = aligned_mark + ((static_cast<size_t>(cnt) * sizeof(uint32_t) + 7u) & ~size_t(7u));
             if (!ws.f_regs[dst].init_from_sorted_ids(ws.arena, dom, n64, surv, cnt, ws.geometry, true)) {
+                ws.arena.pos = full_mark;
                 ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 VM_DISPATCH();
             }
         } else {
             ws.arena.pos = tmp_mark;
             if (!ws.f_regs[dst].init_from_sorted_ids(ws.arena, dom, n64, nullptr, 0u, ws.geometry, true)) {
+                ws.arena.pos = full_mark;
                 ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                 VM_DISPATCH();
             }
@@ -526,7 +532,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                         const uint32_t sv = row_start(v), lv = row_len(v);
                         if (lv < 2u) continue;
                         uint64_t v_tris = 0ULL;
-                        if (lv > lu * 16u) {
+                        if (static_cast<uint64_t>(lv) > static_cast<uint64_t>(lu) * 16ULL) {
                             for (uint32_t iu = 0u; iu < lu; ++iu) {
                                 const uint32_t wn = nbr_at(su + iu);
                                 if (wn < n && higher(v, wn) && sorted_contains_row(sv, lv, wn)) {
@@ -570,7 +576,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
 
                 // Intersect sorted N(u) and N(v); count w with higher(v, w)
                 // Because higher(u, v), lu <= lv always holds!
-                if (lv > lu * 16u) {
+                if (static_cast<uint64_t>(lv) > static_cast<uint64_t>(lu) * 16ULL) {
                     // Skewed degrees: iterate smaller N(u), binary search into larger N(v)
                     for (uint32_t iu = 0u; iu < lu; ++iu) {
                         const uint32_t wn = nbr_at(su + iu);
@@ -643,7 +649,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
         int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if ((n > 0u && !out) || !vbits || !ov) { ws.arena.pos = full_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
         const size_t tmp_mark = ws.arena.pos;
         const size_t bwords = (static_cast<size_t>(n) + 63u) >> 6;
@@ -674,7 +680,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
             }
         }
 
-        const uint32_t max_depth = (imm_hi == 0u) ? UINT32_MAX : static_cast<uint32_t>(imm_hi);
+        const uint32_t max_depth = (imm_hi == 0u) ? static_cast<uint32_t>(INT32_MAX) : static_cast<uint32_t>(imm_hi);
         const uint32_t eff_dop = vm_effective_dop(ws.state.max_dop, ws.geometry.max_dop);
         uint32_t depth = 0u;
         while (cur_cnt > 0ULL && depth < max_depth) {
@@ -682,7 +688,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
             std::memset(next_bits, 0, bwords * sizeof(uint64_t));
             uint64_t next_cnt = 0ULL;
 
-            const bool use_pull = (rel->has_csc && rel->csc_row_off_len >= n + 1u && cur_cnt * 14ULL > n);
+            const bool use_pull = (has_valid_csc && cur_cnt * 14ULL > n);
             if (use_pull) {
                 if (eff_dop > 1u && n >= 2048u) {
                     uint64_t thread_cnts[64] = {};
@@ -692,7 +698,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                             uint64_t local_cnt = 0ULL;
                             for (uint32_t w_idx = w_lo; w_idx < w_hi; ++w_idx) {
                                 const uint32_t v_base = w_idx << 6;
-                                const uint32_t v_end = (v_base + 64u < n) ? (v_base + 64u) : n;
+                                const uint32_t v_end = (n - v_base < 64u) ? n : (v_base + 64u);
                                 uint64_t out_w = 0ULL;
                                 for (uint32_t v = v_base; v < v_end; ++v) {
                                     if (level[v] != -1 || !node_in(v)) continue;
@@ -820,7 +826,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
         double* out = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if ((n > 0u && !out) || !vbits || !ov) { ws.arena.pos = full_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
         const size_t tmp_mark = ws.arena.pos;
         uint32_t* heap = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
@@ -918,8 +924,8 @@ VM_OP_CASE(GRAPH_KERNEL) {
                     }
                     ew = p2_read_numeric_as_f64(*weight_col, static_cast<uint32_t>(e));
                 }
-                if (std::isnan(ew) || ew < 0.0) {
-                    ws.arena.pos = tmp_mark;
+                if (!std::isfinite(ew) || ew < 0.0) {
+                    ws.arena.pos = full_mark;
                     ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
                     VM_DISPATCH();
                 }
@@ -963,7 +969,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
         double* out = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if ((n > 0u && !out) || !vbits || !ov) { ws.arena.pos = full_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
         const size_t tmp_mark = ws.arena.pos;
         double* r_buf = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
@@ -1003,7 +1009,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
             double* r_next = r_buf;
             for (uint32_t u = 0; u < n; ++u) r_cur[u] = node_in(u) ? inv_n : 0.0;
 
-            const bool use_pull = (rel->has_csc && rel->csc_row_off_len >= n + 1u);
+            const bool use_pull = has_valid_csc;
             const uint32_t eff_dop = vm_effective_dop(ws.state.max_dop, ws.geometry.max_dop);
             for (uint32_t it = 0; it < iters; ++it) {
                 double dangling = 0.0;
@@ -1078,7 +1084,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
         // Subop 9: .scc_fb_color — Iterative Kosaraju SCC directly over CSR+CSC
         // (zero topology synthesis, zero recursion, strictly O(V) scratch).
         // ---------------------------------------------------------------------
-        if (!rel->has_csc || rel->csc_row_off_len < n + 1u) {
+        if (!has_valid_csc) {
             ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
             VM_DISPATCH();
         }
@@ -1087,7 +1093,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
         int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if ((n > 0u && !out) || !vbits || !ov) { ws.arena.pos = full_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
         const size_t tmp_mark = ws.arena.pos;
         uint32_t* stk = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
@@ -1190,7 +1196,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
         int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if ((n > 0u && !out) || !vbits || !ov) { ws.arena.pos = full_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
         const size_t tmp_mark = ws.arena.pos;
         uint32_t* in_deg = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
@@ -1289,7 +1295,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
         int64_t* out = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if ((n > 0u && !out) || !vbits || !ov) { ws.arena.pos = full_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
         const size_t tmp_mark = ws.arena.pos;
         uint32_t* lbl = (n > 0u) ? ws.arena.alloc_array<uint32_t>(n, 8) : nullptr;
@@ -1478,8 +1484,8 @@ VM_OP_CASE(GRAPH_KERNEL) {
                         }
                         ew = p2_read_numeric_as_f64(*weight_col, static_cast<uint32_t>(e));
                     }
-                    if (std::isnan(ew) || ew < 0.0) {
-                        ws.arena.pos = tmp_mark;
+                    if (!std::isfinite(ew) || ew < 0.0) {
+                        ws.arena.pos = full_mark;
                         ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
                         VM_DISPATCH();
                     }
@@ -1527,16 +1533,18 @@ VM_OP_CASE(GRAPH_KERNEL) {
             ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
             VM_DISPATCH();
         }
+        static constexpr double kPow10Neg[13] = {
+            1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12
+        };
         const uint32_t exp_k = (imm_hi == 0u) ? 4u : ((imm_hi > 12u) ? 12u : static_cast<uint32_t>(imm_hi));
-        double eps = 1.0;
-        for (uint32_t k = 0; k < exp_k; ++k) eps *= 0.1;
+        const double eps = kPow10Neg[exp_k];
 
         size_t vwords = (static_cast<size_t>(n) + 63u) >> 6;
         if (vwords == 0u) vwords = 1u;
         double* out = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
         auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-        if ((n > 0u && !out) || !vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+        if ((n > 0u && !out) || !vbits || !ov) { ws.arena.pos = full_mark; ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
 
         const size_t tmp_mark = ws.arena.pos;
         double* r_arr = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
