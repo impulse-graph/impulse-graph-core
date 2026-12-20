@@ -9,6 +9,7 @@
 #include "vm/impulse_vm_isa.hpp"
 #include "vm/impulse_impscm.hpp"
 #include "impulse_cypher.hpp"
+#include "impulse_impk.hpp"
 
 extern "C" {
 struct impulse_stmt;
@@ -1654,6 +1655,32 @@ static Napi::Object InitAll(Napi::Env env, Napi::Object exports) {
             ? info[3].As<Napi::Boolean>().Value() : true;
         try {
             std::string impscm_src = impulse::compiler::CypherCompiler::lower_to_impscm(cypher, pmap);
+            auto res = impulse::compiler::ImpScmCompiler::compile(impscm_src, snap, enable_opt);
+            Napi::Object out = pack_compile_result(e, res);
+            out.Set("impscmSource", Napi::String::New(e, impscm_src));
+            return out;
+        } catch (const std::exception& ex) {
+            Napi::Error::New(e, ex.what()).ThrowAsJavaScriptException();
+            return e.Null();
+        }
+    }));
+
+    exports.Set("compileImpK", Napi::Function::New(env, [pack_compile_result](const Napi::CallbackInfo& info) -> Napi::Value {
+        Napi::Env e = info.Env();
+        if (info.Length() < 1 || !info[0].IsString()) {
+            Napi::TypeError::New(e, "Expected (script[, snapshot, enableOptimizations])").ThrowAsJavaScriptException();
+            return e.Null();
+        }
+        std::string script = info[0].As<Napi::String>().Utf8Value();
+        const impulse_snapshot_t* snap = nullptr;
+        if (info.Length() >= 2 && !info[1].IsNull() && !info[1].IsUndefined() && info[1].IsObject()) {
+            NodeSnapshot* ns = Napi::ObjectWrap<NodeSnapshot>::Unwrap(info[1].As<Napi::Object>());
+            if (ns) snap = ns->RawSnapshot();
+        }
+        bool enable_opt = (info.Length() >= 3 && info[2].IsBoolean())
+            ? info[2].As<Napi::Boolean>().Value() : true;
+        try {
+            std::string impscm_src = impulse::impk::ImpKCompiler::lower_to_impscm(script, snap);
             auto res = impulse::compiler::ImpScmCompiler::compile(impscm_src, snap, enable_opt);
             Napi::Object out = pack_compile_result(e, res);
             out.Set("impscmSource", Napi::String::New(e, impscm_src));

@@ -213,6 +213,7 @@ if(IMPULSE_BUILD_TESTS)
         test_datalog_compiler
         test_c_statement_api
         test_impscm_mcdc_boundaries
+        test_impk_graph_kernels
         test_impscm_decimal64
         test_impscm_register_reuse
         test_impscm_cse_peephole

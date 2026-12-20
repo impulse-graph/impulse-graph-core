@@ -1,4 +1,5 @@
 #include "vm/impulse_impscm.hpp"
+#include "impulse_impk.hpp"
 #include "../impulse_graph_internal.hpp"
 #include "vm_internal.hpp"
 #include "opcodes/shared/vm_decimal64.hpp"
@@ -6996,6 +6997,32 @@ extern "C" IMPULSE_API int impulse_compile_impscm(
         err_buf,
         err_cap
     );
+}
+
+extern "C" IMPULSE_API int impulse_compile_impk(
+    const char* impk_src,
+    const impulse_snapshot_t* snapshot,
+    int opt_level,
+    uint8_t** out_impb,
+    size_t* out_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!impk_src || !snapshot || !out_impb || !out_len) {
+        if (err_buf && err_cap > 0) {
+            std::snprintf(err_buf, err_cap, "NULL_ARG: impk_src, snapshot, out_impb, out_len required");
+        }
+        return 1;
+    }
+    try {
+        std::string scm = impulse::impk::ImpKCompiler::lower_to_impscm(impk_src, snapshot);
+        return impulse_compile_impscm(scm.c_str(), snapshot, opt_level, out_impb, out_len, err_buf, err_cap);
+    } catch (const std::exception& ex) {
+        if (err_buf && err_cap > 0) {
+            std::snprintf(err_buf, err_cap, "%s", ex.what());
+        }
+        return 1;
+    }
 }
 
 extern "C" IMPULSE_API void impulse_vm_free_bytes(uint8_t* ptr) {

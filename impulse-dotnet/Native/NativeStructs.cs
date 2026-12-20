@@ -180,3 +180,19 @@ public unsafe struct ImpulseVmParams
     public ImpulseVmParamBinding* Bindings;
     public uint BindingCount;
 }
+
+/// <summary>
+/// v0.11 ImpulseVM terminal output slot view (impulse_vm_output_view_t).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct ImpulseVmOutputView
+{
+    public ushort Slot;
+    public byte ElemTag;
+    public byte Reserved;
+    public uint Length;
+    public long* I64Data;
+    public double* F64Data;
+    public ulong* ValidBits;
+    public ulong* BoolDataBits;
+}
