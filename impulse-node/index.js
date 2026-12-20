@@ -576,6 +576,113 @@ native.Snapshot.prototype.metadataCount = function () {
   return Object.keys(this.getAllMetadata()).length;
 };
 
+function compileImpK(script, snapshot = null, enableOptimizations = true) {
+  return new CompiledProgram(native.compileImpK(script, snapshot, enableOptimizations));
+}
+
+class GraphKernels {
+  constructor(snapshot) {
+    this._snapshot = snapshot;
+  }
+
+  static _q(s) {
+    return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  }
+
+  static _fmtSeed(seed) {
+    if (Array.isArray(seed)) {
+      return '[' + seed.map((x) => String(x)).join(', ') + ']';
+    }
+    return String(seed);
+  }
+
+  _run(script) {
+    const prog = compileImpK(script, this._snapshot);
+    const out = prog.execute(this._snapshot);
+    return out.r;
+  }
+
+  cc(relation) {
+    return this._run(`r = cc(${GraphKernels._q(relation)})`);
+  }
+
+  kcore(relation) {
+    return this._run(`r = kcore(${GraphKernels._q(relation)})`);
+  }
+
+  kcoreFrontier(relation, k) {
+    return this._run(`r = kcore_frontier(${GraphKernels._q(relation)}, ${k})`);
+  }
+
+  triangles(relation) {
+    return this._run(`r = triangles(${GraphKernels._q(relation)})`);
+  }
+
+  trianglesVec(relation) {
+    return this._run(`r = triangles_vec(${GraphKernels._q(relation)})`);
+  }
+
+  bfsLevels(relation, seed, maxDepth = 0) {
+    const s = GraphKernels._fmtSeed(seed);
+    const args = maxDepth > 0 ? `${GraphKernels._q(relation)}, ${s}, ${maxDepth}` : `${GraphKernels._q(relation)}, ${s}`;
+    return this._run(`r = bfs_levels(${args})`);
+  }
+
+  bfsParent(relation, seed, maxDepth = 0) {
+    const s = GraphKernels._fmtSeed(seed);
+    const args = maxDepth > 0 ? `${GraphKernels._q(relation)}, ${s}, ${maxDepth}` : `${GraphKernels._q(relation)}, ${s}`;
+    return this._run(`r = bfs_parent(${args})`);
+  }
+
+  ssspDelta(relation, seed, weightAttr = null) {
+    const s = GraphKernels._fmtSeed(seed);
+    const args = weightAttr
+      ? `${GraphKernels._q(relation)}, ${s}, ${GraphKernels._q(weightAttr)}`
+      : `${GraphKernels._q(relation)}, ${s}`;
+    return this._run(`r = sssp_delta(${args})`);
+  }
+
+  pagerankPull(relation, damping = 0.85, iters = 20) {
+    return this._run(`r = pagerank_pull(${GraphKernels._q(relation)}, ${damping}, ${iters})`);
+  }
+
+  scc(relation) {
+    return this._run(`r = scc(${GraphKernels._q(relation)})`);
+  }
+
+  topoSort(relation) {
+    return this._run(`r = topo_sort(${GraphKernels._q(relation)})`);
+  }
+
+  lpa(relation, iters = 10) {
+    return this._run(`r = lpa(${GraphKernels._q(relation)}, ${iters})`);
+  }
+
+  msfBoruvka(relation, weightAttr = null) {
+    const args = weightAttr
+      ? `${GraphKernels._q(relation)}, ${GraphKernels._q(weightAttr)}`
+      : GraphKernels._q(relation);
+    return this._run(`r = msf_boruvka(${args})`);
+  }
+
+  pprAcl(relation, seed, alpha = 0.15, epsExp = 4) {
+    const s = GraphKernels._fmtSeed(seed);
+    return this._run(`r = ppr_acl(${GraphKernels._q(relation)}, ${s}, ${alpha}, ${epsExp})`);
+  }
+
+  linkPredCn(relation, srcNode) {
+    return this._run(`r = link_pred_cn(${GraphKernels._q(relation)}, ${srcNode})`);
+  }
+
+  linkPredJaccard(relation, srcNode) {
+    return this._run(`r = link_pred_jaccard(${GraphKernels._q(relation)}, ${srcNode})`);
+  }
+}
+
+native.Snapshot.prototype.kernels = function () {
+  return new GraphKernels(this);
+};
+
 const Opcodes = {
   ...(native.Opcodes || {}),
   SCALAR_DECIMAL_ALU: 0x15,
@@ -602,7 +709,9 @@ module.exports = {
   Decimal64,
   CompiledProgram,
   compileImpScm,
+  compileImpK,
   compileCypher,
+  GraphKernels,
   Opcodes,
   VmStatus,
   AttrType,

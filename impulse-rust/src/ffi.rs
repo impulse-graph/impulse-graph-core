@@ -756,4 +756,358 @@ extern "C" {
         out_composite: *mut *mut impulse_snapshot_t,
     ) -> u32;
     pub fn impulse_composite_builder_destroy(builder: *mut impulse_composite_builder_t);
+
+    // v0.11 ImpScheme & ImpK Compilers
+    pub fn impulse_compile_impscm(
+        impscm_src: *const c_char,
+        snapshot: *const impulse_snapshot_t,
+        opt_level: i32,
+        out_impb: *mut *mut u8,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    pub fn impulse_compile_impk(
+        impk_src: *const c_char,
+        snapshot: *const impulse_snapshot_t,
+        opt_level: i32,
+        out_impb: *mut *mut u8,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    pub fn impulse_vm_free_bytes(ptr: *mut u8);
+}
+
+/// Compile an ImpK (.impk) script against an open C-ABI snapshot handle into validated v0.11 `.impb` bytecode.
+///
+/// # Safety
+/// `snapshot` must be a valid pointer returned by `impulse_snapshot_open`.
+pub unsafe fn compile_impk(
+    script: &str,
+    snapshot: *const impulse_snapshot_t,
+) -> Result<Vec<u8>, String> {
+    let c_script = std::ffi::CString::new(script).map_err(|e| e.to_string())?;
+    let mut out_ptr: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let mut err_buf = [0u8; 512];
+    let rc = impulse_compile_impk(
+        c_script.as_ptr(),
+        snapshot,
+        1,
+        &mut out_ptr,
+        &mut out_len,
+        err_buf.as_mut_ptr() as *mut c_char,
+        err_buf.len(),
+    );
+    if rc != 0 || out_ptr.is_null() {
+        let msg = std::ffi::CStr::from_ptr(err_buf.as_ptr() as *const c_char)
+            .to_string_lossy()
+            .into_owned();
+        return Err(if msg.is_empty() {
+            format!("impulse_compile_impk failed with rc={rc}")
+        } else {
+            msg
+        });
+    }
+    let bytes = std::slice::from_raw_parts(out_ptr, out_len).to_vec();
+    impulse_vm_free_bytes(out_ptr);
+    Ok(bytes)
+}
+
+/// Typed facade over all 16 `OP_GRAPH_KERNEL` (`0x3B`) subops (`0..15`) backed by the C-ABI VM.
+pub struct GraphKernels {
+    snapshot: *const impulse_snapshot_t,
+    scratch_bytes: usize,
+}
+
+impl GraphKernels {
+    /// Create a `GraphKernels` runner bound to an open C-ABI snapshot handle.
+    ///
+    /// # Safety
+    /// `snapshot` must remain valid for the lifetime of this `GraphKernels` instance.
+    pub unsafe fn new(snapshot: *const impulse_snapshot_t) -> Self {
+        Self {
+            snapshot,
+            scratch_bytes: 4 * 1024 * 1024,
+        }
+    }
+
+    pub fn with_scratch_bytes(mut self, bytes: usize) -> Self {
+        self.scratch_bytes = bytes.max(65536);
+        self
+    }
+
+    fn q(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    fn fmt_seeds(seeds: &[u64]) -> String {
+        let inner: Vec<String> = seeds.iter().map(|x| x.to_string()).collect();
+        format!("[{}]", inner.join(", "))
+    }
+
+    fn exec_with_view<T, F>(&self, script: &str, extract: F) -> Result<T, String>
+    where
+        F: FnOnce(&impulse_vm_output_view_t) -> Result<T, String>,
+    {
+        unsafe {
+            let impb = compile_impk(script, self.snapshot)?;
+            let layout =
+                std::alloc::Layout::from_size_align((self.scratch_bytes + 127) & !127, 128)
+                    .map_err(|e| e.to_string())?;
+            let raw_buf = std::alloc::alloc_zeroed(layout);
+            if raw_buf.is_null() {
+                return Err("failed to allocate aligned VM workspace".to_string());
+            }
+            let mut ws: *mut impulse_vm_workspace_t = std::ptr::null_mut();
+            let init_rc =
+                impulse_workspace_init(raw_buf as *mut std::ffi::c_void, layout.size(), &mut ws);
+            if init_rc != 0 || ws.is_null() {
+                std::alloc::dealloc(raw_buf, layout);
+                return Err(format!("impulse_workspace_init failed: rc={init_rc}"));
+            }
+            let params = impulse_vm_params_t {
+                gas_limit: u64::MAX,
+                geometry_override: std::ptr::null(),
+                bindings: std::ptr::null(),
+                binding_count: 0,
+            };
+            let mut out_bytes: usize = 0;
+            let rc = impulse_vm_execute(
+                impb.as_ptr() as *const std::ffi::c_void,
+                impb.len(),
+                self.snapshot,
+                &params,
+                ws,
+                std::ptr::null_mut(),
+                0,
+                &mut out_bytes,
+            );
+            let res = if rc != 0 {
+                Err(format!("impulse_vm_execute failed: rc={rc}"))
+            } else {
+                let mut view = std::mem::zeroed::<impulse_vm_output_view_t>();
+                if impulse_vm_get_output(ws, 0, &mut view) == 0 {
+                    Err("impulse_vm_get_output(0) unavailable".to_string())
+                } else {
+                    extract(&view)
+                }
+            };
+            std::alloc::dealloc(raw_buf, layout);
+            res
+        }
+    }
+
+    fn exec_u64_vec(&self, script: &str) -> Result<Vec<u64>, String> {
+        self.exec_with_view(script, |v| unsafe {
+            if v.i64_data.is_null() {
+                return Ok(Vec::new());
+            }
+            let s = std::slice::from_raw_parts(v.i64_data as *const u64, v.length as usize);
+            Ok(s.to_vec())
+        })
+    }
+
+    fn exec_i64_vec(&self, script: &str) -> Result<Vec<i64>, String> {
+        self.exec_with_view(script, |v| unsafe {
+            if v.i64_data.is_null() {
+                return Ok(Vec::new());
+            }
+            let s = std::slice::from_raw_parts(v.i64_data, v.length as usize);
+            Ok(s.to_vec())
+        })
+    }
+
+    fn exec_f64_vec(&self, script: &str) -> Result<Vec<f64>, String> {
+        self.exec_with_view(script, |v| unsafe {
+            if v.f64_data.is_null() {
+                return Ok(Vec::new());
+            }
+            let s = std::slice::from_raw_parts(v.f64_data, v.length as usize);
+            Ok(s.to_vec())
+        })
+    }
+
+    /// Subop 0: Afforest Weakly Connected Components.
+    pub fn cc(&self, relation: &str) -> Result<Vec<u64>, String> {
+        self.exec_u64_vec(&format!("r = cc({})", Self::q(relation)))
+    }
+
+    /// Subop 1: Exact k-core coreness numbers.
+    pub fn kcore(&self, relation: &str) -> Result<Vec<u64>, String> {
+        self.exec_u64_vec(&format!("r = kcore({})", Self::q(relation)))
+    }
+
+    /// Subop 2: k-core frontier boolean mask (coreness >= k).
+    pub fn kcore_frontier(&self, relation: &str, k: u16) -> Result<Vec<bool>, String> {
+        self.exec_with_view(
+            &format!("r = kcore_frontier({}, {k})", Self::q(relation)),
+            |v| unsafe {
+                let mut out = Vec::with_capacity(v.length as usize);
+                if !v.bool_data_bits.is_null() {
+                    for i in 0..(v.length as usize) {
+                        let word = *v.bool_data_bits.add(i >> 6);
+                        out.push(((word >> (i & 63)) & 1) != 0);
+                    }
+                }
+                Ok(out)
+            },
+        )
+    }
+
+    /// Subop 3: Exact global triangle count.
+    pub fn triangles(&self, relation: &str) -> Result<u64, String> {
+        let v = self.exec_u64_vec(&format!("r = triangles({})", Self::q(relation)))?;
+        v.first()
+            .copied()
+            .ok_or_else(|| "empty scalar output".to_string())
+    }
+
+    /// Subop 4: Per-vertex triangle counts.
+    pub fn triangles_vec(&self, relation: &str) -> Result<Vec<u64>, String> {
+        self.exec_u64_vec(&format!("r = triangles_vec({})", Self::q(relation)))
+    }
+
+    /// Subop 5: Direction-optimizing BFS hop distances (-1 = unreachable).
+    pub fn bfs_levels(
+        &self,
+        relation: &str,
+        seeds: &[u64],
+        max_depth: u16,
+    ) -> Result<Vec<i64>, String> {
+        let script = if max_depth > 0 {
+            format!(
+                "r = bfs_levels({}, {}, {max_depth})",
+                Self::q(relation),
+                Self::fmt_seeds(seeds)
+            )
+        } else {
+            format!(
+                "r = bfs_levels({}, {})",
+                Self::q(relation),
+                Self::fmt_seeds(seeds)
+            )
+        };
+        self.exec_i64_vec(&script)
+    }
+
+    /// Subop 6: Direction-optimizing BFS predecessor tree.
+    pub fn bfs_parent(
+        &self,
+        relation: &str,
+        seeds: &[u64],
+        max_depth: u16,
+    ) -> Result<Vec<i64>, String> {
+        let script = if max_depth > 0 {
+            format!(
+                "r = bfs_parent({}, {}, {max_depth})",
+                Self::q(relation),
+                Self::fmt_seeds(seeds)
+            )
+        } else {
+            format!(
+                "r = bfs_parent({}, {})",
+                Self::q(relation),
+                Self::fmt_seeds(seeds)
+            )
+        };
+        self.exec_i64_vec(&script)
+    }
+
+    /// Subop 7: Delta-stepping SSSP shortest distances.
+    pub fn sssp_delta(
+        &self,
+        relation: &str,
+        seeds: &[u64],
+        weight_attr: Option<&str>,
+    ) -> Result<Vec<f64>, String> {
+        let script = match weight_attr {
+            Some(w) if !w.is_empty() => format!(
+                "r = sssp_delta({}, {}, {})",
+                Self::q(relation),
+                Self::fmt_seeds(seeds),
+                Self::q(w)
+            ),
+            _ => format!(
+                "r = sssp_delta({}, {})",
+                Self::q(relation),
+                Self::fmt_seeds(seeds)
+            ),
+        };
+        self.exec_f64_vec(&script)
+    }
+
+    /// Subop 8: Pull-based PageRank.
+    pub fn pagerank_pull(
+        &self,
+        relation: &str,
+        damping: f64,
+        iters: u16,
+    ) -> Result<Vec<f64>, String> {
+        self.exec_f64_vec(&format!(
+            "r = pagerank_pull({}, {damping}, {iters})",
+            Self::q(relation)
+        ))
+    }
+
+    /// Subop 9: Forward-Backward + Coloring Strongly Connected Components.
+    pub fn scc(&self, relation: &str) -> Result<Vec<u64>, String> {
+        self.exec_u64_vec(&format!("r = scc({})", Self::q(relation)))
+    }
+
+    /// Subop 10: Kahn's topological sort.
+    pub fn topo_sort(&self, relation: &str) -> Result<Vec<u64>, String> {
+        self.exec_u64_vec(&format!("r = topo_sort({})", Self::q(relation)))
+    }
+
+    /// Subop 11: Label Propagation community detection.
+    pub fn lpa(&self, relation: &str, iters: u16) -> Result<Vec<u64>, String> {
+        self.exec_u64_vec(&format!("r = lpa({}, {iters})", Self::q(relation)))
+    }
+
+    /// Subop 12: Boruvka Minimum Spanning Forest total weight.
+    pub fn msf_boruvka(&self, relation: &str, weight_attr: Option<&str>) -> Result<f64, String> {
+        let script = match weight_attr {
+            Some(w) if !w.is_empty() => {
+                format!("r = msf_boruvka({}, {})", Self::q(relation), Self::q(w))
+            }
+            _ => format!("r = msf_boruvka({})", Self::q(relation)),
+        };
+        let v = self.exec_f64_vec(&script)?;
+        v.first()
+            .copied()
+            .ok_or_else(|| "empty scalar output".to_string())
+    }
+
+    /// Subop 13: Andersen-Chung-Lang Personalized PageRank.
+    pub fn ppr_acl(
+        &self,
+        relation: &str,
+        seeds: &[u64],
+        alpha: f64,
+        eps_exp: u16,
+    ) -> Result<Vec<f64>, String> {
+        self.exec_f64_vec(&format!(
+            "r = ppr_acl({}, {}, {alpha}, {eps_exp})",
+            Self::q(relation),
+            Self::fmt_seeds(seeds)
+        ))
+    }
+
+    /// Subop 14: Common Neighbors link prediction from `src_node`.
+    pub fn link_pred_cn(&self, relation: &str, src_node: u64) -> Result<Vec<u64>, String> {
+        self.exec_u64_vec(&format!(
+            "r = link_pred_cn({}, {src_node})",
+            Self::q(relation)
+        ))
+    }
+
+    /// Subop 15: Jaccard link prediction from `src_node`.
+    pub fn link_pred_jaccard(&self, relation: &str, src_node: u64) -> Result<Vec<f64>, String> {
+        self.exec_f64_vec(&format!(
+            "r = link_pred_jaccard({}, {src_node})",
+            Self::q(relation)
+        ))
+    }
 }

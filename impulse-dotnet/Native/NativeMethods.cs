@@ -217,4 +217,25 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(LibName)]
     public static partial uint impulse_vm_get_output_count(nint ws);
+
+    [LibraryImport(LibName)]
+    public static partial int impulse_vm_get_output(
+        nint ws,
+        uint index,
+        out ImpulseVmOutputView outView
+    );
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int impulse_compile_impk(
+        string impkSrc,
+        nint snapshot,
+        int optLevel,
+        out byte* outImpb,
+        out nuint outLen,
+        byte* errBuf,
+        nuint errCap
+    );
+
+    [LibraryImport(LibName)]
+    public static partial void impulse_vm_free_bytes(byte* ptr);
 }

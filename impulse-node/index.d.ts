@@ -293,6 +293,32 @@ export class VmWorkspace {
   computeIctxV2(): { logicalHash: bigint; physicalHash: bigint };
 }
 
+export function compileImpK(
+  script: string,
+  snapshot?: Snapshot | null,
+  enableOptimizations?: boolean
+): CompiledProgram;
+
+export class GraphKernels {
+  constructor(snapshot: Snapshot);
+  cc(relation: string): Array<number | bigint>;
+  kcore(relation: string): Array<number | bigint>;
+  kcoreFrontier(relation: string, k: number): boolean[];
+  triangles(relation: string): number | bigint;
+  trianglesVec(relation: string): Array<number | bigint>;
+  bfsLevels(relation: string, seed: number | bigint | Array<number | bigint>, maxDepth?: number): Array<number | bigint>;
+  bfsParent(relation: string, seed: number | bigint | Array<number | bigint>, maxDepth?: number): Array<number | bigint>;
+  ssspDelta(relation: string, seed: number | bigint | Array<number | bigint>, weightAttr?: string | null): number[];
+  pagerankPull(relation: string, damping?: number, iters?: number): number[];
+  scc(relation: string): Array<number | bigint>;
+  topoSort(relation: string): Array<number | bigint>;
+  lpa(relation: string, iters?: number): Array<number | bigint>;
+  msfBoruvka(relation: string, weightAttr?: string | null): number;
+  pprAcl(relation: string, seed: number | bigint | Array<number | bigint>, alpha?: number, epsExp?: number): number[];
+  linkPredCn(relation: string, srcNode: number | bigint): Array<number | bigint>;
+  linkPredJaccard(relation: string, srcNode: number | bigint): number[];
+}
+
 export const Opcodes: Record<string, number> & {
   SCALAR_DECIMAL_ALU: 0x15;
   VEC_DECIMAL_ALU: 0x58;

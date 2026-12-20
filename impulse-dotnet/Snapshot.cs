@@ -1168,6 +1168,8 @@ public sealed class Snapshot : IDisposable
         return h;
     }
 
+    public Vm.GraphKernels Kernels() => new Vm.GraphKernels(this);
+
     public void Dispose()
     {
         Dispose(disposing: true);

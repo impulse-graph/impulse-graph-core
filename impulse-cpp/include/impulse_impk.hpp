@@ -30,7 +30,22 @@ enum class ImpKOpType {
     VectorMul,           // z = x .* y (OP_EWISE_MULT)
     DegreeNorm,          // d = degree(A) (OP_DEGREE_NORM)
     PageRankStep,        // pr = pagerank_step(A, p, damping)
-    ConnectedComponents, // cc = afforest(A) (OP_CC_AFFOREST)
+    ConnectedComponents, // cc = afforest(A) / cc(A) (OP_GRAPH_KERNEL 0)
+    KCore,               // k = kcore(A) (OP_GRAPH_KERNEL 1)
+    KCoreFrontier,       // f = kcore_frontier(A, k) (OP_GRAPH_KERNEL 2)
+    Triangles,           // t = triangles(A) (OP_GRAPH_KERNEL 3)
+    TrianglesVec,        // tv = triangles_vec(A) (OP_GRAPH_KERNEL 4)
+    BfsLevels,           // d = bfs_levels(A, seed [, max_depth]) (OP_GRAPH_KERNEL 5)
+    BfsParent,           // p = bfs_parent(A, seed [, max_depth]) (OP_GRAPH_KERNEL 6)
+    SsspDelta,           // dist = sssp_delta(A, seed [, "weight"]) (OP_GRAPH_KERNEL 7)
+    PageRankPull,        // pr = pagerank_pull(A, damping [, iters]) (OP_GRAPH_KERNEL 8)
+    Scc,                 // s = scc(A) (OP_GRAPH_KERNEL 9)
+    TopoSort,            // o = topo_sort(A) (OP_GRAPH_KERNEL 10)
+    Lpa,                 // c = lpa(A [, iters]) (OP_GRAPH_KERNEL 11)
+    MsfBoruvka,          // w = msf_boruvka(A [, "weight"]) (OP_GRAPH_KERNEL 12)
+    PprAcl,              // p = ppr_acl(A, seed, alpha [, eps_exp]) (OP_GRAPH_KERNEL 13)
+    LinkPredCn,          // cn = link_pred_cn(A, src_node) (OP_GRAPH_KERNEL 14)
+    LinkPredJaccard,     // j = link_pred_jaccard(A, src_node) (OP_GRAPH_KERNEL 15)
     TopK,                // top = topk(v, k)
     VectorAnnSearch,     // hits = ann_search(rel, q, k, ef_or_fused) (0xCA)
     VectorRerankDot,     // scores = rerank_dot(frontier, q, attr_id, metric) (0xCB)
@@ -91,7 +106,7 @@ struct ImpKStatement {
 
 class ImpKCompiler {
     struct Token {
-        enum Type { IDENT, NUMBER, STRING, EQUALS, PLUS, STAR, LPAREN, RPAREN, LBRACKET, RBRACKET, COMMA, END } type;
+        enum Type { IDENT, PARAM, NUMBER, STRING, EQUALS, PLUS, STAR, LPAREN, RPAREN, LBRACKET, RBRACKET, COMMA, END } type;
         std::string text;
         double value = 0.0;
     };
@@ -147,6 +162,16 @@ class ImpKCompiler {
                 }
                 double val = static_cast<double>(std::stoull(hex_str, nullptr, 16));
                 tokens.push_back({Token::NUMBER, hex_str, val});
+            } else if (c == '$') {
+                std::string param = "$";
+                i++;
+                while (i < script.size() && (std::isalnum(static_cast<unsigned char>(script[i])) || script[i] == '_')) {
+                    param += script[i++];
+                }
+                if (param.size() == 1) {
+                    throw std::runtime_error("ImpK parse error: empty parameter name '$'");
+                }
+                tokens.push_back({Token::PARAM, param, 0.0});
             } else if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
                 std::string ident;
                 while (i < script.size() && (std::isalnum(static_cast<unsigned char>(script[i])) || script[i] == '_' || script[i] == '.')) {
@@ -194,6 +219,13 @@ public:
         };
         auto consume_ident_or_str = [&](const std::string& fallback) -> std::string {
             if (pos < tokens.size() && (tokens[pos].type == Token::IDENT || tokens[pos].type == Token::STRING)) {
+                return tokens[pos++].text;
+            }
+            return fallback;
+        };
+        auto consume_ident_param_or_str = [&](const std::string& fallback) -> std::string {
+            if (pos < tokens.size() && (tokens[pos].type == Token::IDENT || tokens[pos].type == Token::PARAM ||
+                                        tokens[pos].type == Token::STRING)) {
                 return tokens[pos++].text;
             }
             return fallback;
@@ -301,11 +333,136 @@ public:
                                 expect(Token::RPAREN);
                                 ImpKStatement stmt{target, ImpKOpType::PageRankStep, mat, vec, "", damp, 10};
                                 statements.push_back(stmt);
-                            } else if (fn == "afforest" || fn == "connected_components") {
-                                std::string mat = (pos < tokens.size()) ? tokens[pos].text : "edge"; if (pos < tokens.size()) pos++;
+                            } else if (fn == "afforest" || fn == "connected_components" || fn == "cc") {
+                                std::string mat = consume_ident_or_str("edge");
                                 expect(Token::RPAREN);
                                 ImpKStatement stmt{target, ImpKOpType::ConnectedComponents, mat, "", "", 0.0, 10};
                                 statements.push_back(stmt);
+                            } else if (fn == "kcore" || fn == "k_core") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::KCore, mat, "", "", 0.0, 0);
+                            } else if (fn == "kcore_frontier" || fn == "k_core_frontier") {
+                                std::string mat = consume_ident_or_str("edge");
+                                uint32_t k = 0;
+                                if (match(Token::COMMA)) k = consume_u32(0);
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::KCoreFrontier, mat, "", "", 0.0, 0, k, 0);
+                            } else if (fn == "triangles" || fn == "triangle_count") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::Triangles, mat, "", "", 0.0, 0);
+                            } else if (fn == "triangles_vec" || fn == "triangle_count_vec") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::TrianglesVec, mat, "", "", 0.0, 0);
+                            } else if (fn == "bfs_levels" || fn == "bfs" || fn == "bfs_parent") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::COMMA);
+                                std::string seed_var;
+                                std::vector<uint64_t> seed_ids;
+                                if (peek_type() == Token::LBRACKET) {
+                                    seed_ids = consume_u64_bracket_list();
+                                } else if (peek_type() == Token::NUMBER) {
+                                    seed_ids.push_back(double_to_u64(consume_number(0.0)));
+                                } else {
+                                    seed_var = consume_ident_param_or_str("");
+                                }
+                                uint32_t max_depth = 0;
+                                if (match(Token::COMMA)) max_depth = consume_u32(0);
+                                expect(Token::RPAREN);
+                                ImpKOpType op = (fn == "bfs_parent") ? ImpKOpType::BfsParent : ImpKOpType::BfsLevels;
+                                statements.emplace_back(target, op, mat, seed_var, "", 0.0, 0, max_depth, 0, false, seed_ids);
+                            } else if (fn == "sssp_delta" || fn == "sssp") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::COMMA);
+                                std::string seed_var;
+                                std::vector<uint64_t> seed_ids;
+                                if (peek_type() == Token::LBRACKET) {
+                                    seed_ids = consume_u64_bracket_list();
+                                } else if (peek_type() == Token::NUMBER) {
+                                    seed_ids.push_back(double_to_u64(consume_number(0.0)));
+                                } else {
+                                    seed_var = consume_ident_param_or_str("");
+                                }
+                                std::string weight_attr;
+                                if (match(Token::COMMA)) weight_attr = consume_ident_or_str("");
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::SsspDelta, mat, seed_var, weight_attr, 0.0, 0, 0, 0, false, seed_ids);
+                            } else if (fn == "pagerank_pull") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::COMMA);
+                                std::string damp_var;
+                                double damp = 0.85;
+                                if (peek_type() == Token::NUMBER) {
+                                    damp = consume_number(0.85);
+                                } else {
+                                    damp_var = consume_ident_param_or_str("");
+                                }
+                                uint32_t iters = 20;
+                                if (match(Token::COMMA)) iters = consume_u32(20);
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::PageRankPull, mat, damp_var, "", damp, 0, iters, 0);
+                            } else if (fn == "scc" || fn == "scc_fb_color") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::Scc, mat, "", "", 0.0, 0);
+                            } else if (fn == "topo_sort" || fn == "topological_sort") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::TopoSort, mat, "", "", 0.0, 0);
+                            } else if (fn == "lpa" || fn == "label_propagation") {
+                                std::string mat = consume_ident_or_str("edge");
+                                uint32_t iters = 10;
+                                if (match(Token::COMMA)) iters = consume_u32(10);
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::Lpa, mat, "", "", 0.0, 0, iters, 0);
+                            } else if (fn == "msf_boruvka" || fn == "msf" || fn == "mst") {
+                                std::string mat = consume_ident_or_str("edge");
+                                std::string weight_attr;
+                                if (match(Token::COMMA)) weight_attr = consume_ident_or_str("");
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::MsfBoruvka, mat, "", weight_attr, 0.0, 0);
+                            } else if (fn == "ppr_acl" || fn == "ppr") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::COMMA);
+                                std::string seed_var;
+                                std::vector<uint64_t> seed_ids;
+                                if (peek_type() == Token::LBRACKET) {
+                                    seed_ids = consume_u64_bracket_list();
+                                } else if (peek_type() == Token::NUMBER) {
+                                    seed_ids.push_back(double_to_u64(consume_number(0.0)));
+                                } else {
+                                    seed_var = consume_ident_param_or_str("");
+                                }
+                                expect(Token::COMMA);
+                                std::string alpha_var;
+                                double alpha = 0.15;
+                                if (peek_type() == Token::NUMBER) {
+                                    alpha = consume_number(0.15);
+                                } else {
+                                    alpha_var = consume_ident_param_or_str("");
+                                }
+                                uint32_t eps_exp = 4;
+                                if (match(Token::COMMA)) eps_exp = consume_u32(4);
+                                expect(Token::RPAREN);
+                                statements.emplace_back(target, ImpKOpType::PprAcl, mat, seed_var, alpha_var, alpha, 0, eps_exp, 0, false, seed_ids);
+                            } else if (fn == "link_pred_cn" || fn == "common_neighbors" ||
+                                       fn == "link_pred_jaccard" || fn == "jaccard") {
+                                std::string mat = consume_ident_or_str("edge");
+                                expect(Token::COMMA);
+                                std::string src_var;
+                                std::vector<uint64_t> src_id;
+                                if (peek_type() == Token::NUMBER) {
+                                    src_id.push_back(double_to_u64(consume_number(0.0)));
+                                } else {
+                                    src_var = consume_ident_param_or_str("");
+                                }
+                                expect(Token::RPAREN);
+                                ImpKOpType op = (fn == "link_pred_jaccard" || fn == "jaccard")
+                                                    ? ImpKOpType::LinkPredJaccard
+                                                    : ImpKOpType::LinkPredCn;
+                                statements.emplace_back(target, op, mat, src_var, "", 0.0, 0, 0, 0, false, src_id);
                             } else if (fn == "degree") {
                                 std::string mat = (pos < tokens.size()) ? tokens[pos].text : "edge"; if (pos < tokens.size()) pos++;
                                 expect(Token::RPAREN);
@@ -576,6 +733,51 @@ public:
                 case ImpKOpType::ConnectedComponents:
                     oss << " (cc-afforest)";
                     break;
+                case ImpKOpType::KCore:
+                    oss << " (graph-kernel :kcore \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::KCoreFrontier:
+                    oss << " (graph-kernel :kcore-frontier \"" << s.matrix_var << "\" " << s.int_param1 << ")";
+                    break;
+                case ImpKOpType::Triangles:
+                    oss << " (graph-kernel :triangles \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::TrianglesVec:
+                    oss << " (graph-kernel :triangles-vec \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::BfsLevels:
+                    oss << " (graph-kernel :bfs-levels \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::BfsParent:
+                    oss << " (graph-kernel :bfs-parent \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::SsspDelta:
+                    oss << " (graph-kernel :sssp-delta \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::PageRankPull:
+                    oss << " (graph-kernel :pagerank-pull \"" << s.matrix_var << "\" " << s.scalar_param << " " << s.int_param1 << ")";
+                    break;
+                case ImpKOpType::Scc:
+                    oss << " (graph-kernel :scc \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::TopoSort:
+                    oss << " (graph-kernel :topo-sort \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::Lpa:
+                    oss << " (graph-kernel :lpa \"" << s.matrix_var << "\" " << s.int_param1 << ")";
+                    break;
+                case ImpKOpType::MsfBoruvka:
+                    oss << " (graph-kernel :msf-boruvka \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::PprAcl:
+                    oss << " (graph-kernel :ppr-acl \"" << s.matrix_var << "\" " << s.scalar_param << " " << s.int_param1 << ")";
+                    break;
+                case ImpKOpType::LinkPredCn:
+                    oss << " (graph-kernel :link-pred-cn \"" << s.matrix_var << "\")";
+                    break;
+                case ImpKOpType::LinkPredJaccard:
+                    oss << " (graph-kernel :link-pred-jaccard \"" << s.matrix_var << "\")";
+                    break;
                 case ImpKOpType::TopK:
                     oss << " (topk " << s.vector_var1 << " " << s.top_k << ")";
                     break;
@@ -633,6 +835,21 @@ public:
                 case ImpKOpType::DegreeNorm:
                 case ImpKOpType::PageRankStep:
                 case ImpKOpType::ConnectedComponents:
+                case ImpKOpType::KCore:
+                case ImpKOpType::KCoreFrontier:
+                case ImpKOpType::Triangles:
+                case ImpKOpType::TrianglesVec:
+                case ImpKOpType::BfsLevels:
+                case ImpKOpType::BfsParent:
+                case ImpKOpType::SsspDelta:
+                case ImpKOpType::PageRankPull:
+                case ImpKOpType::Scc:
+                case ImpKOpType::TopoSort:
+                case ImpKOpType::Lpa:
+                case ImpKOpType::MsfBoruvka:
+                case ImpKOpType::PprAcl:
+                case ImpKOpType::LinkPredCn:
+                case ImpKOpType::LinkPredJaccard:
                     steps.push_back(ScmWalk::forward(s.matrix_var.empty() ? "edge" : s.matrix_var));
                     break;
                 case ImpKOpType::VectorAdd:
@@ -709,6 +926,281 @@ public:
 
     static std::shared_ptr<impulse::compiler::ScmProgram> compile(const std::string& script) {
         return lower_to_program(parse(script));
+    }
+
+    /**
+     * Lowers an ImpK script into canonical ImpScheme v0.11 SSA IR
+     * suitable for ImpScmCompiler::compile(), supporting all 16 OP_GRAPH_KERNEL
+     * subops (0..15), degree, and topk with Java ImpKCompiler parity.
+     */
+    static std::string lower_to_impscm(const std::string& script, const impulse_snapshot_t* snapshot) {
+        auto stmts = parse(script);
+        if (stmts.empty()) {
+            throw std::runtime_error("PARSE_ERROR: empty ImpK script");
+        }
+
+        enum class ValKind { SCALAR, VEC, FRONTIER };
+        auto quote_str = [](const std::string& s) -> std::string {
+            std::string out = "\"";
+            for (char c : s) {
+                if (c == '\\' || c == '"') out += '\\';
+                out += c;
+            }
+            out += '"';
+            return out;
+        };
+        auto fmt_f64 = [](double v) -> std::string {
+            if (!std::isfinite(v)) {
+                throw std::runtime_error("PARSE_ERROR: non-finite floating point literal in ImpK");
+            }
+            std::ostringstream os;
+            os << v;
+            std::string s = os.str();
+            if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+                s.find('E') == std::string::npos) {
+                s += ".0";
+            }
+            return s;
+        };
+        auto resolve_rel = [&](const std::string& name) -> std::pair<std::string, std::string> {
+            if (!snapshot) {
+                throw std::runtime_error("PARSE_ERROR: snapshot required to lower ImpK relation '" + name + "'");
+            }
+            std::string want_low = to_lower_copy(name);
+            uint16_t rc = impulse_snapshot_relation_count(snapshot);
+            auto resolve_dom_for_rel = [&](uint16_t r, const std::string& canon_rel) -> std::pair<std::string, std::string> {
+                impulse_relation_directory_entry_t re{};
+                if (impulse_snapshot_get_relation_entry(snapshot, r, &re) != IMPULSE_OK) {
+                    throw std::runtime_error("PARSE_ERROR: failed to read relation entry '" + canon_rel + "'");
+                }
+                impulse_domain_catalog_entry_t de{};
+                const char* dname = nullptr;
+                if (impulse_snapshot_get_domain_entry(snapshot, re.src_domain_id, &de, &dname) != IMPULSE_OK || !dname) {
+                    throw std::runtime_error("PARSE_ERROR: failed to resolve source domain for relation '" + canon_rel + "'");
+                }
+                return {canon_rel, std::string(dname)};
+            };
+            for (uint16_t r = 0; r < rc; ++r) {
+                const char* rname = nullptr;
+                if (impulse_snapshot_get_relation_name(snapshot, r, &rname) == IMPULSE_OK && rname && rname[0] != '\0') {
+                    if (to_lower_copy(rname) == want_low) {
+                        return resolve_dom_for_rel(r, std::string(rname));
+                    }
+                }
+            }
+            for (uint16_t r = 0; r < rc; ++r) {
+                std::string mkey = "relation." + std::to_string(r) + ".name";
+                char mbuf[256] = {0};
+                if (impulse_snapshot_get_metadata(snapshot, mkey.c_str(), mbuf, sizeof(mbuf)) == IMPULSE_OK && mbuf[0] != '\0') {
+                    if (to_lower_copy(mbuf) == want_low) {
+                        return resolve_dom_for_rel(r, std::string(mbuf));
+                    }
+                }
+            }
+            throw std::runtime_error("PARSE_ERROR: required relation '" + name + "' not found in snapshot");
+        };
+
+        std::vector<std::pair<std::string, std::string>> param_decls;
+        auto add_param = [&](const std::string& pname, const std::string& ptype) {
+            for (const auto& kv : param_decls) {
+                if (kv.first == pname) return;
+            }
+            param_decls.emplace_back(pname, ptype);
+        };
+
+        std::unordered_map<std::string, ValKind> var_kinds;
+        std::vector<std::string> let_bindings;
+        std::string last_target;
+        ValKind last_kind = ValKind::SCALAR;
+
+        auto resolve_seed = [&](const ImpKStatement& s, const std::string& dom) -> std::string {
+            if (!s.int_list.empty()) {
+                std::ostringstream sb;
+                sb << "(seed " << quote_str(dom);
+                for (uint64_t id : s.int_list) sb << ' ' << id;
+                sb << ')';
+                return sb.str();
+            }
+            if (!s.vector_var1.empty() && s.vector_var1[0] == '$') {
+                add_param(s.vector_var1, "(frontier " + quote_str(dom) + ")");
+                return s.vector_var1;
+            }
+            if (s.vector_var1.empty()) {
+                throw std::runtime_error("PARSE_ERROR: graph kernel requires seed frontier or node id");
+            }
+            auto it = var_kinds.find(s.vector_var1);
+            if (it != var_kinds.end() && it->second != ValKind::FRONTIER) {
+                throw std::runtime_error("TYPE_MISMATCH: graph kernel seed expects frontier");
+            }
+            return s.vector_var1;
+        };
+        auto resolve_scalar_f64 = [&](const std::string& var_or_param, double lit) -> std::string {
+            if (var_or_param.empty()) return fmt_f64(lit);
+            if (var_or_param[0] == '$') {
+                add_param(var_or_param, "f64");
+                return var_or_param;
+            }
+            return var_or_param;
+        };
+        auto resolve_node_id = [&](const ImpKStatement& s) -> std::string {
+            if (!s.int_list.empty()) return std::to_string(s.int_list[0]);
+            if (!s.vector_var1.empty() && s.vector_var1[0] == '$') {
+                add_param(s.vector_var1, "u64");
+                return s.vector_var1;
+            }
+            if (s.vector_var1.empty()) {
+                throw std::runtime_error("PARSE_ERROR: link prediction kernel requires source node id");
+            }
+            return s.vector_var1;
+        };
+
+        for (const auto& s : stmts) {
+            std::string rhs;
+            ValKind kind = ValKind::VEC;
+            switch (s.op_type) {
+                case ImpKOpType::ConnectedComponents: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(graph-kernel :cc " + quote_str(rel) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::KCore: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(graph-kernel :kcore " + quote_str(rel) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::KCoreFrontier: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    if (s.int_param1 > 65535u) {
+                        throw std::runtime_error("PARSE_ERROR: kcore_frontier k out of u16 range");
+                    }
+                    rhs = "(graph-kernel :kcore-frontier " + quote_str(rel) + " " + std::to_string(s.int_param1) + ")";
+                    kind = ValKind::FRONTIER;
+                    break;
+                }
+                case ImpKOpType::Triangles: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(graph-kernel :triangles " + quote_str(rel) + ")";
+                    kind = ValKind::SCALAR;
+                    break;
+                }
+                case ImpKOpType::TrianglesVec: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(graph-kernel :triangles-vec " + quote_str(rel) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::BfsLevels:
+                case ImpKOpType::BfsParent: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    if (s.int_param1 > 65535u) {
+                        throw std::runtime_error("PARSE_ERROR: bfs max_depth out of u16 range");
+                    }
+                    std::string gk = (s.op_type == ImpKOpType::BfsParent) ? ":bfs-parent" : ":bfs-levels";
+                    rhs = "(graph-kernel " + gk + " " + quote_str(rel) + " " + resolve_seed(s, dom) +
+                          (s.int_param1 > 0u ? (" " + std::to_string(s.int_param1)) : "") + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::SsspDelta: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(graph-kernel :sssp-delta " + quote_str(rel) + " " + resolve_seed(s, dom) +
+                          (!s.vector_var2.empty() ? (" " + quote_str(s.vector_var2)) : "") + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::PageRankPull: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    if (s.int_param1 > 65535u) {
+                        throw std::runtime_error("PARSE_ERROR: pagerank_pull iters out of u16 range");
+                    }
+                    rhs = "(graph-kernel :pagerank-pull " + quote_str(rel) + " " +
+                          resolve_scalar_f64(s.vector_var1, s.scalar_param) + " " + std::to_string(s.int_param1) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::Scc: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(graph-kernel :scc " + quote_str(rel) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::TopoSort: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(graph-kernel :topo-sort " + quote_str(rel) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::Lpa: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    if (s.int_param1 > 65535u) {
+                        throw std::runtime_error("PARSE_ERROR: lpa iters out of u16 range");
+                    }
+                    rhs = "(graph-kernel :lpa " + quote_str(rel) + " " + std::to_string(s.int_param1) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::MsfBoruvka: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(graph-kernel :msf-boruvka " + quote_str(rel) +
+                          (!s.vector_var2.empty() ? (" " + quote_str(s.vector_var2)) : "") + ")";
+                    kind = ValKind::SCALAR;
+                    break;
+                }
+                case ImpKOpType::PprAcl: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    if (s.int_param1 > 12u) {
+                        throw std::runtime_error("PARSE_ERROR: ppr_acl eps_exp must be in [0, 12]");
+                    }
+                    rhs = "(graph-kernel :ppr-acl " + quote_str(rel) + " " + resolve_seed(s, dom) + " " +
+                          resolve_scalar_f64(s.vector_var2, s.scalar_param) + " " + std::to_string(s.int_param1) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::LinkPredCn:
+                case ImpKOpType::LinkPredJaccard: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    std::string gk = (s.op_type == ImpKOpType::LinkPredJaccard) ? ":link-pred-jaccard" : ":link-pred-cn";
+                    rhs = "(graph-kernel " + gk + " " + quote_str(rel) + " " + resolve_node_id(s) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::DegreeNorm: {
+                    auto [rel, dom] = resolve_rel(s.matrix_var);
+                    rhs = "(degree :fwd " + quote_str(rel) + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                case ImpKOpType::TopK: {
+                    rhs = "(top-k :desc " + std::to_string(s.top_k) + " " + s.vector_var1 + ")";
+                    kind = ValKind::VEC;
+                    break;
+                }
+                default:
+                    throw std::runtime_error("PARSE_ERROR: ImpK op not supported in v0.11 lower_to_impscm");
+            }
+            let_bindings.push_back("[" + s.target_var + " " + rhs + "]");
+            var_kinds[s.target_var] = kind;
+            last_target = s.target_var;
+            last_kind = kind;
+        }
+
+        std::ostringstream scm;
+        scm << "(query\n";
+        for (const auto& kv : param_decls) {
+            scm << "  (param " << kv.first << ' ' << kv.second << ")\n";
+        }
+        scm << "  (let (";
+        for (size_t i = 0; i < let_bindings.size(); ++i) {
+            if (i > 0) scm << "\n        ";
+            scm << let_bindings[i];
+        }
+        const char* mode = (last_kind == ValKind::FRONTIER) ? ":frontier-bitset"
+                           : (last_kind == ValKind::VEC)    ? ":vec"
+                                                            : ":scalar";
+        scm << ")\n    (collect " << mode << ' ' << quote_str(last_target) << ' ' << last_target << ")))";
+        return scm.str();
     }
 };
 

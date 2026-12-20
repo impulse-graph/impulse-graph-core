@@ -9,6 +9,7 @@
 #include "vm/impulse_bytecode_emitter.hpp"
 #include "vm/impulse_impscm.hpp"
 #include "impulse_cypher.hpp"
+#include "impulse_impk.hpp"
 #include "impulse_cel.h"
 #include "impulse_assert.h"
 #include <algorithm>
@@ -1925,6 +1926,18 @@ PYBIND11_MODULE(_impulse_native, m) {
         return pack_compile_result(res);
     }, py::arg("source"), py::arg("snapshot") = nullptr, py::arg("enable_optimizations") = true,
        "Compile an ImpScheme v0.11 (query ...) program into validated .impb bytecode with schema metadata");
+
+    m.def("compile_impk", [pack_compile_result](
+        const std::string& script,
+        const PyImpulseSnapshot* snapshot,
+        bool enable_optimizations
+    ) -> py::dict {
+        const impulse_snapshot_t* s_ptr = snapshot ? snapshot->raw_handle() : nullptr;
+        std::string scm = impulse::impk::ImpKCompiler::lower_to_impscm(script, s_ptr);
+        auto res = impulse::compiler::ImpScmCompiler::compile(scm, s_ptr, enable_optimizations);
+        return pack_compile_result(res);
+    }, py::arg("script"), py::arg("snapshot") = nullptr, py::arg("enable_optimizations") = true,
+       "Compile an ImpK (.impk) script into validated v0.11 .impb bytecode with schema metadata");
 
     m.def("compile_cypher", [pack_compile_result](
         const std::string& cypher,

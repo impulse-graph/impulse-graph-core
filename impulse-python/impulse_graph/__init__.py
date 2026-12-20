@@ -681,6 +681,10 @@ class Snapshot:
         src = np.repeat(np.arange(len(degrees), dtype=np.uint32), degrees)
         return pa.Table.from_arrays([pa.array(src), pa.array(indices)], names=["src", "dst"])
 
+    def kernels(self) -> "GraphKernels":
+        """Return a typed facade over all 16 OP_GRAPH_KERNEL (0x3B) subops."""
+        return GraphKernels(self)
+
 
 class Writer:
     def __init__(self, output_path: str, global_features: int = 1):
@@ -1469,6 +1473,123 @@ def compile_impscm(
     )
 
 
+def compile_impk(
+    script: str,
+    snapshot: Optional["Snapshot"] = None,
+    enable_optimizations: bool = True,
+) -> CompiledProgram:
+    """Compile an ImpK (.impk) script against a Snapshot into validated v0.11 bytecode."""
+    from . import _impulse_native
+
+    native_snap = getattr(snapshot, "_native", snapshot) if snapshot is not None else None
+    return CompiledProgram(
+        _impulse_native.compile_impk(script, native_snap, enable_optimizations)
+    )
+
+
+class GraphKernels:
+    """Typed fluent facade over all 16 OP_GRAPH_KERNEL (0x3B) subops (0..15)."""
+
+    def __init__(self, snapshot: "Snapshot"):
+        self._snapshot = snapshot
+
+    @staticmethod
+    def _q(s: str) -> str:
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    @staticmethod
+    def _fmt_seed(seed) -> str:
+        if isinstance(seed, (list, tuple, np.ndarray)):
+            return "[" + ", ".join(str(int(x)) for x in seed) + "]"
+        return str(int(seed))
+
+    def _run(self, script: str):
+        prog = compile_impk(script, self._snapshot)
+        out = prog.execute(self._snapshot)
+        return out["r"]
+
+    def cc(self, relation: str) -> np.ndarray:
+        """Subop 0: Afforest Weakly Connected Components (uint64 array)."""
+        return np.asarray(self._run(f"r = cc({self._q(relation)})"), dtype=np.uint64)
+
+    def kcore(self, relation: str) -> np.ndarray:
+        """Subop 1: Exact k-core coreness numbers (uint64 array)."""
+        return np.asarray(self._run(f"r = kcore({self._q(relation)})"), dtype=np.uint64)
+
+    def kcore_frontier(self, relation: str, k: int) -> np.ndarray:
+        """Subop 2: Boolean frontier mask of vertices with coreness >= k."""
+        return np.asarray(self._run(f"r = kcore_frontier({self._q(relation)}, {int(k)})"), dtype=bool)
+
+    def triangles(self, relation: str) -> int:
+        """Subop 3: Exact global triangle count."""
+        return int(self._run(f"r = triangles({self._q(relation)})"))
+
+    def triangles_vec(self, relation: str) -> np.ndarray:
+        """Subop 4: Per-vertex triangle counts (uint64 array)."""
+        return np.asarray(self._run(f"r = triangles_vec({self._q(relation)})"), dtype=np.uint64)
+
+    def bfs_levels(self, relation: str, seed, max_depth: int = 0) -> np.ndarray:
+        """Subop 5: Direction-optimizing BFS hop distances (int64 array, -1 = unreachable)."""
+        s = self._fmt_seed(seed)
+        args = f"{self._q(relation)}, {s}, {int(max_depth)}" if max_depth > 0 else f"{self._q(relation)}, {s}"
+        return np.asarray(self._run(f"r = bfs_levels({args})"), dtype=np.int64)
+
+    def bfs_parent(self, relation: str, seed, max_depth: int = 0) -> np.ndarray:
+        """Subop 6: Direction-optimizing BFS predecessor tree (int64 array)."""
+        s = self._fmt_seed(seed)
+        args = f"{self._q(relation)}, {s}, {int(max_depth)}" if max_depth > 0 else f"{self._q(relation)}, {s}"
+        return np.asarray(self._run(f"r = bfs_parent({args})"), dtype=np.int64)
+
+    def sssp_delta(self, relation: str, seed, weight_attr: Optional[str] = None) -> np.ndarray:
+        """Subop 7: Delta-stepping SSSP shortest distances (float64 array)."""
+        s = self._fmt_seed(seed)
+        args = f"{self._q(relation)}, {s}, {self._q(weight_attr)}" if weight_attr else f"{self._q(relation)}, {s}"
+        return np.asarray(self._run(f"r = sssp_delta({args})"), dtype=np.float64)
+
+    def pagerank_pull(self, relation: str, damping: float = 0.85, iters: int = 20) -> np.ndarray:
+        """Subop 8: Pull-based PageRank (float64 array)."""
+        return np.asarray(
+            self._run(f"r = pagerank_pull({self._q(relation)}, {float(damping)}, {int(iters)})"),
+            dtype=np.float64,
+        )
+
+    def scc(self, relation: str) -> np.ndarray:
+        """Subop 9: Forward-Backward + Coloring Strongly Connected Components (uint64 array)."""
+        return np.asarray(self._run(f"r = scc({self._q(relation)})"), dtype=np.uint64)
+
+    def topo_sort(self, relation: str) -> np.ndarray:
+        """Subop 10: Kahn's topological sort (uint64 array)."""
+        return np.asarray(self._run(f"r = topo_sort({self._q(relation)})"), dtype=np.uint64)
+
+    def lpa(self, relation: str, iters: int = 10) -> np.ndarray:
+        """Subop 11: Label Propagation community detection (uint64 array)."""
+        return np.asarray(self._run(f"r = lpa({self._q(relation)}, {int(iters)})"), dtype=np.uint64)
+
+    def msf_boruvka(self, relation: str, weight_attr: Optional[str] = None) -> float:
+        """Subop 12: Boruvka Minimum Spanning Forest total weight."""
+        args = f"{self._q(relation)}, {self._q(weight_attr)}" if weight_attr else self._q(relation)
+        return float(self._run(f"r = msf_boruvka({args})"))
+
+    def ppr_acl(self, relation: str, seed, alpha: float = 0.15, eps_exp: int = 4) -> np.ndarray:
+        """Subop 13: Andersen-Chung-Lang Personalized PageRank (float64 array)."""
+        s = self._fmt_seed(seed)
+        return np.asarray(
+            self._run(f"r = ppr_acl({self._q(relation)}, {s}, {float(alpha)}, {int(eps_exp)})"),
+            dtype=np.float64,
+        )
+
+    def link_pred_cn(self, relation: str, src_node: int) -> np.ndarray:
+        """Subop 14: Common Neighbors link prediction from src_node (uint64 array)."""
+        return np.asarray(self._run(f"r = link_pred_cn({self._q(relation)}, {int(src_node)})"), dtype=np.uint64)
+
+    def link_pred_jaccard(self, relation: str, src_node: int) -> np.ndarray:
+        """Subop 15: Jaccard link prediction from src_node (float64 array)."""
+        return np.asarray(
+            self._run(f"r = link_pred_jaccard({self._q(relation)}, {int(src_node)})"),
+            dtype=np.float64,
+        )
+
+
 def compile_cypher(
     cypher: str,
     snapshot: Optional["Snapshot"] = None,
@@ -1508,7 +1629,9 @@ __all__ = [
     "scaled_i64_to_decimal",
     "CompiledProgram",
     "compile_impscm",
+    "compile_impk",
     "compile_cypher",
+    "GraphKernels",
     "Sidecar",
     "Snapshot",
     "DomainView",
