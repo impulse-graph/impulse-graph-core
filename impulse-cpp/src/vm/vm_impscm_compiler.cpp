@@ -4179,7 +4179,7 @@ struct CompilerCtx {
         if (head == "graph-kernel") {
             // (graph-kernel :cc|:kcore|:kcore-frontier|:triangles|:triangles-vec
             //               |:bfs-levels|:bfs-parent|:sssp-delta|:pagerank-pull "REL" ...)
-            if (e->elems.size() < 3 || e->elems.size() > 5 ||
+            if (e->elems.size() < 3 || e->elems.size() > 6 ||
                 e->elems[1]->kind != SExprKind::Keyword || e->elems[2]->kind != SExprKind::String) {
                 throw std::runtime_error("PARSE_ERROR: (graph-kernel :kind \"REL\" ...)");
             }
@@ -4297,6 +4297,84 @@ struct CompilerCtx {
                 b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_TRI_COUNT_VEC, 0, dst_v, 0, 0, 0,
                            rel.rel_id, 0);
                 return TypedVal::vec(ValBank::VecU64, dst_v, rel.src_dom);
+            }
+            if (kind == ":scc") {
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_SCC_FB_COLOR, 0, dst_v, 0, 0, 0, rel.rel_id, 0);
+                return TypedVal::vec(ValBank::VecU64, dst_v, rel.src_dom);
+            }
+            if (kind == ":topo-sort") {
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_TOPO_SORT, 0, dst_v, 0, 0, 0, rel.rel_id, 0);
+                return TypedVal::vec(ValBank::VecU64, dst_v, rel.src_dom);
+            }
+            if (kind == ":lpa") {
+                uint16_t iters = 10u;
+                if (e->elems.size() == 4) {
+                    if (e->elems[3]->kind != SExprKind::Int || e->elems[3]->i_val < 0 || e->elems[3]->i_val > 65535) {
+                        throw std::runtime_error("PARSE_ERROR: :lpa iters must be u16");
+                    }
+                    iters = static_cast<uint16_t>(e->elems[3]->i_val);
+                }
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_LPA, 0, dst_v, 0, 0, 0, rel.rel_id, iters);
+                return TypedVal::vec(ValBank::VecU64, dst_v, rel.src_dom);
+            }
+            if (kind == ":msf-boruvka") {
+                uint16_t attr_id = 0xFFFFu;
+                if (e->elems.size() == 4) {
+                    if (e->elems[3]->kind != SExprKind::String) {
+                        throw std::runtime_error("PARSE_ERROR: :msf-boruvka weight attr must be string");
+                    }
+                    AttrInfo ai = resolve_edge_attr(rel, e->elems[3]->text);
+                    attr_id = ai.attr_id;
+                }
+                uint8_t dst_r = alloc_r();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_MSF_BORUVKA, 0, dst_r, 0, 0, 0, rel.rel_id, attr_id);
+                return TypedVal::scalar(ValBank::ScalarF64, dst_r);
+            }
+            if (kind == ":ppr-acl") {
+                if (e->elems.size() < 5 || e->elems.size() > 6) {
+                    throw std::runtime_error("PARSE_ERROR: (graph-kernel :ppr-acl \"REL\" seed-frontier alpha [eps-exp])");
+                }
+                PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                TypedVal seed_f = eval_expr(e->elems[3]);
+                pin_val(seed_f);
+                TypedVal alpha_r = eval_expr(e->elems[4]);
+                pin_val(alpha_r);
+                if (seed_f.bank != ValBank::Frontier || seed_f.dom_id != rel.src_dom) {
+                    throw std::runtime_error("DOMAIN_MISMATCH: :ppr-acl seed frontier mismatch");
+                }
+                if (alpha_r.bank != ValBank::ScalarF64) {
+                    throw std::runtime_error("TYPE_MISMATCH: :ppr-acl alpha must be f64");
+                }
+                uint16_t eps_exp = 4u;
+                if (e->elems.size() == 6) {
+                    if (e->elems[5]->kind != SExprKind::Int || e->elems[5]->i_val < 0 || e->elems[5]->i_val > 12) {
+                        throw std::runtime_error("PARSE_ERROR: :ppr-acl eps-exp must be 0..12");
+                    }
+                    eps_exp = static_cast<uint16_t>(e->elems[5]->i_val);
+                }
+                uint8_t dst_v = alloc_v();
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, subop::kGRAPH_KERNEL_PPR_ACL, 0, dst_v, seed_f.reg, alpha_r.reg, 0,
+                           rel.rel_id, eps_exp);
+                return TypedVal::vec(ValBank::VecF64, dst_v, rel.src_dom);
+            }
+            if (kind == ":link-pred-cn" || kind == ":link-pred-jaccard") {
+                if (e->elems.size() != 4) {
+                    throw std::runtime_error("PARSE_ERROR: (graph-kernel " + kind + " \"REL\" seed-node-id)");
+                }
+                PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                TypedVal src_r = eval_expr(e->elems[3]);
+                pin_val(src_r);
+                if (src_r.bank != ValBank::ScalarI64 && src_r.bank != ValBank::ScalarU64) {
+                    throw std::runtime_error("TYPE_MISMATCH: " + kind + " requires integer node id");
+                }
+                uint8_t dst_v = alloc_v();
+                uint8_t sub = (kind == ":link-pred-cn") ? subop::kGRAPH_KERNEL_LINK_PRED_CN
+                                                        : subop::kGRAPH_KERNEL_LINK_PRED_JACCARD;
+                b.emit_u16(Opcode::OP_GRAPH_KERNEL, sub, 0, dst_v, src_r.reg, 0, 0, rel.rel_id, 0);
+                return TypedVal::vec((kind == ":link-pred-cn") ? ValBank::VecU64 : ValBank::VecF64, dst_v, rel.src_dom);
             }
             throw std::runtime_error("PARSE_ERROR: unknown graph-kernel kind '" + kind + "'");
         }
@@ -4920,12 +4998,9 @@ int pure_dst_bank(uint8_t op_raw, uint8_t subop) noexcept {
         case Opcode::OP_INDEX_SCAN:
             return 1; // F
         case Opcode::OP_GRAPH_KERNEL:
-            if (subop == subop::kGRAPH_KERNEL_TRI_COUNT_TOTAL) return 0;
+            if (subop == subop::kGRAPH_KERNEL_TRI_COUNT_TOTAL || subop == subop::kGRAPH_KERNEL_MSF_BORUVKA) return 0;
             if (subop == subop::kGRAPH_KERNEL_KCORE_FRONTIER) return 1;
-            if (subop == subop::kGRAPH_KERNEL_CC_AFFOREST || subop == subop::kGRAPH_KERNEL_KCORE_NUMS ||
-                subop == subop::kGRAPH_KERNEL_TRI_COUNT_VEC || subop == subop::kGRAPH_KERNEL_BFS_LEVELS ||
-                subop == subop::kGRAPH_KERNEL_BFS_PARENT || subop == subop::kGRAPH_KERNEL_SSSP_DELTA ||
-                subop == subop::kGRAPH_KERNEL_PAGERANK_PULL) return 2;
+            if (subop <= 15u) return 2;
             return -1;
         case Opcode::OP_SPMV:
         case Opcode::OP_LOAD_COLUMN:
@@ -5038,8 +5113,12 @@ uint32_t read_rv_masks(uint64_t w) noexcept {
             }
             break;
         case Opcode::OP_GRAPH_KERNEL:
-            if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL) {
+            if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL ||
+                subop == subop::kGRAPH_KERNEL_LINK_PRED_CN ||
+                subop == subop::kGRAPH_KERNEL_LINK_PRED_JACCARD) {
                 r_mask |= static_cast<uint16_t>(1u << s1);
+            } else if (subop == subop::kGRAPH_KERNEL_PPR_ACL) {
+                r_mask |= static_cast<uint16_t>(1u << s2);
             }
             break;
         case Opcode::OP_ASSERT:
@@ -5363,8 +5442,12 @@ uint64_t rewrite_src_operands(
             }
             return w;
         case Opcode::OP_GRAPH_KERNEL:
-            if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL) {
+            if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL ||
+                subop == subop::kGRAPH_KERNEL_LINK_PRED_CN ||
+                subop == subop::kGRAPH_KERNEL_LINK_PRED_JACCARD) {
                 w = replace_s1(w, map_r(s1));
+            } else if (subop == subop::kGRAPH_KERNEL_PPR_ACL) {
+                w = replace_s2(w, map_r(s2));
             }
             return w;
         case Opcode::OP_ASSERT:
@@ -6022,8 +6105,13 @@ bool mark_insn_reads(
                 subop == subop::kGRAPH_KERNEL_BFS_PARENT ||
                 subop == subop::kGRAPH_KERNEL_SSSP_DELTA) {
                 f_mask |= static_cast<uint16_t>(1u << s1);
-            } else if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL) {
+            } else if (subop == subop::kGRAPH_KERNEL_PAGERANK_PULL ||
+                       subop == subop::kGRAPH_KERNEL_LINK_PRED_CN ||
+                       subop == subop::kGRAPH_KERNEL_LINK_PRED_JACCARD) {
                 r_mask |= static_cast<uint16_t>(1u << s1);
+            } else if (subop == subop::kGRAPH_KERNEL_PPR_ACL) {
+                f_mask |= static_cast<uint16_t>(1u << s1);
+                r_mask |= static_cast<uint16_t>(1u << s2);
             }
             if (masked) f_mask |= static_cast<uint16_t>(1u << s3);
             return true;

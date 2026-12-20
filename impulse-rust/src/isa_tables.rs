@@ -340,6 +340,13 @@ pub mod subop {
     pub const SPMV_FWD_MIN_MAX: u8 = 6;
     pub const SPMV_FWD_FIRST_SRC: u8 = 7;
     pub const SPMV_FWD_ARGMIN_PLUS: u8 = 8;
+    pub const SPMV_FWD_MIN_PLUS_FIXPOINT: u8 = 9;
+    pub const SPMV_REV_MIN_PLUS_FIXPOINT: u8 = 10;
+    pub const SPMV_FWD_MAX_PLUS_FIXPOINT: u8 = 11;
+    pub const SPMV_REV_MAX_PLUS_FIXPOINT: u8 = 12;
+    pub const SPMV_FWD_MIN_PLUS_DAG: u8 = 13;
+    pub const SPMV_REV_MIN_PLUS_DAG: u8 = 14;
+    pub const SPMV_FWD_MAX_PLUS_DAG: u8 = 15;
     pub const WALK_MORSEL_FWD: u8 = 0;
     pub const WALK_MORSEL_REV: u8 = 1;
     pub const WALK_MORSEL_COO_FWD: u8 = 2;
@@ -375,6 +382,17 @@ pub mod subop {
     pub const GRAPH_KERNEL_KCORE_FRONTIER: u8 = 2;
     pub const GRAPH_KERNEL_TRI_COUNT_TOTAL: u8 = 3;
     pub const GRAPH_KERNEL_TRI_COUNT_VEC: u8 = 4;
+    pub const GRAPH_KERNEL_BFS_LEVELS: u8 = 5;
+    pub const GRAPH_KERNEL_BFS_PARENT: u8 = 6;
+    pub const GRAPH_KERNEL_SSSP_DELTA: u8 = 7;
+    pub const GRAPH_KERNEL_PAGERANK_PULL: u8 = 8;
+    pub const GRAPH_KERNEL_SCC_FB_COLOR: u8 = 9;
+    pub const GRAPH_KERNEL_TOPO_SORT: u8 = 10;
+    pub const GRAPH_KERNEL_LPA: u8 = 11;
+    pub const GRAPH_KERNEL_MSF_BORUVKA: u8 = 12;
+    pub const GRAPH_KERNEL_PPR_ACL: u8 = 13;
+    pub const GRAPH_KERNEL_LINK_PRED_CN: u8 = 14;
+    pub const GRAPH_KERNEL_LINK_PRED_JACCARD: u8 = 15;
     pub const LOAD_COLUMN_NODE_ATTR: u8 = 0;
     pub const LOAD_COLUMN_EDGE_ATTR: u8 = 1;
     pub const GATHER_NODE_ATTR_VEC: u8 = 0;
@@ -990,7 +1008,7 @@ pub const OPCODE_META: [Option<OpcodeMeta>; 256] = {
         code: 0x34,
         pillar: 3,
         allowed_flags: 0x7,
-        valid_subop_mask: 0x01FF,
+        valid_subop_mask: 0xFFFF,
         morsel_role: MorselRole::Forbidden,
         name: "OP_SPMV",
         mnemonic: "SPMV",
@@ -1060,7 +1078,7 @@ pub const OPCODE_META: [Option<OpcodeMeta>; 256] = {
         code: 0x3B,
         pillar: 3,
         allowed_flags: 0x1,
-        valid_subop_mask: 0x001F,
+        valid_subop_mask: 0xFFFF,
         morsel_role: MorselRole::Forbidden,
         name: "OP_GRAPH_KERNEL",
         mnemonic: "GRAPH_KERNEL",
