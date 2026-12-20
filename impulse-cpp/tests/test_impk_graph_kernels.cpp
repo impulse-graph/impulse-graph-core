@@ -128,7 +128,7 @@ static impulse_vm_output_view_t run_impk(
 } // namespace
 
 int main() {
-    auto g = build_test_snapshot("/tmp/test_impk_graph_kernels.imps");
+    auto g = build_test_snapshot("test_impk_graph_kernels.imps");
     AlignedWorkspace aw;
 
     // 0: cc / afforest / connected_components

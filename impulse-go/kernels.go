@@ -138,11 +138,11 @@ func (k *GraphKernels) exec(script string) (*VmWorkspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	ws, err := NewVmWorkspace(k.scratchBytes)
+	ws, err := NewVmWorkspace(uint64(k.scratchBytes))
 	if err != nil {
 		return nil, err
 	}
-	st := ws.Execute(impb, k.snapshot, ^uint64(0), 0, nil)
+	st := ws.Execute(impb, k.snapshot, nil, 0, ^uint64(0))
 	if st != VmOk {
 		ws.Close()
 		return nil, fmt.Errorf("impulse VM execution failed: status=%d", uint32(st))
