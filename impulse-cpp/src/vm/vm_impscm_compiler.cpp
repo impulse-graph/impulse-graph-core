@@ -1,5 +1,6 @@
 #include "vm/impulse_impscm.hpp"
 #include "impulse_impk.hpp"
+#include "impulse_datalog.hpp"
 #include "../impulse_graph_internal.hpp"
 #include "vm_internal.hpp"
 #include "opcodes/shared/vm_decimal64.hpp"
@@ -224,6 +225,7 @@ enum class ValBank {
     ScalarStr,
     ScalarDecimal,
     Frontier,
+    LaneFrontier,
     VecI64,
     VecU64,
     VecF64,
@@ -281,6 +283,10 @@ bool is_bool_bank(ValBank b) noexcept {
     return b == ValBank::ScalarBool || b == ValBank::VecBool;
 }
 
+bool is_any_frontier_bank(ValBank b) noexcept {
+    return b == ValBank::Frontier || b == ValBank::LaneFrontier;
+}
+
 const char* val_bank_name(ValBank b) noexcept {
     switch (b) {
         case ValBank::ScalarI64: return "SCALAR_I64";
@@ -290,6 +296,7 @@ const char* val_bank_name(ValBank b) noexcept {
         case ValBank::ScalarStr: return "SCALAR_STR";
         case ValBank::ScalarDecimal: return "SCALAR_DECIMAL";
         case ValBank::Frontier: return "FRONTIER";
+        case ValBank::LaneFrontier: return "LANE_FRONTIER";
         case ValBank::VecI64: return "VEC_I64";
         case ValBank::VecU64: return "VEC_U64";
         case ValBank::VecF64: return "VEC_F64";
@@ -346,6 +353,9 @@ struct TypedVal {
     static TypedVal frontier(uint8_t reg, uint16_t dom_id) noexcept {
         return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, false, false, false};
     }
+    static TypedVal lane_frontier(uint8_t reg, uint16_t dom_id) noexcept {
+        return {ValBank::LaneFrontier, reg, dom_id, 0, 0, false, 0, false, false, false};
+    }
     static TypedVal domain_all_frontier(uint8_t reg, uint16_t dom_id) noexcept {
         return {ValBank::Frontier, reg, dom_id, 0, 0, false, 0, false, true, false};
     }
@@ -383,6 +393,7 @@ struct TypedVal {
             case ValBank::ScalarStr:
             case ValBank::VecStr: ty = "STR"; break;
             case ValBank::Frontier: ty = "FRONTIER"; break;
+            case ValBank::LaneFrontier: ty = "LANE_FRONTIER"; break;
             default: break;
         }
         return {name, ty, collect_kind, false, 0, 0};
@@ -962,7 +973,7 @@ struct CompilerCtx {
     uint32_t live_f_mask() const noexcept {
         uint32_t mask = pinned_f_mask;
         for (const auto& kv : env) {
-            if (kv.second.bank == ValBank::Frontier && kv.second.reg < 16u) {
+            if (is_any_frontier_bank(kv.second.bank) && kv.second.reg < 16u) {
                 mask |= (1u << kv.second.reg);
             }
         }
@@ -1009,7 +1020,7 @@ struct CompilerCtx {
             TypedVal& tv = kv.second;
             if (tv.is_spilled || tv.reg >= 16u) continue;
             bool match = (bank_kind == 0u) ? is_scalar_bank(tv.bank)
-                       : (bank_kind == 1u) ? (tv.bank == ValBank::Frontier)
+                       : (bank_kind == 1u) ? is_any_frontier_bank(tv.bank)
                                            : is_vec_bank(tv.bank);
             if (!match) continue;
             if ((pinned & (1u << tv.reg)) != 0u) continue;
@@ -1022,7 +1033,7 @@ struct CompilerCtx {
                 TypedVal& tv2 = kv2.second;
                 if (!tv2.is_spilled && tv2.reg == freed_reg) {
                     bool m2 = (bank_kind == 0u) ? is_scalar_bank(tv2.bank)
-                            : (bank_kind == 1u) ? (tv2.bank == ValBank::Frontier)
+                            : (bank_kind == 1u) ? is_any_frontier_bank(tv2.bank)
                                                 : is_vec_bank(tv2.bank);
                     if (m2) {
                         tv2.is_spilled = true;
@@ -1122,7 +1133,7 @@ struct CompilerCtx {
     }
 
     void pin_f(const TypedVal& v) noexcept {
-        if (v.bank == ValBank::Frontier && v.reg < 16u) {
+        if (is_any_frontier_bank(v.bank) && v.reg < 16u) {
             pinned_f_mask |= (1u << v.reg);
         }
     }
@@ -3461,6 +3472,47 @@ struct CompilerCtx {
             }
             return;
         }
+        if (h->kind == SExprKind::Symbol && h->text == "repeat" &&
+            node->elems.size() == 4 && node->elems[2]->kind == SExprKind::List &&
+            node->elems[2]->elems.size() == 2) {
+            record_symbol_last_use(node->elems[1], step_idx, last_use);
+            record_symbol_last_use(node->elems[2]->elems[1], step_idx, last_use);
+            std::unordered_map<std::string, bool> shadowed;
+            if (node->elems[2]->elems[0]->kind == SExprKind::Symbol) {
+                shadowed[node->elems[2]->elems[0]->text] = true;
+            }
+            record_symbol_last_use_filtered(node->elems[3], step_idx, last_use, shadowed);
+            return;
+        }
+        if (h->kind == SExprKind::Symbol && h->text == "fixpoint" &&
+            node->elems.size() >= 3 && node->elems[1]->kind == SExprKind::List &&
+            node->elems[1]->elems.size() == 2) {
+            record_symbol_last_use(node->elems[1]->elems[1], step_idx, last_use);
+            std::unordered_map<std::string, bool> shadowed;
+            if (node->elems[1]->elems[0]->kind == SExprKind::Symbol) {
+                shadowed[node->elems[1]->elems[0]->text] = true;
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, shadowed);
+            }
+            return;
+        }
+        if (h->kind == SExprKind::Symbol && h->text == "fixpoint-multi" &&
+            node->elems.size() >= 4 && node->elems[1]->kind == SExprKind::List) {
+            std::unordered_map<std::string, bool> shadowed;
+            for (const auto& b : node->elems[1]->elems) {
+                if (b->kind == SExprKind::List && b->elems.size() == 2) {
+                    record_symbol_last_use(b->elems[1], step_idx, last_use);
+                    if (b->elems[0]->kind == SExprKind::Symbol) {
+                        shadowed[b->elems[0]->text] = true;
+                    }
+                }
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, shadowed);
+            }
+            return;
+        }
         if (h->kind == SExprKind::Symbol && h->text == "lambda" &&
             node->elems.size() >= 3 && node->elems[1]->kind == SExprKind::List) {
             std::unordered_map<std::string, bool> shadowed;
@@ -3498,6 +3550,47 @@ struct CompilerCtx {
             for (const auto& b : node->elems[1]->elems) {
                 if (b->kind == SExprKind::List && b->elems.size() == 2) {
                     record_symbol_last_use_filtered(b->elems[1], step_idx, last_use, inner_shadow);
+                    if (b->elems[0]->kind == SExprKind::Symbol) {
+                        inner_shadow[b->elems[0]->text] = true;
+                    }
+                }
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, inner_shadow);
+            }
+            return;
+        }
+        if (h->kind == SExprKind::Symbol && h->text == "repeat" &&
+            node->elems.size() == 4 && node->elems[2]->kind == SExprKind::List &&
+            node->elems[2]->elems.size() == 2) {
+            record_symbol_last_use_filtered(node->elems[1], step_idx, last_use, shadowed);
+            record_symbol_last_use_filtered(node->elems[2]->elems[1], step_idx, last_use, shadowed);
+            auto inner_shadow = shadowed;
+            if (node->elems[2]->elems[0]->kind == SExprKind::Symbol) {
+                inner_shadow[node->elems[2]->elems[0]->text] = true;
+            }
+            record_symbol_last_use_filtered(node->elems[3], step_idx, last_use, inner_shadow);
+            return;
+        }
+        if (h->kind == SExprKind::Symbol && h->text == "fixpoint" &&
+            node->elems.size() >= 3 && node->elems[1]->kind == SExprKind::List &&
+            node->elems[1]->elems.size() == 2) {
+            record_symbol_last_use_filtered(node->elems[1]->elems[1], step_idx, last_use, shadowed);
+            auto inner_shadow = shadowed;
+            if (node->elems[1]->elems[0]->kind == SExprKind::Symbol) {
+                inner_shadow[node->elems[1]->elems[0]->text] = true;
+            }
+            for (size_t i = 2; i < node->elems.size(); ++i) {
+                record_symbol_last_use_filtered(node->elems[i], step_idx, last_use, inner_shadow);
+            }
+            return;
+        }
+        if (h->kind == SExprKind::Symbol && h->text == "fixpoint-multi" &&
+            node->elems.size() >= 4 && node->elems[1]->kind == SExprKind::List) {
+            auto inner_shadow = shadowed;
+            for (const auto& b : node->elems[1]->elems) {
+                if (b->kind == SExprKind::List && b->elems.size() == 2) {
+                    record_symbol_last_use_filtered(b->elems[1], step_idx, last_use, shadowed);
                     if (b->elems[0]->kind == SExprKind::Symbol) {
                         inner_shadow[b->elems[0]->text] = true;
                     }
@@ -3572,7 +3665,7 @@ struct CompilerCtx {
             }
             if (v.is_spilled) {
                 const uint8_t slot = v.spill_slot;
-                const uint8_t sub = (v.bank == ValBank::Frontier) ? 1u
+                const uint8_t sub = is_any_frontier_bank(v.bank) ? 1u
                                   : is_vec_bank(v.bank) ? 2u : 0u;
                 const uint8_t new_reg = (sub == 1u) ? alloc_f()
                                       : (sub == 2u) ? alloc_v() : alloc_r();
@@ -4151,6 +4244,671 @@ struct CompilerCtx {
             uint8_t dst = alloc_f();
             b.emit(Opcode::OP_SET_OP, ssub, 0, dst, a.reg, bv.reg, 0, 0);
             return TypedVal::frontier(dst, a.dom_id);
+        }
+
+        if (head == "set-complement") {
+            if (e->elems.size() != 2) throw std::runtime_error("PARSE_ERROR: (set-complement f)");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal a = eval_expr(e->elems[1]);
+            pin_val(a);
+            if (a.bank != ValBank::Frontier)
+                throw std::runtime_error("TYPE_MISMATCH: set-complement requires 1-bit FRONTIER");
+            uint8_t dst = alloc_f();
+            b.emit(Opcode::OP_SET_COMPLEMENT, subop::kSET_COMPLEMENT_COMPLEMENT, 0, dst, a.reg, 0, 0, 0);
+            return TypedVal::frontier(dst, a.dom_id);
+        }
+
+        if (head == "walk-bounded") {
+            // (walk-bounded :fwd|:rev|:both "REL" f minHops maxHops)
+            if (e->elems.size() != 6 || e->elems[1]->kind != SExprKind::Keyword ||
+                e->elems[2]->kind != SExprKind::String ||
+                e->elems[4]->kind != SExprKind::Int || e->elems[5]->kind != SExprKind::Int) {
+                throw std::runtime_error("PARSE_ERROR: (walk-bounded :fwd|:rev|:both \"REL\" f min max)");
+            }
+            const std::string& dir = e->elems[1]->text;
+            RelInfo rel = resolve_rel(e->elems[2]->text);
+            if (rel.src_dom != rel.tgt_dom)
+                throw std::runtime_error("DOMAIN_MISMATCH: walk-bounded requires endo relation");
+            if ((dir == ":rev" || dir == ":both") && snap && rel.rel_idx < snap->relations.size() &&
+                snap->relations[rel.rel_idx].csc_row_off_bytes == 0u)
+                throw std::runtime_error("MISSING_TOPOLOGY: relation '" + rel.name + "' lacks CSC");
+            int64_t min_hops = e->elems[4]->i_val;
+            int64_t max_hops = e->elems[5]->i_val;
+            if (min_hops < 0 || max_hops < min_hops || max_hops > 64)
+                throw std::runtime_error("PARSE_ERROR: walk-bounded hops must satisfy 0 <= min <= max <= 64");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal src_f = eval_expr(e->elems[3]);
+            if (src_f.bank != ValBank::Frontier || src_f.dom_id != rel.src_dom)
+                throw std::runtime_error("DOMAIN_MISMATCH: walk-bounded source frontier mismatch");
+            if (src_f.known_empty) return src_f;
+            pin_val(src_f);
+            uint8_t wsub = (dir == ":rev") ? subop::kWALK_REV
+                         : (dir == ":both") ? subop::kWALK_BOTH : subop::kWALK_FWD;
+            uint8_t acc_f = alloc_pinned_f();
+            if (min_hops == 0) {
+                b.emit(Opcode::OP_MOV, subop::kMOV_F, 0, acc_f, src_f.reg, 0, 0, 0);
+            } else {
+                b.emit_u16(Opcode::OP_FSEED, subop::kFSEED_EMPTY, 0, acc_f, 0, 0, 0, 0, rel.src_dom);
+            }
+            uint8_t cur_f = src_f.reg;
+            uint8_t hop_f = (max_hops > 0) ? alloc_pinned_f() : 0u;
+            for (int64_t h = 1; h <= max_hops; ++h) {
+                b.emit_u16(Opcode::OP_WALK, wsub, 0, hop_f, cur_f, 0, 0, rel.rel_id, 0);
+                if (h >= min_hops) {
+                    b.emit(Opcode::OP_SET_OP, subop::kSET_OP_UNION, 0, acc_f, acc_f, hop_f, 0, 0);
+                }
+                cur_f = hop_f;
+            }
+            return TypedVal::frontier(acc_f, rel.src_dom);
+        }
+
+        if (head == "vector-ann") {
+            // (vector-ann "Dom" "attr" query-vec k [:mask f])
+            if ((e->elems.size() != 5 && e->elems.size() != 7) ||
+                e->elems[1]->kind != SExprKind::String || e->elems[2]->kind != SExprKind::String) {
+                throw std::runtime_error("PARSE_ERROR: (vector-ann \"Dom\" \"attr\" query-vec k [:mask f])");
+            }
+            uint16_t dom = resolve_domain(e->elems[1]->text);
+            AttrInfo ai = resolve_node_attr(dom, e->elems[2]->text);
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal qv = eval_expr(e->elems[3]);
+            if (!is_vec_bank(qv.bank) || (!is_float_bank(qv.bank) && !is_int_bank(qv.bank)))
+                throw std::runtime_error("TYPE_MISMATCH: vector-ann query must be numeric vector");
+            pin_val(qv);
+            TypedVal kv = eval_expr(e->elems[4]);
+            if (!is_scalar_bank(kv.bank) || !is_int_bank(kv.bank))
+                throw std::runtime_error("TYPE_MISMATCH: vector-ann k must be scalar integer");
+            pin_val(kv);
+            uint8_t flags = 0u, s3 = 0u;
+            if (e->elems.size() == 7) {
+                if (e->elems[5]->kind != SExprKind::Keyword || e->elems[5]->text != ":mask")
+                    throw std::runtime_error("PARSE_ERROR: unknown vector-ann option");
+                TypedVal mf = eval_expr(e->elems[6]);
+                if (mf.bank != ValBank::Frontier || mf.dom_id != dom)
+                    throw std::runtime_error("DOMAIN_MISMATCH: vector-ann :mask mismatch");
+                pin_val(mf);
+                flags = FLAG_MASKED_S3;
+                s3 = mf.reg;
+            }
+            uint8_t dst_v = alloc_v();
+            b.emit_u16(Opcode::OP_VECTOR_ANN_SEARCH, subop::kVECTOR_ANN_SEARCH_IDS, flags, dst_v, qv.reg, kv.reg, s3, dom, ai.attr_id);
+            return TypedVal::vec(ValBank::VecU64, dst_v, 0xFFFFu);
+        }
+
+        if (head == "vector-rerank") {
+            // (vector-rerank "Dom" "attr" ids-vec query-vec [:metric :dot|:cosine|:neg-l2|:l2])
+            if ((e->elems.size() != 5 && e->elems.size() != 7) ||
+                e->elems[1]->kind != SExprKind::String || e->elems[2]->kind != SExprKind::String) {
+                throw std::runtime_error("PARSE_ERROR: (vector-rerank \"Dom\" \"attr\" ids-vec query-vec [:metric ...])");
+            }
+            uint16_t dom = resolve_domain(e->elems[1]->text);
+            AttrInfo ai = resolve_node_attr(dom, e->elems[2]->text);
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal ids_v = eval_expr(e->elems[3]);
+            if (!is_vec_bank(ids_v.bank) || !is_int_bank(ids_v.bank))
+                throw std::runtime_error("TYPE_MISMATCH: vector-rerank ids must be integer vector");
+            pin_val(ids_v);
+            TypedVal qv = eval_expr(e->elems[4]);
+            if (!is_vec_bank(qv.bank) || (!is_float_bank(qv.bank) && !is_int_bank(qv.bank)))
+                throw std::runtime_error("TYPE_MISMATCH: vector-rerank query must be numeric vector");
+            pin_val(qv);
+            uint8_t sub = subop::kVECTOR_RERANK_DOT;
+            if (e->elems.size() == 7) {
+                if (e->elems[5]->kind != SExprKind::Keyword || e->elems[5]->text != ":metric" ||
+                    e->elems[6]->kind != SExprKind::Keyword)
+                    throw std::runtime_error("PARSE_ERROR: vector-rerank expects :metric :dot|:cosine|:neg-l2|:l2");
+                const std::string& m = e->elems[6]->text;
+                if (m == ":dot") sub = subop::kVECTOR_RERANK_DOT;
+                else if (m == ":cosine") sub = subop::kVECTOR_RERANK_COSINE;
+                else if (m == ":neg-l2") sub = subop::kVECTOR_RERANK_NEG_L2_SQ;
+                else if (m == ":l2") sub = subop::kVECTOR_RERANK_L2_SQ;
+                else throw std::runtime_error("PARSE_ERROR: unknown vector-rerank metric '" + m + "'");
+            }
+            uint8_t dst_v = alloc_v();
+            b.emit_u16(Opcode::OP_VECTOR_RERANK, sub, 0, dst_v, ids_v.reg, qv.reg, 0, dom, ai.attr_id);
+            return TypedVal::vec(ValBank::VecF64, dst_v, 0xFFFFu);
+        }
+
+        if (head == "lane-init-seeds") {
+            if (e->elems.size() < 3 || e->elems[1]->kind != SExprKind::String)
+                throw std::runtime_error("PARSE_ERROR: (lane-init-seeds \"Dom\" id0 ... | vec)");
+            uint16_t dom = resolve_domain(e->elems[1]->text);
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            uint8_t seed_v = 0u;
+            if (e->elems.size() == 3 && e->elems[2]->kind != SExprKind::Int) {
+                TypedVal sv = eval_expr(e->elems[2]);
+                if (!is_vec_bank(sv.bank) || !is_int_bank(sv.bank))
+                    throw std::runtime_error("TYPE_MISMATCH: lane-init-seeds expects integer vector");
+                pin_val(sv);
+                seed_v = sv.reg;
+            } else {
+                size_t n_seeds = e->elems.size() - 2;
+                if (n_seeds > 64) throw std::runtime_error("PARSE_ERROR: lane-init-seeds supports at most 64 seeds");
+                std::vector<int64_t> seeds(n_seeds);
+                for (size_t i = 0; i < n_seeds; ++i) {
+                    if (e->elems[i + 2]->kind != SExprKind::Int || e->elems[i + 2]->i_val < 0)
+                        throw std::runtime_error("PARSE_ERROR: lane-init-seeds node id must be non-negative int");
+                    seeds[i] = e->elems[i + 2]->i_val;
+                }
+                uint32_t cp_id = b.add_const_pool_vec_u64(seeds);
+                seed_v = alloc_pinned_v();
+                b.emit(Opcode::OP_LOAD_CONST_POOL, subop::kLOAD_CONST_POOL_VEC, 0, seed_v, 0, 0, 0, cp_id);
+            }
+            uint8_t dst_f = alloc_f();
+            b.emit_u16(Opcode::OP_LANE_INIT_SEEDS, subop::kLANE_INIT_SEEDS_AUTO_WIDTH, 0, dst_f, seed_v, 0, 0, dom, 0);
+            return TypedVal::lane_frontier(dst_f, dom);
+        }
+
+        if (head == "lane-init-groups") {
+            if (e->elems.size() != 4 || e->elems[1]->kind != SExprKind::String)
+                throw std::runtime_error("PARSE_ERROR: (lane-init-groups \"Dom\" nodesVec lanesVec)");
+            uint16_t dom = resolve_domain(e->elems[1]->text);
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal nv = eval_expr(e->elems[2]);
+            if (!is_vec_bank(nv.bank) || !is_int_bank(nv.bank))
+                throw std::runtime_error("TYPE_MISMATCH: lane-init-groups nodes must be integer vector");
+            pin_val(nv);
+            TypedVal lv = eval_expr(e->elems[3]);
+            if (!is_vec_bank(lv.bank) || !is_int_bank(lv.bank))
+                throw std::runtime_error("TYPE_MISMATCH: lane-init-groups lanes must be integer vector");
+            pin_val(lv);
+            uint8_t dst_f = alloc_f();
+            b.emit_u16(Opcode::OP_LANE_INIT_GROUPS, subop::kLANE_INIT_GROUPS_GROUPS, 0, dst_f, nv.reg, lv.reg, 0, dom, 0);
+            return TypedVal::lane_frontier(dst_f, dom);
+        }
+
+        if (head == "lane-walk") {
+            if (e->elems.size() < 4 || e->elems[1]->kind != SExprKind::Keyword || e->elems[2]->kind != SExprKind::String)
+                throw std::runtime_error("PARSE_ERROR: (lane-walk :fwd|:rev|:both \"REL\" lf [:transitive+|:transitive*])");
+            const std::string& dir = e->elems[1]->text;
+            RelInfo rel = resolve_rel(e->elems[2]->text);
+            if ((dir == ":rev" || dir == ":both") && snap && rel.rel_idx < snap->relations.size() &&
+                snap->relations[rel.rel_idx].csc_row_off_bytes == 0u)
+                throw std::runtime_error("MISSING_TOPOLOGY: relation '" + rel.name + "' lacks CSC");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal lf = eval_expr(e->elems[3]);
+            if (lf.bank != ValBank::LaneFrontier)
+                throw std::runtime_error("TYPE_MISMATCH: lane-walk expects LANE_FRONTIER");
+            bool trans_plus = false, trans_star = false;
+            for (size_t i = 4; i < e->elems.size(); ++i) {
+                if (e->elems[i]->kind != SExprKind::Keyword)
+                    throw std::runtime_error("PARSE_ERROR: lane-walk option must be keyword");
+                if (e->elems[i]->text == ":transitive+") trans_plus = true;
+                else if (e->elems[i]->text == ":transitive*") trans_star = true;
+                else throw std::runtime_error("PARSE_ERROR: unknown lane-walk option '" + e->elems[i]->text + "'");
+            }
+            if (trans_plus && trans_star)
+                throw std::runtime_error("PARSE_ERROR: lane-walk cannot combine :transitive+ and :transitive*");
+            uint16_t exp_src = (dir == ":rev") ? rel.tgt_dom : rel.src_dom;
+            uint16_t out_dom = (dir == ":rev") ? rel.src_dom : rel.tgt_dom;
+            if ((dir == ":both" || trans_plus || trans_star) && rel.src_dom != rel.tgt_dom)
+                throw std::runtime_error("DOMAIN_MISMATCH: lane-walk requires endo relation");
+            if (lf.dom_id != exp_src)
+                throw std::runtime_error("DOMAIN_MISMATCH: lane-walk source domain mismatch");
+            pin_val(lf);
+            if (dir == ":both" && trans_plus) {
+                uint8_t hop_f = alloc_pinned_f();
+                b.emit_u16(Opcode::OP_LANE_WALK, subop::kLANE_WALK_BOTH, 0, hop_f, lf.reg, 0, 0, rel.rel_id, 0);
+                uint8_t dst_f = alloc_f();
+                b.emit_u16(Opcode::OP_LANE_WALK, subop::kLANE_WALK_BOTH_FIXPOINT_STAR, 0, dst_f, hop_f, 0, 0, rel.rel_id, 0);
+                return TypedVal::lane_frontier(dst_f, out_dom);
+            }
+            uint8_t sub = subop::kLANE_WALK_FWD;
+            if (dir == ":fwd") {
+                sub = trans_star ? subop::kLANE_WALK_FWD_FIXPOINT_STAR
+                    : (trans_plus ? subop::kLANE_WALK_FWD_FIXPOINT_PLUS : subop::kLANE_WALK_FWD);
+            } else if (dir == ":rev") {
+                sub = trans_star ? subop::kLANE_WALK_REV_FIXPOINT_STAR
+                    : (trans_plus ? subop::kLANE_WALK_REV_FIXPOINT_PLUS : subop::kLANE_WALK_REV);
+            } else {
+                sub = trans_star ? subop::kLANE_WALK_BOTH_FIXPOINT_STAR : subop::kLANE_WALK_BOTH;
+            }
+            uint8_t dst_f = alloc_f();
+            b.emit_u16(Opcode::OP_LANE_WALK, sub, 0, dst_f, lf.reg, 0, 0, rel.rel_id, 0);
+            return TypedVal::lane_frontier(dst_f, out_dom);
+        }
+
+        if (head == "lane-walk-edge-masked") {
+            if (e->elems.size() != 4 || e->elems[1]->kind != SExprKind::String)
+                throw std::runtime_error("PARSE_ERROR: (lane-walk-edge-masked \"REL\" lf edgeMaskVec)");
+            RelInfo rel = resolve_rel(e->elems[1]->text);
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal lf = eval_expr(e->elems[2]);
+            if (lf.bank != ValBank::LaneFrontier || lf.dom_id != rel.src_dom)
+                throw std::runtime_error("DOMAIN_MISMATCH: lane-walk-edge-masked frontier mismatch");
+            pin_val(lf);
+            TypedVal em = eval_expr(e->elems[3]);
+            if (!is_vec_bank(em.bank) || !is_int_bank(em.bank))
+                throw std::runtime_error("TYPE_MISMATCH: lane-walk-edge-masked edge mask must be integer vector");
+            pin_val(em);
+            uint8_t dst_f = alloc_f();
+            b.emit_u16(Opcode::OP_LANE_WALK, subop::kLANE_WALK_FWD_EDGE_MASKED, 0, dst_f, lf.reg, em.reg, 0, rel.rel_id, 0);
+            return TypedVal::lane_frontier(dst_f, rel.tgt_dom);
+        }
+
+        if (head == "lane-filter-quorum") {
+            if (e->elems.size() < 3 || e->elems.size() > 4)
+                throw std::runtime_error("PARSE_ERROR: (lane-filter-quorum lf k [:at-least|:exact|:at-most])");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal lf = eval_expr(e->elems[1]);
+            if (lf.bank != ValBank::LaneFrontier)
+                throw std::runtime_error("TYPE_MISMATCH: lane-filter-quorum expects LANE_FRONTIER");
+            pin_val(lf);
+            uint8_t sub = subop::kLANE_FILTER_QUORUM_AT_LEAST;
+            if (e->elems.size() == 4) {
+                if (e->elems[3]->kind != SExprKind::Keyword)
+                    throw std::runtime_error("PARSE_ERROR: lane-filter-quorum mode must be keyword");
+                const std::string& m = e->elems[3]->text;
+                if (m == ":at-least") sub = subop::kLANE_FILTER_QUORUM_AT_LEAST;
+                else if (m == ":exact") sub = subop::kLANE_FILTER_QUORUM_EXACT;
+                else if (m == ":at-most") sub = subop::kLANE_FILTER_QUORUM_AT_MOST_NONZERO;
+                else throw std::runtime_error("PARSE_ERROR: unknown lane-filter-quorum mode '" + m + "'");
+            }
+            if (e->elems[2]->kind == SExprKind::Int) {
+                if (e->elems[2]->i_val < 0 || e->elems[2]->i_val > 65535)
+                    throw std::runtime_error("PARSE_ERROR: lane-filter-quorum k out of u16 range");
+                uint8_t dst_f = alloc_f();
+                b.emit_u16(Opcode::OP_LANE_FILTER_QUORUM, sub, 0, dst_f, lf.reg, 0, 0, static_cast<uint16_t>(e->elems[2]->i_val), 0);
+                return TypedVal::frontier(dst_f, lf.dom_id);
+            }
+            TypedVal kv = eval_expr(e->elems[2]);
+            if (!is_scalar_bank(kv.bank) || !is_int_bank(kv.bank))
+                throw std::runtime_error("TYPE_MISMATCH: lane-filter-quorum k must be scalar integer");
+            pin_val(kv);
+            uint8_t dst_f = alloc_f();
+            b.emit(Opcode::OP_LANE_FILTER_QUORUM, sub, FLAG_SCALAR_RHS, dst_f, lf.reg, kv.reg, 0, 0);
+            return TypedVal::frontier(dst_f, lf.dom_id);
+        }
+
+        if (head == "lane-reduce-and") {
+            if (e->elems.size() < 2 || e->elems.size() > 3)
+                throw std::runtime_error("PARSE_ERROR: (lane-reduce-and lf [mask])");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal lf = eval_expr(e->elems[1]);
+            if (lf.bank != ValBank::LaneFrontier)
+                throw std::runtime_error("TYPE_MISMATCH: lane-reduce-and expects LANE_FRONTIER");
+            pin_val(lf);
+            if (e->elems.size() == 3) {
+                TypedVal req = eval_expr(e->elems[2]);
+                if (!is_scalar_bank(req.bank) || !is_int_bank(req.bank))
+                    throw std::runtime_error("TYPE_MISMATCH: lane-reduce-and mask must be scalar integer");
+                pin_val(req);
+                uint8_t dst_f = alloc_f();
+                b.emit(Opcode::OP_LANE_REDUCE_AND, subop::kLANE_REDUCE_AND_REDUCE_AND, FLAG_SCALAR_RHS, dst_f, lf.reg, req.reg, 0, 0);
+                return TypedVal::frontier(dst_f, lf.dom_id);
+            }
+            uint8_t dst_f = alloc_f();
+            b.emit(Opcode::OP_LANE_REDUCE_AND, subop::kLANE_REDUCE_AND_REDUCE_AND, 0, dst_f, lf.reg, 0, 0, 0);
+            return TypedVal::frontier(dst_f, lf.dom_id);
+        }
+
+        if (head == "lane-prune-mask") {
+            if (e->elems.size() != 3) throw std::runtime_error("PARSE_ERROR: (lane-prune-mask lf mask)");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal lf = eval_expr(e->elems[1]);
+            if (lf.bank != ValBank::LaneFrontier)
+                throw std::runtime_error("TYPE_MISMATCH: lane-prune-mask expects LANE_FRONTIER");
+            pin_val(lf);
+            TypedVal mask = eval_expr(e->elems[2]);
+            if (mask.bank == ValBank::LaneFrontier) {
+                if (mask.dom_id != lf.dom_id)
+                    throw std::runtime_error("DOMAIN_MISMATCH: lane-prune-mask domain mismatch");
+                pin_val(mask);
+                uint8_t dst_f = alloc_f();
+                b.emit(Opcode::OP_LANE_BITWISE, subop::kLANE_BITWISE_AND_NOT_LANES, 0, dst_f, lf.reg, mask.reg, 0, 0);
+                return TypedVal::lane_frontier(dst_f, lf.dom_id);
+            }
+            if (mask.bank == ValBank::ScalarI64 || mask.bank == ValBank::ScalarU64) {
+                pin_val(mask);
+                uint8_t dst_f = alloc_f();
+                b.emit(Opcode::OP_LANE_BITWISE, subop::kLANE_BITWISE_PRUNE_MASK, FLAG_SCALAR_RHS, dst_f, lf.reg, mask.reg, 0, 0);
+                return TypedVal::lane_frontier(dst_f, lf.dom_id);
+            }
+            throw std::runtime_error("TYPE_MISMATCH: lane-prune-mask expects LANE_FRONTIER or scalar integer mask");
+        }
+
+        if (head == "lane-keep-mask") {
+            if (e->elems.size() != 3) throw std::runtime_error("PARSE_ERROR: (lane-keep-mask lf maskScalar)");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal lf = eval_expr(e->elems[1]);
+            if (lf.bank != ValBank::LaneFrontier)
+                throw std::runtime_error("TYPE_MISMATCH: lane-keep-mask expects LANE_FRONTIER");
+            pin_val(lf);
+            TypedVal ms = eval_expr(e->elems[2]);
+            if (ms.bank != ValBank::ScalarI64 && ms.bank != ValBank::ScalarU64)
+                throw std::runtime_error("TYPE_MISMATCH: lane-keep-mask expects scalar integer mask");
+            pin_val(ms);
+            uint8_t dst_f = alloc_f();
+            b.emit(Opcode::OP_LANE_BITWISE, subop::kLANE_BITWISE_KEEP_MASK, FLAG_SCALAR_RHS, dst_f, lf.reg, ms.reg, 0, 0);
+            return TypedVal::lane_frontier(dst_f, lf.dom_id);
+        }
+
+        if (head == "lane-extract-lane") {
+            if (e->elems.size() != 3) throw std::runtime_error("PARSE_ERROR: (lane-extract-lane lf lane)");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal lf = eval_expr(e->elems[1]);
+            if (lf.bank != ValBank::LaneFrontier)
+                throw std::runtime_error("TYPE_MISMATCH: lane-extract-lane expects LANE_FRONTIER");
+            pin_val(lf);
+            if (e->elems[2]->kind == SExprKind::Int) {
+                if (e->elems[2]->i_val < 0 || e->elems[2]->i_val >= 64)
+                    throw std::runtime_error("PARSE_ERROR: lane-extract-lane index must be in [0, 63]");
+                uint8_t dst_f = alloc_f();
+                b.emit_u16(Opcode::OP_LANE_BITWISE, subop::kLANE_BITWISE_EXTRACT_LANE, 0, dst_f, lf.reg, 0, 0,
+                           static_cast<uint16_t>(e->elems[2]->i_val), 0);
+                return TypedVal::frontier(dst_f, lf.dom_id);
+            }
+            TypedVal lv = eval_expr(e->elems[2]);
+            if (!is_scalar_bank(lv.bank) || !is_int_bank(lv.bank))
+                throw std::runtime_error("TYPE_MISMATCH: lane-extract-lane index must be scalar integer");
+            pin_val(lv);
+            uint8_t dst_f = alloc_f();
+            b.emit(Opcode::OP_LANE_BITWISE, subop::kLANE_BITWISE_EXTRACT_LANE, FLAG_SCALAR_RHS, dst_f, lf.reg, lv.reg, 0, 0);
+            return TypedVal::frontier(dst_f, lf.dom_id);
+        }
+
+        if (head == "lane-reduce-attr") {
+            if (e->elems.size() != 4 || e->elems[3]->kind != SExprKind::Keyword)
+                throw std::runtime_error("PARSE_ERROR: (lane-reduce-attr lf vec :sum|:min|:max|:count)");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal lf = eval_expr(e->elems[1]);
+            if (lf.bank != ValBank::LaneFrontier)
+                throw std::runtime_error("TYPE_MISMATCH: lane-reduce-attr expects LANE_FRONTIER");
+            pin_val(lf);
+            TypedVal vec = eval_expr(e->elems[2]);
+            if (!is_vec_bank(vec.bank))
+                throw std::runtime_error("TYPE_MISMATCH: lane-reduce-attr expects vector");
+            if (vec.dom_id != 0xFFFFu && vec.dom_id != lf.dom_id)
+                throw std::runtime_error("DOMAIN_MISMATCH: lane-reduce-attr vector domain mismatch");
+            pin_val(vec);
+            const std::string& kind = e->elems[3]->text;
+            uint8_t sub = subop::kLANE_REDUCE_ATTR_SUM;
+            if (kind == ":sum") sub = subop::kLANE_REDUCE_ATTR_SUM;
+            else if (kind == ":min") sub = subop::kLANE_REDUCE_ATTR_MIN;
+            else if (kind == ":max") sub = subop::kLANE_REDUCE_ATTR_MAX;
+            else if (kind == ":count") sub = subop::kLANE_REDUCE_ATTR_COUNT;
+            else throw std::runtime_error("PARSE_ERROR: unknown lane-reduce-attr kind '" + kind + "'");
+            if (sub != subop::kLANE_REDUCE_ATTR_COUNT && !is_float_bank(vec.bank) &&
+                !is_int_bank(vec.bank) && !is_decimal_bank(vec.bank))
+                throw std::runtime_error("TYPE_MISMATCH: lane-reduce-attr requires numeric vector");
+            uint8_t dst_v = alloc_v();
+            b.emit(Opcode::OP_LANE_REDUCE_ATTR, sub, 0, dst_v, lf.reg, vec.reg, 0, 0);
+            return TypedVal::vec((sub == subop::kLANE_REDUCE_ATTR_COUNT) ? ValBank::VecU64 : ValBank::VecF64, dst_v, 0xFFFFu);
+        }
+
+        if (head == "repeat") {
+            // (repeat count (var init-expr) body-expr)
+            if (e->elems.size() != 4 || e->elems[2]->kind != SExprKind::List ||
+                e->elems[2]->elems.size() != 2 || e->elems[2]->elems[0]->kind != SExprKind::Symbol) {
+                throw std::runtime_error("PARSE_ERROR: (repeat count (var init-expr) body-expr)");
+            }
+            const std::string& vname = e->elems[2]->elems[0]->text;
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal init_v = eval_expr(e->elems[2]->elems[1]);
+            if (e->elems[1]->kind == SExprKind::Int && e->elems[1]->i_val == 0) {
+                return init_v;
+            }
+            pin_val(init_v);
+            TypedVal state_v = init_v;
+            state_v.is_const = false;
+            state_v.known_empty = false;
+            state_v.is_domain_all = false;
+            if (is_any_frontier_bank(init_v.bank)) {
+                state_v.reg = alloc_pinned_f();
+                b.emit(Opcode::OP_MOV, subop::kMOV_F, 0, state_v.reg, init_v.reg, 0, 0, 0);
+                mutated_f_mask |= static_cast<uint16_t>(1u << state_v.reg);
+            } else if (is_vec_bank(init_v.bank)) {
+                state_v.reg = alloc_pinned_v();
+                b.emit(Opcode::OP_MOV, subop::kMOV_V, 0, state_v.reg, init_v.reg, 0, 0, 0);
+            } else {
+                state_v.reg = alloc_pinned_r();
+                b.emit(Opcode::OP_MOV, subop::kMOV_R, 0, state_v.reg, init_v.reg, 0, 0, 0);
+            }
+            uint8_t cnt_r = alloc_pinned_r();
+            size_t jcc_skip_pc = static_cast<size_t>(-1);
+            if (e->elems[1]->kind == SExprKind::Int) {
+                if (e->elems[1]->i_val < 0) throw std::runtime_error("PARSE_ERROR: repeat count must be >= 0");
+                emit_const_i64(cnt_r, e->elems[1]->i_val);
+            } else {
+                TypedVal cv = eval_expr(e->elems[1]);
+                if (!is_scalar_bank(cv.bank) || !is_int_bank(cv.bank))
+                    throw std::runtime_error("TYPE_MISMATCH: repeat count must be scalar integer");
+                b.emit(Opcode::OP_MOV, subop::kMOV_R, 0, cnt_r, cv.reg, 0, 0, 0);
+                jcc_skip_pc = b.pc();
+                b.emit(Opcode::OP_JCC, subop::kJCC_JFALSE_OR_NULL_R, 0, 0, cnt_r, 0, 0, 0);
+            }
+            size_t loop_head = b.pc();
+            bool had_prev = env.count(vname) > 0;
+            TypedVal prev_val{};
+            if (had_prev) prev_val = env[vname];
+            env[vname] = state_v;
+            TypedVal next_v = eval_expr(e->elems[3]);
+            if (had_prev) env[vname] = prev_val;
+            else env.erase(vname);
+            if (next_v.bank != state_v.bank || next_v.dom_id != state_v.dom_id)
+                throw std::runtime_error("TYPE_MISMATCH: repeat body type/domain must match loop state");
+            uint8_t mov_sub = is_any_frontier_bank(state_v.bank) ? subop::kMOV_F
+                            : (is_vec_bank(state_v.bank) ? subop::kMOV_V : subop::kMOV_R);
+            b.emit(Opcode::OP_MOV, mov_sub, 0, state_v.reg, next_v.reg, 0, 0, 0);
+            size_t decr_pc = b.pc();
+            b.emit(Opcode::OP_LOOP_DECR, subop::kLOOP_DECR_DECR, 0, cnt_r, 0, 0, 0,
+                   static_cast<uint32_t>(static_cast<int32_t>(loop_head) - static_cast<int32_t>(decr_pc)));
+            if (jcc_skip_pc != static_cast<size_t>(-1)) {
+                size_t exit_pc = b.pc();
+                b.patch_imm32(jcc_skip_pc, static_cast<uint32_t>(exit_pc - jcc_skip_pc));
+            }
+            return state_v;
+        }
+
+        if (head == "fixpoint") {
+            // (fixpoint (var init-expr) [:max-iters N] [:eps E] body-expr)
+            if (e->elems.size() < 3 || e->elems[1]->kind != SExprKind::List ||
+                e->elems[1]->elems.size() != 2 || e->elems[1]->elems[0]->kind != SExprKind::Symbol) {
+                throw std::runtime_error("PARSE_ERROR: (fixpoint (var init-expr) [:max-iters N] [:eps E] body-expr)");
+            }
+            const std::string& vname = e->elems[1]->elems[0]->text;
+            int64_t max_iters = 100;
+            double eps = 0.0;
+            size_t idx = 2;
+            while (idx + 2 < e->elems.size() && e->elems[idx]->kind == SExprKind::Keyword) {
+                const std::string& kw = e->elems[idx]->text;
+                if (kw == ":max-iters") {
+                    if (e->elems[idx + 1]->kind != SExprKind::Int || e->elems[idx + 1]->i_val <= 0)
+                        throw std::runtime_error("PARSE_ERROR: :max-iters must be positive int");
+                    max_iters = e->elems[idx + 1]->i_val;
+                    idx += 2;
+                } else if (kw == ":eps") {
+                    if (e->elems[idx + 1]->kind == SExprKind::Float) eps = e->elems[idx + 1]->f_val;
+                    else if (e->elems[idx + 1]->kind == SExprKind::Int) eps = static_cast<double>(e->elems[idx + 1]->i_val);
+                    else throw std::runtime_error("PARSE_ERROR: :eps must be numeric literal");
+                    idx += 2;
+                } else {
+                    throw std::runtime_error("PARSE_ERROR: unknown fixpoint option '" + kw + "'");
+                }
+            }
+            if (idx + 1 != e->elems.size())
+                throw std::runtime_error("PARSE_ERROR: fixpoint expects single body expression");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            TypedVal init_v = eval_expr(e->elems[1]->elems[1]);
+            pin_val(init_v);
+            const bool is_f = is_any_frontier_bank(init_v.bank);
+            const bool is_v = is_vec_bank(init_v.bank) && (is_float_bank(init_v.bank) || is_int_bank(init_v.bank) || is_decimal_bank(init_v.bank));
+            if (!is_f && !is_v)
+                throw std::runtime_error("TYPE_MISMATCH: fixpoint state must be frontier, lane-frontier, or numeric vector");
+            TypedVal state_v = init_v;
+            state_v.is_const = false;
+            state_v.known_empty = false;
+            state_v.is_domain_all = false;
+            if (is_f) {
+                state_v.reg = alloc_pinned_f();
+                b.emit(Opcode::OP_MOV, subop::kMOV_F, 0, state_v.reg, init_v.reg, 0, 0, 0);
+                mutated_f_mask |= static_cast<uint16_t>(1u << state_v.reg);
+            } else {
+                state_v.reg = alloc_pinned_v();
+                b.emit(Opcode::OP_MOV, subop::kMOV_V, 0, state_v.reg, init_v.reg, 0, 0, 0);
+            }
+            uint8_t cnt_r = alloc_pinned_r();
+            emit_const_i64(cnt_r, max_iters);
+            uint8_t eps_r = 0u, l1_r = 0u;
+            if (is_v) {
+                eps_r = alloc_pinned_r();
+                l1_r = alloc_pinned_r();
+                emit_const_f64(eps_r, eps);
+            }
+            size_t loop_head = b.pc();
+            bool had_prev = env.count(vname) > 0;
+            TypedVal prev_val{};
+            if (had_prev) prev_val = env[vname];
+            env[vname] = state_v;
+            TypedVal next_v = eval_expr(e->elems[idx]);
+            if (had_prev) env[vname] = prev_val;
+            else env.erase(vname);
+            if (next_v.bank != state_v.bank || next_v.dom_id != state_v.dom_id)
+                throw std::runtime_error("TYPE_MISMATCH: fixpoint body type/domain must match loop state");
+            if (is_f) {
+                b.emit(Opcode::OP_STABLE_CHECK, subop::kSTABLE_CHECK_FRONTIER_EQ, 0, 0, state_v.reg, next_v.reg, 0, 0);
+                b.emit(Opcode::OP_MOV, subop::kMOV_F, 0, state_v.reg, next_v.reg, 0, 0, 0);
+            } else {
+                b.emit(Opcode::OP_STABLE_CHECK, subop::kSTABLE_CHECK_VEC_L1, 0, l1_r, state_v.reg, next_v.reg, eps_r, 0);
+                b.emit(Opcode::OP_MOV, subop::kMOV_V, 0, state_v.reg, next_v.reg, 0, 0, 0);
+            }
+            size_t jcc_exit_pc = b.pc();
+            b.emit(Opcode::OP_JCC, subop::kJCC_JST, 0, 0, 0, 0, 0, 0);
+            size_t decr_pc = b.pc();
+            b.emit(Opcode::OP_LOOP_DECR, subop::kLOOP_DECR_DECR, 0, cnt_r, 0, 0, 0,
+                   static_cast<uint32_t>(static_cast<int32_t>(loop_head) - static_cast<int32_t>(decr_pc)));
+            size_t exit_pc = b.pc();
+            b.patch_imm32(jcc_exit_pc, static_cast<uint32_t>(exit_pc - jcc_exit_pc));
+            return state_v;
+        }
+
+        if (head == "fixpoint-multi") {
+            // (fixpoint-multi ((v1 init1) ...) [:max-iters N] (step next1 ...) result-expr)
+            if (e->elems.size() < 4 || e->elems[1]->kind != SExprKind::List || e->elems[1]->elems.empty())
+                throw std::runtime_error("PARSE_ERROR: (fixpoint-multi ((v1 init1) ...) [:max-iters N] (step next1 ...) result)");
+            int64_t max_iters = 100;
+            size_t idx = 2;
+            if (idx + 2 < e->elems.size() && e->elems[idx]->kind == SExprKind::Keyword &&
+                e->elems[idx]->text == ":max-iters") {
+                if (e->elems[idx + 1]->kind != SExprKind::Int || e->elems[idx + 1]->i_val <= 0)
+                    throw std::runtime_error("PARSE_ERROR: :max-iters must be positive int");
+                max_iters = e->elems[idx + 1]->i_val;
+                idx += 2;
+            }
+            if (idx + 2 != e->elems.size() || e->elems[idx]->kind != SExprKind::List ||
+                e->elems[idx]->elems.empty() || e->elems[idx]->elems[0]->kind != SExprKind::Symbol ||
+                e->elems[idx]->elems[0]->text != "step") {
+                throw std::runtime_error("PARSE_ERROR: fixpoint-multi expects (step next1 ...) and result-expr");
+            }
+            const auto& bindings = e->elems[1]->elems;
+            const auto& step_elems = e->elems[idx]->elems;
+            if (step_elems.size() != bindings.size() + 1)
+                throw std::runtime_error("PARSE_ERROR: fixpoint-multi step count must match binding count");
+            PinGuard pg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+            std::vector<std::string> names;
+            std::vector<TypedVal> states;
+            std::vector<std::pair<bool, TypedVal>> saved;
+            for (const auto& bind : bindings) {
+                if (bind->kind != SExprKind::List || bind->elems.size() != 2 ||
+                    bind->elems[0]->kind != SExprKind::Symbol)
+                    throw std::runtime_error("PARSE_ERROR: malformed fixpoint-multi binding");
+                names.push_back(bind->elems[0]->text);
+                TypedVal iv = eval_expr(bind->elems[1]);
+                if (!is_any_frontier_bank(iv.bank))
+                    throw std::runtime_error("TYPE_MISMATCH: fixpoint-multi bindings must be frontiers");
+                TypedVal sv = iv;
+                sv.known_empty = false;
+                sv.is_domain_all = false;
+                sv.reg = alloc_pinned_f();
+                b.emit(Opcode::OP_MOV, subop::kMOV_F, 0, sv.reg, iv.reg, 0, 0, 0);
+                mutated_f_mask |= static_cast<uint16_t>(1u << sv.reg);
+                states.push_back(sv);
+            }
+            uint8_t cnt_r = alloc_pinned_r();
+            emit_const_i64(cnt_r, max_iters);
+            uint8_t chg_r = alloc_pinned_r();
+            for (size_t i = 0; i < names.size(); ++i) {
+                bool had = env.count(names[i]) > 0;
+                saved.push_back({had, had ? env[names[i]] : TypedVal{}});
+                env[names[i]] = states[i];
+            }
+            size_t loop_head = b.pc();
+            emit_const_i64(chg_r, 0);
+            std::vector<TypedVal> nexts;
+            {
+                PinGuard pg_step(pinned_r_mask, pinned_f_mask, pinned_v_mask);
+                for (size_t i = 0; i < names.size(); ++i) {
+                    TypedVal nv = eval_expr(step_elems[i + 1]);
+                    if (nv.bank != states[i].bank || nv.dom_id != states[i].dom_id)
+                        throw std::runtime_error("TYPE_MISMATCH: fixpoint-multi step type/domain mismatch");
+                    pin_val(nv);
+                    nexts.push_back(nv);
+                }
+                for (size_t i = 0; i < names.size(); ++i) {
+                    b.emit(Opcode::OP_STABLE_CHECK, subop::kSTABLE_CHECK_FRONTIER_EQ, 0, 0, states[i].reg, nexts[i].reg, 0, 0);
+                    b.emit(Opcode::OP_MOV, subop::kMOV_F, 0, states[i].reg, nexts[i].reg, 0, 0, 0);
+                    size_t jst_pc = b.pc();
+                    b.emit(Opcode::OP_JCC, subop::kJCC_JST, 0, 0, 0, 0, 0, 0);
+                    emit_const_i64(chg_r, 1);
+                    size_t after_chg = b.pc();
+                    b.patch_imm32(jst_pc, static_cast<uint32_t>(after_chg - jst_pc));
+                }
+            }
+            size_t jcc_exit_pc = b.pc();
+            b.emit(Opcode::OP_JCC, subop::kJCC_JFALSE_OR_NULL_R, 0, 0, chg_r, 0, 0, 0);
+            size_t decr_pc = b.pc();
+            b.emit(Opcode::OP_LOOP_DECR, subop::kLOOP_DECR_DECR, 0, cnt_r, 0, 0, 0,
+                   static_cast<uint32_t>(static_cast<int32_t>(loop_head) - static_cast<int32_t>(decr_pc)));
+            size_t exit_pc = b.pc();
+            b.patch_imm32(jcc_exit_pc, static_cast<uint32_t>(exit_pc - jcc_exit_pc));
+            TypedVal res = eval_expr(e->elems[idx + 1]);
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (saved[i].first) env[names[i]] = saved[i].second;
+                else env.erase(names[i]);
+            }
+            return res;
+        }
+
+        if (head == "implog" || head == "impk") {
+            // Cross-DSL inline splicing: (implog "...") or (impk "...")
+            if (e->elems.size() != 2 || e->elems[1]->kind != SExprKind::String) {
+                throw std::runtime_error("PARSE_ERROR: (" + head + " \"source\")");
+            }
+            std::string lowered = (head == "implog")
+                ? impulse::datalog::DatalogParser::lower_to_impscm(e->elems[1]->text, snap)
+                : impulse::impk::ImpKCompiler::lower_to_impscm(e->elems[1]->text, snap);
+            Parser embedded_p(lowered);
+            SExprPtr parsed = embedded_p.parse_one();
+            if (!parsed || parsed->kind != SExprKind::List || parsed->elems.empty() ||
+                parsed->elems[0]->kind != SExprKind::Symbol || parsed->elems[0]->text != "query") {
+                throw std::runtime_error("PARSE_ERROR: embedded " + head + " did not lower to (query ...)");
+            }
+            std::function<TypedVal(const SExprPtr&)> eval_embedded = [&](const SExprPtr& node) -> TypedVal {
+                if (node->kind == SExprKind::List && !node->elems.empty() && node->elems[0]->kind == SExprKind::Symbol) {
+                    const std::string& h = node->elems[0]->text;
+                    if (h == "let" && node->elems.size() == 3) {
+                        std::vector<std::pair<std::string, std::pair<bool, TypedVal>>> saved_b;
+                        for (const auto& bnd : node->elems[1]->elems) {
+                            const std::string& vn = bnd->elems[0]->text;
+                            TypedVal vv = eval_expr(bnd->elems[1]);
+                            bool had = env.count(vn) > 0;
+                            saved_b.push_back({vn, {had, had ? env[vn] : TypedVal{}}});
+                            env[vn] = vv;
+                        }
+                        TypedVal r = eval_embedded(node->elems[2]);
+                        for (auto it = saved_b.rbegin(); it != saved_b.rend(); ++it) {
+                            if (it->second.first) env[it->first] = it->second.second;
+                            else env.erase(it->first);
+                        }
+                        return r;
+                    }
+                    if (h == "collect" && node->elems.size() >= 2) {
+                        return eval_expr(node->elems.back());
+                    }
+                }
+                return eval_expr(node);
+            };
+            return eval_embedded(parsed->elems.back());
         }
 
         if (head == "cardinality") {
@@ -6822,6 +7580,15 @@ ImpScmCompileResult ImpScmCompiler::compile_with_flags(
                                static_cast<uint16_t>(pid), dom);
                 ctx.env[pname] = TypedVal::frontier(f, dom);
                 ctx.param_schema.push_back({pname, pid, "FRONTIER", false, 0, 0, dom});
+            } else if (ty->kind == SExprKind::List && ty->elems.size() == 2 &&
+                       ty->elems[0]->kind == SExprKind::Symbol && ty->elems[0]->text == "lane-frontier" &&
+                       ty->elems[1]->kind == SExprKind::String) {
+                uint16_t dom = ctx.resolve_domain(ty->elems[1]->text);
+                uint8_t f = ctx.alloc_f();
+                ctx.b.emit_u16(Opcode::OP_LOAD_PARAM, subop::kLOAD_PARAM_FRONTIER, 0, f, 0, 0, 0,
+                               static_cast<uint16_t>(pid), dom);
+                ctx.env[pname] = TypedVal::lane_frontier(f, dom);
+                ctx.param_schema.push_back({pname, pid, "LANE_FRONTIER", false, 0, 0, dom});
             } else if (ty->kind == SExprKind::List &&
                        (ty->elems.size() == 2 || ty->elems.size() == 3) &&
                        ty->elems[0]->kind == SExprKind::Symbol && ty->elems[0]->text == "vec") {
@@ -7016,6 +7783,32 @@ extern "C" IMPULSE_API int impulse_compile_impk(
     }
     try {
         std::string scm = impulse::impk::ImpKCompiler::lower_to_impscm(impk_src, snapshot);
+        return impulse_compile_impscm(scm.c_str(), snapshot, opt_level, out_impb, out_len, err_buf, err_cap);
+    } catch (const std::exception& ex) {
+        if (err_buf && err_cap > 0) {
+            std::snprintf(err_buf, err_cap, "%s", ex.what());
+        }
+        return 1;
+    }
+}
+
+extern "C" IMPULSE_API int impulse_compile_implog(
+    const char* implog_src,
+    const impulse_snapshot_t* snapshot,
+    int opt_level,
+    uint8_t** out_impb,
+    size_t* out_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!implog_src || !snapshot || !out_impb || !out_len) {
+        if (err_buf && err_cap > 0) {
+            std::snprintf(err_buf, err_cap, "NULL_ARG: implog_src, snapshot, out_impb, out_len required");
+        }
+        return 1;
+    }
+    try {
+        std::string scm = impulse::datalog::DatalogParser::lower_to_impscm(implog_src, snapshot);
         return impulse_compile_impscm(scm.c_str(), snapshot, opt_level, out_impb, out_len, err_buf, err_cap);
     } catch (const std::exception& ex) {
         if (err_buf && err_cap > 0) {

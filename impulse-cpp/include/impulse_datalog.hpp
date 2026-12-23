@@ -10,14 +10,18 @@
 #define IMPULSE_DATALOG_HPP
 
 #include "impulse_compiler.hpp"
+#include "impulse_graph.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <map>
+#include <set>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <algorithm>
+#include <cctype>
 
 namespace impulse::datalog {
 
@@ -555,6 +559,660 @@ private:
         IMPULSE_ASSERT(!steps.empty());
         IMPULSE_AUDIT_ASSERT(steps.back()->kind() == impulse::compiler::NodeKind::COLLECT);
         return std::make_shared<impulse::compiler::ScmProgram>(steps);
+    }
+
+public:
+    /**
+     * ImpLog v1 -> ImpScheme v0.11 SSA IR lowerer (Monadic / Bound-Seed Graph-Datalog).
+     * Supports multi-line rules, .decl schema validation, .seed/.denied/?- goals,
+     * stratified negation (rule-scoped set-diff), disjunction (set-union), converging
+     * joins (set-intersect), automatic :fwd/:rev direction inference from variable order,
+     * self-recursion (walk :transitive*), mutual recursion (fixpoint-multi), and node
+     * attribute comparisons.
+     */
+    static std::string lower_to_impscm(const std::string& source, const impulse_snapshot_t* snapshot) {
+        auto trim = [](const std::string& s) -> std::string {
+            size_t a = 0, b = s.size();
+            while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+            while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+            return s.substr(a, b - a);
+        };
+        auto strip_comment = [](const std::string& line) -> std::string {
+            bool in_str = false;
+            for (size_t i = 0; i < line.size(); ++i) {
+                char c = line[i];
+                if (c == '"' && (i == 0 || line[i - 1] != '\\')) in_str = !in_str;
+                else if (!in_str) {
+                    if (c == '%' || c == '#') return line.substr(0, i);
+                    if (c == '/' && i + 1 < line.size() && line[i + 1] == '/') return line.substr(0, i);
+                }
+            }
+            return line;
+        };
+        auto q = [](const std::string& s) -> std::string {
+            std::string out = "\"";
+            for (char c : s) {
+                if (c == '\\' || c == '"') out.push_back('\\');
+                out.push_back(c);
+            }
+            out.push_back('"');
+            return out;
+        };
+
+        // 1. Collect snapshot metadata (domains & relations)
+        struct SnapRel { std::string name; std::string src_dom; std::string tgt_dom; };
+        std::unordered_map<std::string, SnapRel> rels_by_name;
+        std::unordered_set<std::string> dom_names;
+        if (snapshot) {
+            uint16_t rc = impulse_snapshot_relation_count(snapshot);
+            for (uint16_t r = 0; r < rc; ++r) {
+                impulse_relation_directory_entry_t re{};
+                if (impulse_snapshot_get_relation_entry(snapshot, r, &re) != IMPULSE_OK) continue;
+                impulse_domain_catalog_entry_t sde{}, tde{};
+                const char* sname = nullptr;
+                const char* tname = nullptr;
+                const char* rname = nullptr;
+                if (impulse_snapshot_get_domain_entry(snapshot, re.src_domain_id, &sde, &sname) != IMPULSE_OK || !sname) continue;
+                if (impulse_snapshot_get_domain_entry(snapshot, re.tgt_domain_id, &tde, &tname) != IMPULSE_OK || !tname) continue;
+                dom_names.insert(sname);
+                dom_names.insert(tname);
+                std::string rn;
+                if (impulse_snapshot_get_relation_name(snapshot, r, &rname) == IMPULSE_OK && rname && rname[0] != '\0') {
+                    rn = rname;
+                } else {
+                    rn = "rel_" + std::to_string(r);
+                }
+                rels_by_name[rn] = {rn, sname, tname};
+            }
+        }
+
+        // 2. Split into logical statements (multi-line rule support)
+        std::vector<std::string> stmts;
+        {
+            std::istringstream iss(source);
+            std::string line, cur;
+            int depth = 0;
+            while (std::getline(iss, line)) {
+                std::string t = trim(strip_comment(line));
+                if (t.empty()) continue;
+                if (!cur.empty()) cur.push_back(' ');
+                cur += t;
+                bool in_str = false;
+                for (size_t i = 0; i < t.size(); ++i) {
+                    char c = t[i];
+                    if (c == '"' && (i == 0 || t[i - 1] != '\\')) in_str = !in_str;
+                    else if (!in_str) {
+                        if (c == '(') ++depth;
+                        else if (c == ')' && depth > 0) --depth;
+                    }
+                }
+                bool cont = depth > 0 || t.back() == ',' || t.back() == ';' ||
+                            (t.size() >= 2 && t.substr(t.size() - 2) == ":-");
+                if (!cont) {
+                    stmts.push_back(trim(cur));
+                    cur.clear();
+                }
+            }
+            if (!cur.empty()) stmts.push_back(trim(cur));
+        }
+
+        struct V1Atom {
+            std::string pred;
+            std::vector<std::string> args;
+            bool negated = false;
+            bool explicit_rev = false;
+        };
+        struct V1Cmp {
+            std::string lhs;
+            std::string op;
+            std::string rhs;
+        };
+        struct V1Rule {
+            std::string head;
+            std::vector<std::string> head_args;
+            std::vector<V1Atom> body;
+            std::vector<V1Cmp> cmps;
+        };
+
+        auto split_top_level = [&](const std::string& s, char sep) -> std::vector<std::string> {
+            std::vector<std::string> parts;
+            std::string cur;
+            int depth = 0;
+            bool in_str = false;
+            for (size_t i = 0; i < s.size(); ++i) {
+                char c = s[i];
+                if (c == '"' && (i == 0 || s[i - 1] != '\\')) in_str = !in_str;
+                if (!in_str) {
+                    if (c == '(') ++depth;
+                    else if (c == ')' && depth > 0) --depth;
+                    else if (c == sep && depth == 0) {
+                        parts.push_back(trim(cur));
+                        cur.clear();
+                        continue;
+                    }
+                }
+                cur.push_back(c);
+            }
+            if (!cur.empty()) parts.push_back(trim(cur));
+            return parts;
+        };
+
+        auto parse_v1_atom = [&](std::string raw) -> V1Atom {
+            raw = trim(raw);
+            V1Atom a{};
+            if (!raw.empty() && raw[0] == '!') {
+                a.negated = true;
+                raw = trim(raw.substr(1));
+            } else if (raw.size() > 4 && raw.substr(0, 4) == "not " ) {
+                a.negated = true;
+                raw = trim(raw.substr(4));
+            }
+            if (!raw.empty() && (raw[0] == '^' || raw[0] == '~')) {
+                a.explicit_rev = true;
+                raw = trim(raw.substr(1));
+            }
+            size_t lp = raw.find('(');
+            size_t rp = raw.rfind(')');
+            if (lp == std::string::npos || rp == std::string::npos || rp < lp) {
+                throw std::runtime_error("PARSE_ERROR: malformed ImpLog atom '" + raw + "'");
+            }
+            a.pred = trim(raw.substr(0, lp));
+            if (a.pred.size() > 2 && a.pred.substr(a.pred.size() - 2) == "^T") {
+                a.explicit_rev = true;
+                a.pred = a.pred.substr(0, a.pred.size() - 2);
+            } else if (a.pred.size() > 4 && a.pred.substr(a.pred.size() - 4) == "_rev" &&
+                       rels_by_name.find(a.pred) == rels_by_name.end()) {
+                a.explicit_rev = true;
+                a.pred = a.pred.substr(0, a.pred.size() - 4);
+            }
+            std::string inner = trim(raw.substr(lp + 1, rp - lp - 1));
+            if (!inner.empty()) {
+                a.args = split_top_level(inner, ',');
+            }
+            return a;
+        };
+
+        auto try_parse_cmp = [&](const std::string& term, V1Cmp& out) -> bool {
+            static const char* kOps[] = {"==", "!=", ">=", "<=", ">", "<"};
+            bool in_str = false;
+            int depth = 0;
+            for (size_t i = 0; i < term.size(); ++i) {
+                char c = term[i];
+                if (c == '"' && (i == 0 || term[i - 1] != '\\')) in_str = !in_str;
+                if (!in_str) {
+                    if (c == '(') ++depth;
+                    else if (c == ')' && depth > 0) --depth;
+                    else if (depth == 0) {
+                        for (const char* op : kOps) {
+                            size_t olen = std::strlen(op);
+                            if (i + olen <= term.size() && term.compare(i, olen, op) == 0) {
+                                out.lhs = trim(term.substr(0, i));
+                                out.op = op;
+                                out.rhs = trim(term.substr(i + olen));
+                                return !out.lhs.empty() && !out.rhs.empty();
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        std::vector<V1Rule> rules;
+        std::vector<int64_t> seeds;
+        std::vector<int64_t> deny_nodes;
+        std::string query_target;
+        std::string goal_seed_param;
+
+        for (const std::string& stmt : stmts) {
+            if (stmt.empty()) continue;
+            if (stmt.rfind(".decl", 0) == 0) {
+                if (snapshot) {
+                    std::string rest = trim(stmt.substr(5));
+                    while (!rest.empty() && rest.back() == '.') rest.pop_back();
+                    size_t lp = rest.find('('), rp = rest.rfind(')');
+                    if (lp == std::string::npos || rp == std::string::npos || rp < lp)
+                        throw std::runtime_error("PARSE_ERROR: malformed .decl '" + stmt + "'");
+                    std::string rn = trim(rest.substr(0, lp));
+                    auto parts = split_top_level(rest.substr(lp + 1, rp - lp - 1), ',');
+                    auto rit = rels_by_name.find(rn);
+                    if (rit != rels_by_name.end() && parts.size() >= 2) {
+                        auto check_dom = [&](const std::string& p, const std::string& exp_d) {
+                            size_t col = p.find(':');
+                            if (col != std::string::npos) {
+                                std::string d = trim(p.substr(col + 1));
+                                if (!d.empty() && d != exp_d)
+                                    throw std::runtime_error("DOMAIN_MISMATCH: .decl '" + rn + "' domain '" + d + "' != '" + exp_d + "'");
+                            }
+                        };
+                        check_dom(parts[0], rit->second.src_dom);
+                        check_dom(parts[1], rit->second.tgt_dom);
+                    }
+                }
+                continue;
+            }
+            if (stmt.rfind("?-", 0) == 0) {
+                std::string qstr = trim(stmt.substr(2));
+                while (!qstr.empty() && qstr.back() == '.') qstr.pop_back();
+                V1Atom qa = parse_v1_atom(qstr);
+                query_target = qa.pred;
+                for (const auto& arg : qa.args) {
+                    if (!arg.empty() && (arg[0] == '$' || arg[0] == '@')) {
+                        goal_seed_param = arg;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (stmt.rfind(".seed(", 0) == 0) {
+                size_t lp = stmt.find('('), rp = stmt.rfind(')');
+                if (lp != std::string::npos && rp != std::string::npos && rp > lp) {
+                    for (const auto& tok : split_top_level(stmt.substr(lp + 1, rp - lp - 1), ',')) {
+                        if (!tok.empty()) seeds.push_back(std::stoll(tok));
+                    }
+                }
+                continue;
+            }
+            if (stmt.rfind(".denied(", 0) == 0) {
+                size_t lp = stmt.find('('), rp = stmt.rfind(')');
+                if (lp != std::string::npos && rp != std::string::npos && rp > lp) {
+                    for (const auto& tok : split_top_level(stmt.substr(lp + 1, rp - lp - 1), ',')) {
+                        if (!tok.empty()) deny_nodes.push_back(std::stoll(tok));
+                    }
+                }
+                continue;
+            }
+            size_t arrow = stmt.find(":-");
+            if (arrow == std::string::npos) {
+                throw std::runtime_error("PARSE_ERROR: expected rule ':-' or directive in '" + stmt + "'");
+            }
+            std::string hstr = trim(stmt.substr(0, arrow));
+            std::string bstr = trim(stmt.substr(arrow + 2));
+            while (!bstr.empty() && (bstr.back() == '.' || std::isspace(static_cast<unsigned char>(bstr.back())))) {
+                bstr.pop_back();
+            }
+            V1Atom ha = parse_v1_atom(hstr);
+            if (ha.negated) throw std::runtime_error("PARSE_ERROR: negated rule head '" + hstr + "'");
+            if (ha.args.size() > 2) {
+                throw std::runtime_error("UNSUPPORTED_DATALOG_FRAGMENT: k-ary IDB head '" + ha.pred + "' (arity " +
+                                         std::to_string(ha.args.size()) + ") exceeds fixed-memory monadic/bound-seed fragment");
+            }
+            // Support ';' disjunction by expanding into separate rules
+            for (const auto& branch : split_top_level(bstr, ';')) {
+                V1Rule r{};
+                r.head = ha.pred;
+                r.head_args = ha.args;
+                for (const auto& term : split_top_level(branch, ',')) {
+                    if (term.empty()) continue;
+                    V1Cmp cmp{};
+                    if (try_parse_cmp(term, cmp)) {
+                        r.cmps.push_back(cmp);
+                    } else {
+                        r.body.push_back(parse_v1_atom(term));
+                    }
+                }
+                if (r.body.empty()) throw std::runtime_error("PARSE_ERROR: empty rule body for '" + ha.pred + "'");
+                rules.push_back(std::move(r));
+            }
+        }
+        if (rules.empty()) throw std::runtime_error("PARSE_ERROR: no Datalog rules found");
+
+        // 3. Stratification validation across all rules
+        std::vector<DependencyEdge> dep_edges;
+        std::map<std::string, std::vector<V1Rule>> rules_by_head;
+        for (const auto& r : rules) {
+            rules_by_head[r.head].push_back(r);
+            for (const auto& a : r.body) dep_edges.push_back({r.head, a.pred, a.negated});
+        }
+        std::string strat_err;
+        if (!StratificationValidator::validate(dep_edges, strat_err)) {
+            throw std::runtime_error("STRATIFICATION_ERROR: " + strat_err);
+        }
+        std::string target_pred = !query_target.empty() ? query_target : rules.back().head;
+        if (rules_by_head.find(target_pred) == rules_by_head.end()) {
+            throw std::runtime_error("PARSE_ERROR: query target predicate '" + target_pred + "' is undefined");
+        }
+
+        // Reachable IDB predicates from target_pred
+        std::set<std::string> reachable;
+        {
+            std::vector<std::string> st{target_pred};
+            while (!st.empty()) {
+                std::string cur = st.back(); st.pop_back();
+                if (!reachable.insert(cur).second) continue;
+                for (const auto& e : dep_edges) {
+                    if (e.from == cur && rules_by_head.count(e.to)) st.push_back(e.to);
+                }
+            }
+        }
+
+        // Tarjan SCC on reachable IDB predicates (dependencies emitted first)
+        std::vector<std::vector<std::string>> sccs;
+        {
+            std::unordered_map<std::string, int> idx_map, low_map;
+            std::unordered_set<std::string> on_st;
+            std::vector<std::string> st;
+            int next_idx = 0;
+            std::function<void(const std::string&)> dfs = [&](const std::string& v) {
+                idx_map[v] = low_map[v] = next_idx++;
+                st.push_back(v);
+                on_st.insert(v);
+                for (const auto& e : dep_edges) {
+                    if (e.from != v || !reachable.count(e.to)) continue;
+                    if (!idx_map.count(e.to)) {
+                        dfs(e.to);
+                        low_map[v] = std::min(low_map[v], low_map[e.to]);
+                    } else if (on_st.count(e.to)) {
+                        low_map[v] = std::min(low_map[v], idx_map[e.to]);
+                    }
+                }
+                if (low_map[v] == idx_map[v]) {
+                    std::vector<std::string> comp;
+                    while (true) {
+                        std::string w = st.back(); st.pop_back();
+                        on_st.erase(w);
+                        comp.push_back(w);
+                        if (w == v) break;
+                    }
+                    sccs.push_back(std::move(comp));
+                }
+            };
+            for (const auto& p : reachable) {
+                if (!idx_map.count(p)) dfs(p);
+            }
+        }
+
+        // 4. Lower SCCs to ImpScheme v0.11
+        struct LF { std::string var; std::string dom; };
+        std::vector<std::pair<std::string, std::string>> params;
+        std::unordered_set<std::string> param_set;
+        std::vector<std::string> let_binds;
+        std::unordered_map<std::string, LF> idb_map;
+        int tmp_id = 0;
+
+        auto fresh = [&](const std::string& pfx) { return "__" + pfx + std::to_string(++tmp_id); };
+        auto emit_bind = [&](std::vector<std::string>& binds, const std::string& pfx, const std::string& expr) {
+            std::string v = fresh(pfx);
+            binds.push_back("[" + v + " " + expr + "]");
+            return v;
+        };
+        auto make_seed = [&](std::vector<std::string>& binds, const std::string& dom) -> std::string {
+            if (!goal_seed_param.empty()) {
+                if (param_set.insert(goal_seed_param).second) {
+                    params.push_back({goal_seed_param, "(id " + q(dom) + ")"});
+                }
+                return emit_bind(binds, "seed", "(seed " + q(dom) + " " + goal_seed_param + ")");
+            }
+            if (!seeds.empty()) {
+                std::ostringstream ss;
+                ss << "(seed " << q(dom);
+                for (int64_t id : seeds) ss << " " << id;
+                ss << ")";
+                return emit_bind(binds, "seed", ss.str());
+            }
+            return emit_bind(binds, "all", "(domain-all " + q(dom) + ")");
+        };
+
+        auto lower_single_rule = [&](const V1Rule& rule, std::vector<std::string>& binds,
+                                     const std::unordered_map<std::string, LF>& cur_idb) -> LF {
+            std::unordered_map<std::string, LF> var_frontiers;
+            std::vector<V1Atom> neg_atoms;
+            LF last_f{};
+
+            for (const auto& a : rule.body) {
+                if (a.negated) { neg_atoms.push_back(a); continue; }
+                auto idb_it = cur_idb.find(a.pred);
+                if (idb_it != cur_idb.end()) {
+                    LF lf = idb_it->second;
+                    std::string out_v = a.args.empty() ? "" : a.args.back();
+                    if (!out_v.empty() && var_frontiers.count(out_v) && var_frontiers[out_v].dom == lf.dom) {
+                        std::string iv = emit_bind(binds, "inter", "(set-intersect " + var_frontiers[out_v].var + " " + lf.var + ")");
+                        lf = {iv, lf.dom};
+                    }
+                    if (!out_v.empty()) var_frontiers[out_v] = lf;
+                    last_f = lf;
+                    continue;
+                }
+                auto rel_it = rels_by_name.find(a.pred);
+                if (rel_it == rels_by_name.end()) {
+                    throw std::runtime_error("SCHEMA_ERROR: unknown relation or predicate '" + a.pred + "'");
+                }
+                const SnapRel& sr = rel_it->second;
+                bool is_rev = a.explicit_rev;
+                std::string in_var, out_var;
+                if (a.args.size() >= 2) {
+                    const std::string& a0 = a.args[0];
+                    const std::string& a1 = a.args[1];
+                    // Automatic direction inference from variable binding order!
+                    if (!is_rev && var_frontiers.count(a1) && !var_frontiers.count(a0)) {
+                        is_rev = true;
+                    } else if (!is_rev && !goal_seed_param.empty() && a1 == rule.head_args.front() && a0 != rule.head_args.front() && !var_frontiers.count(a0)) {
+                        is_rev = true;
+                    }
+                    in_var = is_rev ? a1 : a0;
+                    out_var = is_rev ? a0 : a1;
+                } else if (a.args.size() == 1) {
+                    in_var = a.args[0];
+                    out_var = a.args[0];
+                }
+                std::string in_dom = is_rev ? sr.tgt_dom : sr.src_dom;
+                std::string out_dom = is_rev ? sr.src_dom : sr.tgt_dom;
+                std::string src_f;
+                if (!in_var.empty() && var_frontiers.count(in_var)) {
+                    src_f = var_frontiers[in_var].var;
+                } else {
+                    src_f = make_seed(binds, in_dom);
+                    if (!in_var.empty()) var_frontiers[in_var] = {src_f, in_dom};
+                }
+                std::string walked = emit_bind(binds, "w",
+                    std::string("(walk ") + (is_rev ? ":rev " : ":fwd ") + q(sr.name) + " " + src_f + ")");
+                LF lf{walked, out_dom};
+                if (!out_var.empty() && out_var != "_" && var_frontiers.count(out_var) && var_frontiers[out_var].dom == out_dom) {
+                    std::string iv = emit_bind(binds, "inter", "(set-intersect " + var_frontiers[out_var].var + " " + walked + ")");
+                    lf = {iv, out_dom};
+                }
+                if (!out_var.empty() && out_var != "_") var_frontiers[out_var] = lf;
+                last_f = lf;
+            }
+
+            // Apply node attribute comparisons (e.g. U.active == true, D.score >= 10)
+            for (const auto& c : rule.cmps) {
+                size_t dot = c.lhs.find('.');
+                if (dot != std::string::npos) {
+                    std::string vname = trim(c.lhs.substr(0, dot));
+                    std::string attr = trim(c.lhs.substr(dot + 1));
+                    LF target = var_frontiers.count(vname) ? var_frontiers[vname] : last_f;
+                    std::string sop = (c.op == "==") ? "=" : c.op;
+                    std::string rhs = c.rhs;
+                    if (!rhs.empty() && (rhs[0] == '$' || rhs[0] == '@') && param_set.insert(rhs).second) {
+                        params.push_back({rhs, "i64"});
+                    }
+                    std::string fv = emit_bind(binds, "flt",
+                        "(node-filter " + target.var + " (" + sop + " (attr " + q(attr) + ") " + rhs + "))");
+                    LF updated{fv, target.dom};
+                    if (var_frontiers.count(vname)) var_frontiers[vname] = updated;
+                    if (last_f.var == target.var) last_f = updated;
+                }
+            }
+
+            // Apply rule-scoped stratified negation (set-diff)
+            for (const auto& na : neg_atoms) {
+                auto idb_it = cur_idb.find(na.pred);
+                if (idb_it != cur_idb.end()) {
+                    LF nf = idb_it->second;
+                    std::string dv = emit_bind(binds, "diff", "(set-diff " + last_f.var + " " + nf.var + ")");
+                    last_f = {dv, last_f.dom};
+                } else if (rels_by_name.count(na.pred)) {
+                    const SnapRel& sr = rels_by_name[na.pred];
+                    std::string nsrc = make_seed(binds, sr.src_dom);
+                    std::string nw = emit_bind(binds, "nw", "(walk :fwd " + q(sr.name) + " " + nsrc + ")");
+                    std::string dv = emit_bind(binds, "diff", "(set-diff " + last_f.var + " " + nw + ")");
+                    last_f = {dv, last_f.dom};
+                } else {
+                    throw std::runtime_error("SCHEMA_ERROR: unknown negated predicate '" + na.pred + "'");
+                }
+            }
+
+            if (!rule.head_args.empty()) {
+                const std::string& hv = rule.head_args.back();
+                if (var_frontiers.count(hv)) last_f = var_frontiers[hv];
+            }
+            return last_f;
+        };
+
+        auto lower_pred_rules = [&](const std::vector<V1Rule>& prules, std::vector<std::string>& binds,
+                                    const std::unordered_map<std::string, LF>& cur_idb) -> LF {
+            LF acc = lower_single_rule(prules[0], binds, cur_idb);
+            for (size_t i = 1; i < prules.size(); ++i) {
+                LF nxt = lower_single_rule(prules[i], binds, cur_idb);
+                if (nxt.dom != acc.dom) {
+                    throw std::runtime_error("DOMAIN_MISMATCH: disjunctive rules produce mismatched domains '" +
+                                             acc.dom + "' vs '" + nxt.dom + "'");
+                }
+                std::string uv = emit_bind(binds, "u", "(set-union " + acc.var + " " + nxt.var + ")");
+                acc = {uv, acc.dom};
+            }
+            return acc;
+        };
+
+        for (const auto& scc : sccs) {
+            if (scc.size() == 1) {
+                const std::string& pred = scc[0];
+                const auto& prules = rules_by_head[pred];
+                bool self_rec = StratificationValidator::is_recursive(pred, dep_edges);
+                if (!self_rec) {
+                    idb_map[pred] = lower_pred_rules(prules, let_binds, idb_map);
+                } else {
+                    std::vector<V1Rule> base_rules, rec_rules;
+                    for (const auto& r : prules) {
+                        bool is_r = false;
+                        for (const auto& a : r.body) if (a.pred == pred) is_r = true;
+                        if (is_r) rec_rules.push_back(r);
+                        else base_rules.push_back(r);
+                    }
+                    if (base_rules.empty()) {
+                        throw std::runtime_error("PARSE_ERROR: recursive predicate '" + pred + "' has no base rule");
+                    }
+                    LF base_f = lower_pred_rules(base_rules, let_binds, idb_map);
+                    // Fast path for single endo-relation linear recursion -> walk :transitive*
+                    if (rec_rules.size() == 1 && rec_rules[0].body.size() == 2 && rec_rules[0].cmps.empty()) {
+                        const V1Atom* edb = (rec_rules[0].body[0].pred == pred) ? &rec_rules[0].body[1] : &rec_rules[0].body[0];
+                        if (!edb->negated && rels_by_name.count(edb->pred)) {
+                            const SnapRel& sr = rels_by_name[edb->pred];
+                            if (sr.src_dom == sr.tgt_dom && sr.src_dom == base_f.dom) {
+                                std::string tv = emit_bind(let_binds, "tc",
+                                    std::string("(walk ") + (edb->explicit_rev ? ":rev " : ":fwd ") +
+                                    q(sr.name) + " " + base_f.var + " :transitive*)");
+                                idb_map[pred] = {tv, base_f.dom};
+                                continue;
+                            }
+                        }
+                    }
+                    // General single-predicate fixpoint loop
+                    std::string lv = fresh("fp_" + pred);
+                    std::unordered_map<std::string, LF> sub_idb = idb_map;
+                    sub_idb[pred] = {lv, base_f.dom};
+                    std::vector<std::string> step_binds;
+                    LF step_f = lower_pred_rules(rec_rules, step_binds, sub_idb);
+                    std::string uv = emit_bind(step_binds, "fpu", "(set-union " + lv + " " + step_f.var + ")");
+                    std::ostringstream sb;
+                    sb << "(fixpoint (" << lv << " " << base_f.var << ") :max-iters 100 (let (";
+                    for (size_t i = 0; i < step_binds.size(); ++i) {
+                        if (i > 0) sb << " ";
+                        sb << step_binds[i];
+                    }
+                    sb << ") " << uv << "))";
+                    std::string res_v = emit_bind(let_binds, "fpres", sb.str());
+                    idb_map[pred] = {res_v, base_f.dom};
+                }
+            } else {
+                // Mutually recursive SCC -> (fixpoint-multi ...)
+                std::set<std::string> scc_set(scc.begin(), scc.end());
+                std::unordered_map<std::string, std::string> dom_by_p, base_by_p, lv_by_p;
+                for (const auto& p : scc) {
+                    std::vector<V1Rule> br;
+                    for (const auto& r : rules_by_head[p]) {
+                        bool refs = false;
+                        for (const auto& a : r.body) if (scc_set.count(a.pred)) refs = true;
+                        if (!refs) br.push_back(r);
+                    }
+                    if (!br.empty()) {
+                        LF bf = lower_pred_rules(br, let_binds, idb_map);
+                        dom_by_p[p] = bf.dom;
+                        base_by_p[p] = bf.var;
+                    }
+                }
+                for (const auto& p : scc) {
+                    if (dom_by_p.count(p)) continue;
+                    for (const auto& r : rules_by_head[p]) {
+                        for (auto it = r.body.rbegin(); it != r.body.rend(); ++it) {
+                            if (!it->negated && rels_by_name.count(it->pred)) {
+                                const SnapRel& sr = rels_by_name[it->pred];
+                                std::string d = it->explicit_rev ? sr.src_dom : sr.tgt_dom;
+                                dom_by_p[p] = d;
+                                base_by_p[p] = emit_bind(let_binds, "empty", "(empty-frontier " + q(d) + ")");
+                                break;
+                            }
+                        }
+                        if (dom_by_p.count(p)) break;
+                    }
+                }
+                if (dom_by_p.size() < scc.size()) {
+                    throw std::runtime_error("UNSUPPORTED_DATALOG_FRAGMENT: unable to infer domain for mutually recursive SCC");
+                }
+                std::unordered_map<std::string, LF> sub_idb = idb_map;
+                for (const auto& p : scc) {
+                    lv_by_p[p] = fresh("scc_" + p);
+                    sub_idb[p] = {lv_by_p[p], dom_by_p[p]};
+                }
+                std::ostringstream binds_ss, step_ss;
+                binds_ss << "(";
+                step_ss << "(step";
+                for (size_t i = 0; i < scc.size(); ++i) {
+                    const std::string& p = scc[i];
+                    if (i > 0) binds_ss << " ";
+                    binds_ss << "(" << lv_by_p[p] << " " << base_by_p[p] << ")";
+                    std::vector<std::string> sb;
+                    LF sf = lower_pred_rules(rules_by_head[p], sb, sub_idb);
+                    std::string uv = emit_bind(sb, "sccu", "(set-union " + lv_by_p[p] + " " + sf.var + ")");
+                    step_ss << " (let (";
+                    for (size_t j = 0; j < sb.size(); ++j) {
+                        if (j > 0) step_ss << " ";
+                        step_ss << sb[j];
+                    }
+                    step_ss << ") " << uv << ")";
+                }
+                binds_ss << ")";
+                step_ss << ")";
+                for (const auto& p : scc) {
+                    std::string fp = "(fixpoint-multi " + binds_ss.str() + " :max-iters 100 " + step_ss.str() + " " + lv_by_p[p] + ")";
+                    std::string rv = emit_bind(let_binds, "fpres", fp);
+                    idb_map[p] = {rv, dom_by_p[p]};
+                }
+            }
+        }
+
+        LF target_f = idb_map[target_pred];
+        std::string final_var = target_f.var;
+        if (!deny_nodes.empty()) {
+            std::ostringstream ds;
+            ds << "(seed " << q(target_f.dom);
+            for (int64_t id : deny_nodes) ds << " " << id;
+            ds << ")";
+            std::string df = emit_bind(let_binds, "deny", ds.str());
+            final_var = emit_bind(let_binds, "diff", "(set-diff " + final_var + " " + df + ")");
+        }
+
+        std::ostringstream scm;
+        scm << "(query\n";
+        for (const auto& p : params) scm << "  (param " << p.first << " " << p.second << ")\n";
+        scm << "  (let (";
+        for (size_t i = 0; i < let_binds.size(); ++i) {
+            if (i > 0) scm << "\n        ";
+            scm << let_binds[i];
+        }
+        scm << ")\n    (collect :frontier-ids " << q(target_pred) << " " << final_var << ")))\n";
+        return scm.str();
     }
 };
 
