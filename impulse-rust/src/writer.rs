@@ -68,6 +68,39 @@ impl PayloadSource {
         }
     }
 
+    fn open_reader(&self) -> Result<Box<dyn Read + '_>, ImpulseError> {
+        match self {
+            Self::Memory(v) => Ok(Box::new(std::io::Cursor::new(v.as_slice()))),
+            Self::File { path, .. } => {
+                let file = File::open(path).map_err(|_| ImpulseError::IoFailure)?;
+                Ok(Box::new(std::io::BufReader::with_capacity(64 * 1024, file)))
+            }
+        }
+    }
+
+    fn bytes_equal(&self, other: &Self) -> Result<bool, ImpulseError> {
+        if self.len() != other.len() {
+            return Ok(false);
+        }
+        let mut r1 = self.open_reader()?;
+        let mut r2 = other.open_reader()?;
+        let mut b1 = [0u8; 64 * 1024];
+        let mut b2 = [0u8; 64 * 1024];
+        let mut remaining = self.len();
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(b1.len());
+            r1.read_exact(&mut b1[..to_read])
+                .map_err(|_| ImpulseError::IoFailure)?;
+            r2.read_exact(&mut b2[..to_read])
+                .map_err(|_| ImpulseError::IoFailure)?;
+            if b1[..to_read] != b2[..to_read] {
+                return Ok(false);
+            }
+            remaining -= to_read as u64;
+        }
+        Ok(true)
+    }
+
     fn read_all_bytes(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         match self {
             Self::Memory(v) => Ok(std::borrow::Cow::Borrowed(v.as_slice())),
@@ -1203,6 +1236,102 @@ impl SnapshotWriter {
                         rel.csr_col_idx_offset = cursor;
                         rel.csr_col_idx_bytes = csr_col.len();
                         cursor += rel.csr_col_idx_bytes;
+
+                        // Stream-detect CSR_SORTED, NO_SELF_LOOPS, and SYMMETRIC in O(chunk) RAM
+                        let row_w: usize = if rel.edge_index_width == 8 { 8 } else { 4 };
+                        let col_w: usize = match rel.node_id_width {
+                            2 => 2,
+                            8 => 8,
+                            _ => 4,
+                        };
+                        let n_offsets = (csr_row.len() as usize) / row_w;
+                        if n_offsets >= 2 {
+                            let num_rows = n_offsets - 1;
+                            let mut r_row = csr_row.open_reader()?;
+                            let mut r_col = csr_col.open_reader()?;
+                            let mut rbuf = [0u8; 8];
+                            let mut cbuf = [0u8; 8];
+                            let read_off =
+                                |rdr: &mut Box<dyn Read + '_>,
+                                 buf: &mut [u8; 8]|
+                                 -> Result<u64, ImpulseError> {
+                                    rdr.read_exact(&mut buf[..row_w])
+                                        .map_err(|_| ImpulseError::IoFailure)?;
+                                    Ok(if row_w == 8 {
+                                        u64::from_le_bytes(*buf)
+                                    } else {
+                                        u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64
+                                    })
+                                };
+                            let read_tgt =
+                                |rdr: &mut Box<dyn Read + '_>,
+                                 buf: &mut [u8; 8]|
+                                 -> Result<u64, ImpulseError> {
+                                    rdr.read_exact(&mut buf[..col_w])
+                                        .map_err(|_| ImpulseError::IoFailure)?;
+                                    Ok(match col_w {
+                                        2 => u16::from_le_bytes([buf[0], buf[1]]) as u64,
+                                        8 => u64::from_le_bytes(*buf),
+                                        _ => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
+                                            as u64,
+                                    })
+                                };
+                            let mut sorted_unique = true;
+                            let mut no_self = rel.src_domain_id == rel.tgt_domain_id;
+                            let mut prev_off = read_off(&mut r_row, &mut rbuf)?;
+                            let total_col_elems = (csr_col.len() as usize) / col_w;
+                            let mut consumed_cols: u64 = 0;
+                            if prev_off == 0 {
+                                for u in 0..num_rows {
+                                    let next_off = read_off(&mut r_row, &mut rbuf)?;
+                                    if next_off < prev_off || (next_off as usize) > total_col_elems
+                                    {
+                                        sorted_unique = false;
+                                        no_self = false;
+                                        break;
+                                    }
+                                    let deg = next_off - prev_off;
+                                    let mut prev_v: u64 = 0;
+                                    for j in 0..deg {
+                                        let v = read_tgt(&mut r_col, &mut cbuf)?;
+                                        consumed_cols += 1;
+                                        if j > 0 && v <= prev_v {
+                                            sorted_unique = false;
+                                        }
+                                        if no_self && v == u as u64 {
+                                            no_self = false;
+                                        }
+                                        prev_v = v;
+                                    }
+                                    prev_off = next_off;
+                                }
+                            } else {
+                                sorted_unique = false;
+                                no_self = false;
+                            }
+                            let _ = consumed_cols;
+                            if sorted_unique {
+                                rel.section_features |= IMPULSE_SECTION_FEAT_CSR_SORTED;
+                            }
+                            if no_self {
+                                rel.section_features |= IMPULSE_SECTION_FEAT_NO_SELF_LOOPS;
+                            }
+                            if sorted_unique
+                                && rel.src_domain_id == rel.tgt_domain_id
+                                && rel.include_csc
+                            {
+                                if let (Some(ref csc_row), Some(ref csc_col)) =
+                                    (&sf.csc_row_off, &sf.csc_col_idx)
+                                {
+                                    if !csc_row.is_empty()
+                                        && csr_row.bytes_equal(csc_row)?
+                                        && csr_col.bytes_equal(csc_col)?
+                                    {
+                                        rel.section_features |= IMPULSE_SECTION_FEAT_SYMMETRIC;
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         rel.csr_row_off_offset = 0;
                         rel.csr_row_off_bytes = 0;
@@ -1353,10 +1482,34 @@ impl SnapshotWriter {
                     prep.flat_targets = Some(flat_targets);
                 } else if rel.include_csr {
                     // Standard CSR
-                    for w in rel.row_offsets.windows(2) {
-                        if w[0] > w[1] || (w[1] as usize) > rel.col_indices.len() {
+                    let mut sorted_unique = !rel.row_offsets.is_empty();
+                    let mut no_self =
+                        rel.src_domain_id == rel.tgt_domain_id && !rel.row_offsets.is_empty();
+                    let num_rows = rel.row_offsets.len().saturating_sub(1);
+                    for u in 0..num_rows {
+                        let s = rel.row_offsets[u] as usize;
+                        let e = rel.row_offsets[u + 1] as usize;
+                        if s > e || e > rel.col_indices.len() {
                             return Err(ImpulseError::InvalidArgument);
                         }
+                        let mut prev: u32 = 0;
+                        let mut has_prev = false;
+                        for &v in &rel.col_indices[s..e] {
+                            if has_prev && v <= prev {
+                                sorted_unique = false;
+                            }
+                            if no_self && v as usize == u {
+                                no_self = false;
+                            }
+                            prev = v;
+                            has_prev = true;
+                        }
+                    }
+                    if sorted_unique {
+                        rel.section_features |= IMPULSE_SECTION_FEAT_CSR_SORTED;
+                    }
+                    if no_self {
+                        rel.section_features |= IMPULSE_SECTION_FEAT_NO_SELF_LOOPS;
                     }
                     cursor = align_128(cursor);
                     rel.csr_row_off_offset = cursor;
@@ -1478,6 +1631,16 @@ impl SnapshotWriter {
                                 (c_row, c_col, c_eid)
                             }
                         };
+
+                    if rel.include_csr
+                        && rel.src_domain_id == rel.tgt_domain_id
+                        && (rel.section_features & IMPULSE_SECTION_FEAT_CSR_SORTED) != 0
+                        && !csc_row_offsets.is_empty()
+                        && csc_row_offsets == rel.row_offsets
+                        && csc_col_indices == rel.col_indices
+                    {
+                        rel.section_features |= IMPULSE_SECTION_FEAT_SYMMETRIC;
+                    }
 
                     let row_w: u64 = if rel.edge_index_width == 8 { 8 } else { 4 };
                     if csc_row_offsets.is_empty() {

@@ -1189,12 +1189,12 @@ extern "C" IMPULSE_API impulse_vm_status_t impulse_vm_plan_memory(
                             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         }
                     } else if (subop == 3u || subop == 4u) {
-                        // tri_count: cur/adj_len/tri_u + dop * bitset <= 24 * V + 64 + dop * ceil(V/8)
-                        size_t tri_a = 0u, tri_b = 0u;
-                        if (!safe_mul(static_cast<size_t>(c) + 16u, 24u, &tri_a) ||
-                            !safe_mul(static_cast<size_t>(dop), (static_cast<size_t>(c) + 7u) / 8u, &tri_b) ||
+                        // tri_count: cur/adj_len/dag_off (<= 20*V + 64) + dag_nbrs (<= 4*E)
+                        size_t tri_a = 0u, tri_e = 0u;
+                        if (!safe_mul(static_cast<size_t>(c) + 16u, 20u, &tri_a) ||
+                            !safe_mul(e_cnt, 4u, &tri_e) ||
                             !safe_add_inplace(tmp_total, tri_a) ||
-                            !safe_add_inplace(tmp_total, tri_b)) {
+                            !safe_add_inplace(tmp_total, tri_e)) {
                             return IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                         }
                     }
