@@ -288,6 +288,97 @@ int main() {
         impulse_vm_free_bytes(impb);
     }
 
-    std::cout << "PASS: test_impk_graph_kernels (all 16 OP_GRAPH_KERNEL subops + params + validation)\n";
+    // Phase 4: ImpK v1 structured loops (repeat + fixpoint + vec_fill + spmv + collect)
+    {
+        const char* repeat_src =
+            "r0 = vec_fill(\"Node\", f64, 1.0)\n"
+            "r = repeat(3, v, r0, spmv(NEXT, v, dir=fwd, semiring=plus_times))\n"
+            "collect r :vec\n";
+        auto v = run_impk(repeat_src, g.snap, aw);
+        CHECK(v.length == 4 && v.f64_data != nullptr);
+        CHECK(std::fabs(v.f64_data[0] - 0.0) < 1e-9);
+        CHECK(std::fabs(v.f64_data[1] - 0.0) < 1e-9);
+        CHECK(std::fabs(v.f64_data[2] - 0.0) < 1e-9);
+        CHECK(std::fabs(v.f64_data[3] - 1.0) < 1e-9);
+
+        const char* fixpoint_src =
+            "r0 = vec_fill(\"Node\", f64, 1.0)\n"
+            "r = fixpoint(v, r0, spmv(NEXT, v, dir=fwd, semiring=plus_times), max_iters=10, eps=1e-9)\n"
+            "collect r :vec\n";
+        auto vf = run_impk(fixpoint_src, g.snap, aw);
+        CHECK(vf.length == 4 && vf.f64_data != nullptr);
+        for (int i = 0; i < 4; ++i) CHECK(std::fabs(vf.f64_data[i] - 0.0) < 1e-9);
+    }
+
+    // Phase 4: ImpLog v1 mutual recursion (Tarjan SCC -> fixpoint-multi) + C API + fragment rejection
+    {
+        const char* mutual_src =
+            ".decl NEXT(X: Node, Y: Node)\n"
+            ".seed(0)\n"
+            "odd(X, Y) :-\n"
+            "  NEXT(X, Y).\n"
+            "odd(X, Z) :- even(X, Y), NEXT(Y, Z).\n"
+            "even(X, Z) :- odd(X, Y), NEXT(Y, Z).\n"
+            "?- even(0, Y).\n";
+        uint8_t* impb = nullptr;
+        size_t impb_len = 0;
+        char err[256] = {0};
+        int rc = impulse_compile_implog(mutual_src, g.snap, 1, &impb, &impb_len, err, sizeof(err));
+        if (rc != 0) {
+            std::cerr << "impulse_compile_implog failed: " << err << "\n";
+        }
+        CHECK(rc == 0 && impb != nullptr && impb_len > 0);
+        impulse_vm_params_t params{};
+        params.gas_limit = UINT64_MAX;
+        size_t out_bytes = 0;
+        CHECK(impulse_vm_execute(impb, impb_len, g.snap, &params, aw.ws, nullptr, 0, &out_bytes) == IMPULSE_VM_OK);
+        impulse_vm_output_view_t v{};
+        CHECK(impulse_vm_get_output(aw.ws, 0, &v) != 0 && v.i64_data != nullptr);
+        // On 0->1->2->3, odd={1,3}, even={2}
+        CHECK(v.length == 1 && v.i64_data[0] == 2);
+        impulse_vm_free_bytes(impb);
+
+        // Negative: 3-ary head must fail with UNSUPPORTED_DATALOG_FRAGMENT
+        uint8_t* bad_impb = nullptr;
+        size_t bad_len = 0;
+        char bad_err[256] = {0};
+        int bad_rc = impulse_compile_implog(
+            ".seed(0)\ntri(X, Y, Z) :- NEXT(X, Y), NEXT(Y, Z).\n",
+            g.snap, 1, &bad_impb, &bad_len, bad_err, sizeof(bad_err));
+        CHECK(bad_rc != 0);
+        CHECK(std::string(bad_err).find("UNSUPPORTED_DATALOG_FRAGMENT") != std::string::npos);
+    }
+
+    // Phase 4: Cross-DSL composition (ImpK embedding ImpLog, ImpScheme embedding ImpLog + ImpK)
+    {
+        const char* cross_impk =
+            "s = implog(\".seed(0)\\nstart(X, Y) :- NEXT(X, Y).\")\n"
+            "d = bfs_levels(NEXT, s)\n"
+            "collect d :vec\n";
+        auto v = run_impk(cross_impk, g.snap, aw);
+        CHECK(v.length == 4 && v.i64_data != nullptr);
+        CHECK(v.i64_data[0] == -1 && v.i64_data[1] == 0 && v.i64_data[2] == 1 && v.i64_data[3] == 2);
+
+        const char* cross_scm =
+            "(query\n"
+            "  (let ([f (implog \".seed(0)\\nstart(X, Y) :- NEXT(X, Y).\")]\n"
+            "        [t (impk \"t = triangles(EDGE)\")])\n"
+            "    (collect :scalar \"t\" t)))";
+        uint8_t* impb = nullptr;
+        size_t impb_len = 0;
+        char err[256] = {0};
+        int rc = impulse_compile_impscm(cross_scm, g.snap, 1, &impb, &impb_len, err, sizeof(err));
+        if (rc != 0) std::cerr << "cross_scm compile failed: " << err << "\n";
+        CHECK(rc == 0 && impb != nullptr && impb_len > 0);
+        impulse_vm_params_t params{};
+        params.gas_limit = UINT64_MAX;
+        size_t out_bytes = 0;
+        CHECK(impulse_vm_execute(impb, impb_len, g.snap, &params, aw.ws, nullptr, 0, &out_bytes) == IMPULSE_VM_OK);
+        impulse_vm_output_view_t out_v{};
+        CHECK(impulse_vm_get_output(aw.ws, 0, &out_v) != 0 && out_v.length == 1 && out_v.i64_data[0] == 1);
+        impulse_vm_free_bytes(impb);
+    }
+
+    std::cout << "PASS: test_impk_graph_kernels (all 16 OP_GRAPH_KERNEL subops + ImpK/ImpLog v1 + cross-DSL)\n";
     return 0;
 }

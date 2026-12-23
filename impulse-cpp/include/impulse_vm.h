@@ -415,6 +415,22 @@ IMPULSE_API int impulse_compile_impk(
     size_t err_cap
 );
 
+/**
+ * Compile an ImpLog (.implog) Datalog program directly into validated v0.11 .impb bytecode
+ * (lowers ImpLog -> ImpScheme v0.11 SSA -> .impb bytecode).
+ * Returns 0 on success, non-zero on parse/stratification/validation error (message written to err_buf).
+ * Caller frees *out_impb via impulse_vm_free_bytes().
+ */
+IMPULSE_API int impulse_compile_implog(
+    const char* implog_src,
+    const impulse_snapshot_t* snapshot,
+    int opt_level,
+    uint8_t** out_impb,
+    size_t* out_len,
+    char* err_buf,
+    size_t err_cap
+);
+
 IMPULSE_API void impulse_vm_free_bytes(uint8_t* ptr);
 
 /* ---------------------------------------------------------------------------
