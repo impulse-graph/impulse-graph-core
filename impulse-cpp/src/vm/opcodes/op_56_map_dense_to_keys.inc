@@ -23,11 +23,11 @@ VM_OP_CASE(MAP_DENSE_TO_KEYS) {
             for (uint32_t i = 0; i < n; ++i) {
                 out[i] = {nullptr, 0u, 0u};
                 if (!iv->is_valid_at(i)) continue;
-                int64_t u = iv->i64_data[i];
+                int64_t u = iv->read_i64_at(i);
                 if (u < 0 || static_cast<uint64_t>(u) >= catalog->count) {
                     ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                 }
-                out[i] = catalog->keys[static_cast<uint32_t>(u)];
+                out[i] = catalog->get_key(static_cast<uint32_t>(u));
             }
             new (ov) VmVector();
             ov->elem_tag = kVecTagStr; ov->length = n; ov->str_data = out;
@@ -47,7 +47,7 @@ VM_OP_CASE(MAP_DENSE_TO_KEYS) {
             for (uint32_t i = 0; i < n; ++i) {
                 uint32_t u = ids[i];
                 if (u >= catalog->count) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                out[i] = catalog->keys[u];
+                out[i] = catalog->get_key(u);
             }
             new (ov) VmVector();
             ov->elem_tag = kVecTagStr; ov->length = n; ov->str_data = out;
@@ -61,7 +61,7 @@ VM_OP_CASE(MAP_DENSE_TO_KEYS) {
             if (u < 0 || static_cast<uint64_t>(u) >= catalog->count) {
                 ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
             }
-            VmStrSlice s = catalog->keys[static_cast<uint32_t>(u)];
+            VmStrSlice s = catalog->get_key(static_cast<uint32_t>(u));
             if (!s.valid) {
                 ws.write_r_null(dst);
             } else {

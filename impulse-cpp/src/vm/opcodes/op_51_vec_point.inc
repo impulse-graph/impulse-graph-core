@@ -48,10 +48,19 @@ VM_OP_CASE(VEC_POINT) {
                 case kVecTagI64:
                 case kVecTagU64: {
                     int64_t* arr = ws.arena.alloc_array<int64_t>(n, 8);
-                    uint64_t* valid = vd->valid_bits ? ws.arena.alloc_array<uint64_t>(vwords, 8) : p4_alloc_valid_all_true(ws.arena, n);
+                    uint64_t* valid = (vd->valid_bits || vd->valid_ro_bytes) ? ws.arena.alloc_array<uint64_t>(vwords, 8) : p4_alloc_valid_all_true(ws.arena, n);
                     if (!arr || !valid) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-                    std::memcpy(arr, vd->i64_data, static_cast<size_t>(n) * sizeof(int64_t));
-                    if (vd->valid_bits) std::memcpy(valid, vd->valid_bits, vwords * sizeof(uint64_t));
+                    if (vd->i64_data) {
+                        std::memcpy(arr, vd->i64_data, static_cast<size_t>(n) * sizeof(int64_t));
+                    } else {
+                        for (uint32_t i = 0; i < n; ++i) arr[i] = vd->read_i64_at(i);
+                    }
+                    if (vd->valid_bits && !vd->valid_ro_bytes) {
+                        std::memcpy(valid, vd->valid_bits, vwords * sizeof(uint64_t));
+                    } else if (vd->valid_ro_bytes) {
+                        std::memset(valid, 0, vwords * sizeof(uint64_t));
+                        for (uint32_t i = 0; i < n; ++i) if (vd->is_valid_at(i)) valid[i >> 6] |= (1ULL << (i & 63u));
+                    }
                     if (val_valid) {
                         arr[idx] = static_cast<int64_t>(ws.read_r_raw(s2));
                         valid[idx >> 6] |= (1ULL << (idx & 63u));
@@ -64,9 +73,10 @@ VM_OP_CASE(VEC_POINT) {
                 }
                 case kVecTagF64: {
                     double* arr = ws.arena.alloc_array<double>(n, 8);
-                    uint64_t* valid = vd->valid_bits ? ws.arena.alloc_array<uint64_t>(vwords, 8) : p4_alloc_valid_all_true(ws.arena, n);
+                    uint64_t* valid = (vd->valid_bits || vd->valid_ro_bytes || vd->f64_nan_as_null || vd->f32_nan_as_null)
+                        ? ws.arena.alloc_array<uint64_t>(vwords, 8) : p4_alloc_valid_all_true(ws.arena, n);
                     if (!arr || !valid) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-                    if (vd->f64_data) {
+                    if (vd->f64_data && !vd->f64_nan_as_null && !vd->valid_ro_bytes) {
                         std::memcpy(arr, vd->f64_data, static_cast<size_t>(n) * sizeof(double));
                         if (vd->valid_bits) std::memcpy(valid, vd->valid_bits, vwords * sizeof(uint64_t));
                     } else {
@@ -91,12 +101,23 @@ VM_OP_CASE(VEC_POINT) {
                     break;
                 }
                 case kVecTagBool3vl: {
-                    uint64_t* valid = vd->valid_bits ? ws.arena.alloc_array<uint64_t>(vwords, 8) : p4_alloc_valid_all_true(ws.arena, n);
+                    uint64_t* valid = (vd->valid_bits || vd->valid_ro_bytes) ? ws.arena.alloc_array<uint64_t>(vwords, 8) : p4_alloc_valid_all_true(ws.arena, n);
                     uint64_t* data  = ws.arena.alloc_array<uint64_t>(vwords, 8);
                     if (!valid || !data) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-                    if (vd->valid_bits) std::memcpy(valid, vd->valid_bits, vwords * sizeof(uint64_t));
-                    if (vd->bool_data_bits) std::memcpy(data, vd->bool_data_bits, vwords * sizeof(uint64_t));
-                    else std::memset(data, 0, vwords * sizeof(uint64_t));
+                    if (vd->bool_data_bits && !vd->valid_ro_bytes) {
+                        if (vd->valid_bits) std::memcpy(valid, vd->valid_bits, vwords * sizeof(uint64_t));
+                        std::memcpy(data, vd->bool_data_bits, vwords * sizeof(uint64_t));
+                    } else {
+                        std::memset(valid, 0, vwords * sizeof(uint64_t));
+                        std::memset(data, 0, vwords * sizeof(uint64_t));
+                        for (uint32_t i = 0; i < n; ++i) {
+                            if (vd->is_valid_at(i)) {
+                                uint64_t b = 1ULL << (i & 63u);
+                                valid[i >> 6] |= b;
+                                if (vd->bool_data_at(i)) data[i >> 6] |= b;
+                            }
+                        }
+                    }
                     uint64_t bit = 1ULL << (idx & 63u);
                     if (val_valid) {
                         valid[idx >> 6] |= bit;
@@ -113,7 +134,11 @@ VM_OP_CASE(VEC_POINT) {
                 case kVecTagStr: {
                     VmStrSlice* arr = ws.arena.alloc_array<VmStrSlice>(n, 8);
                     if (!arr) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
-                    std::memcpy(arr, vd->str_data, static_cast<size_t>(n) * sizeof(VmStrSlice));
+                    if (vd->str_data) {
+                        std::memcpy(arr, vd->str_data, static_cast<size_t>(n) * sizeof(VmStrSlice));
+                    } else {
+                        for (uint32_t i = 0; i < n; ++i) arr[i] = vd->read_str_at(i);
+                    }
                     arr[idx] = val_valid ? ws.resolve_scalar_str(ws.read_r_raw(s2)) : VmStrSlice{nullptr, 0u, 0u};
                     ov->str_data = arr;
                     break;
@@ -155,7 +180,7 @@ VM_OP_CASE(VEC_POINT) {
                             else if (f <= -9223372036854775808.0) val = INT64_MIN;
                             else val = static_cast<int64_t>(f);
                         } else {
-                            val = v->i64_data[i];
+                            val = v->read_i64_at(i);
                         }
                         out[i] = val;
                         out_valid[i >> 6] |= (1ULL << (i & 63u));
@@ -179,7 +204,7 @@ VM_OP_CASE(VEC_POINT) {
                             else if (f >= 9223372036854775808.0) val = static_cast<uint64_t>(static_cast<int64_t>(f - 9223372036854775808.0)) | (1ULL << 63);
                             else val = static_cast<uint64_t>(static_cast<int64_t>(f));
                         } else {
-                            val = static_cast<uint64_t>(v->i64_data[i]);
+                            val = static_cast<uint64_t>(v->read_i64_at(i));
                         }
                         out[i] = static_cast<int64_t>(val);
                         out_valid[i >> 6] |= (1ULL << (i & 63u));

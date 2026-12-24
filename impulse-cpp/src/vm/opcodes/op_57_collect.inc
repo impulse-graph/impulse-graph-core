@@ -64,6 +64,88 @@ VM_OP_CASE(COLLECT) {
                     if (ids[i] >= v->length) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
                 }
                 out = p4_gather_from_vec(ws.arena, *v, ids, nullptr, cnt, nullptr);
+            } else if (v->needs_collect_materialization()) {
+                // Materialize read-only / zero-copy .imps backing into canonical arena arrays
+                // so all downstream output views read flat i64_data/f64_data/bool_data_bits/str_data cleanly.
+                out = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
+                if (out) {
+                    new (out) VmVector();
+                    out->elem_tag = v->elem_tag;
+                    out->length = v->length;
+                    const uint32_t n = v->length;
+                    const size_t vw = (n > 0u) ? ((static_cast<size_t>(n) + 63u) >> 6) : 1u;
+                    const bool need_valid = (v->valid_bits != nullptr || v->valid_ro_bytes != nullptr ||
+                                             v->f32_nan_as_null || v->f64_nan_as_null);
+                    if (v->elem_tag == kVecTagF64) {
+                        double* d = (n > 0u) ? ws.arena.alloc_array<double>(n, 8) : nullptr;
+                        uint64_t* vb = need_valid ? ws.arena.alloc_array<uint64_t>(vw, 8) : nullptr;
+                        if ((n > 0u && !d) || (need_valid && !vb)) {
+                            out = nullptr;
+                        } else {
+                            if (vb) std::memset(vb, 0, vw * sizeof(uint64_t));
+                            for (uint32_t i = 0u; i < n; ++i) {
+                                if (v->is_valid_at(i)) {
+                                    d[i] = v->read_f64_at(i);
+                                    if (vb) vb[i >> 6] |= (1ULL << (i & 63u));
+                                } else {
+                                    d[i] = 0.0;
+                                }
+                            }
+                            out->f64_data = d;
+                            out->valid_bits = vb;
+                            out->nullable = need_valid;
+                        }
+                    } else if (v->elem_tag == kVecTagI64 || v->elem_tag == kVecTagU64) {
+                        int64_t* d = (n > 0u) ? ws.arena.alloc_array<int64_t>(n, 8) : nullptr;
+                        uint64_t* vb = need_valid ? ws.arena.alloc_array<uint64_t>(vw, 8) : nullptr;
+                        if ((n > 0u && !d) || (need_valid && !vb)) {
+                            out = nullptr;
+                        } else {
+                            if (vb) std::memset(vb, 0, vw * sizeof(uint64_t));
+                            for (uint32_t i = 0u; i < n; ++i) {
+                                if (v->is_valid_at(i)) {
+                                    d[i] = v->read_i64_at(i);
+                                    if (vb) vb[i >> 6] |= (1ULL << (i & 63u));
+                                } else {
+                                    d[i] = 0;
+                                }
+                            }
+                            out->i64_data = d;
+                            out->valid_bits = vb;
+                            out->nullable = need_valid;
+                        }
+                    } else if (v->elem_tag == kVecTagBool3vl) {
+                        uint64_t* vb = ws.arena.alloc_array<uint64_t>(vw, 8);
+                        uint64_t* db = ws.arena.alloc_array<uint64_t>(vw, 8);
+                        if (!vb || !db) {
+                            out = nullptr;
+                        } else {
+                            std::memset(vb, 0, vw * sizeof(uint64_t));
+                            std::memset(db, 0, vw * sizeof(uint64_t));
+                            for (uint32_t i = 0u; i < n; ++i) {
+                                if (v->is_valid_at(i)) {
+                                    uint64_t bit = 1ULL << (i & 63u);
+                                    vb[i >> 6] |= bit;
+                                    if (v->bool_data_at(i)) db[i >> 6] |= bit;
+                                }
+                            }
+                            out->valid_bits = vb;
+                            out->bool_data_bits = db;
+                            out->nullable = v->nullable;
+                        }
+                    } else if (v->elem_tag == kVecTagStr) {
+                        VmStrSlice* d = (n > 0u) ? ws.arena.alloc_array<VmStrSlice>(n, alignof(VmStrSlice)) : nullptr;
+                        if (n > 0u && !d) {
+                            out = nullptr;
+                        } else {
+                            for (uint32_t i = 0u; i < n; ++i) d[i] = v->read_str_at(i);
+                            out->str_data = d;
+                            out->nullable = v->nullable;
+                        }
+                    } else {
+                        *out = *v;
+                    }
+                }
             } else {
                 out = p4_shallow_copy_vec(ws.arena, *v);
             }

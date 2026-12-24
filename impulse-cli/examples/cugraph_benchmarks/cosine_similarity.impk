@@ -1,23 +1,9 @@
-/====================================================================
-/ Algorithm: Cosine Similarity Coefficient
-/ Original cuGraph C++ Test Reference: cugraph/cpp/tests/link_prediction/similarity_test.cu
-/ cuGraph API: cugraph::cosine_similarity_coefficients(handle, graph_view, ...)
-/
-/ Summary:
-/ Computes Cosine Similarity between neighbor vectors of nodes u and v:
-/   Cosine(u, v) = |N(u) \cap N(v)| / (\sqrt{|N(u)|} * \sqrt{|N(v)|})
-/====================================================================
+//====================================================================
+// Algorithm: Cosine Similarity ANN + Exact Rerank (ImpK v1)
+// Compiles to OP_VECTOR_ANN_SEARCH (0x69) + OP_VECTOR_RERANK (0x6A)
+//====================================================================
 
-fn cosine_similarity(g, u, v) {
-    neighbors_u: g.neighbors(u)
-    neighbors_v: g.neighbors(v)
-    
-    intersection: count (neighbors_u & neighbors_v)
-    denom: sqrt(count neighbors_u) * sqrt(count neighbors_v)
-    
-    if denom == 0.0 {
-        return 0.0
-    }
-    
-    return intersection / denom
-}
+param $q : vec(f64)
+cands = ann_search("Node", "embedding", $q, 10)
+scores = rerank_dot("Node", "embedding", cands, $q, cosine)
+collect scores :vec

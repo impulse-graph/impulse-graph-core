@@ -41,8 +41,8 @@ inline bool p4_is_numeric_vec(const VmVector* v) noexcept {
 
 inline double p4_vec_to_f64(const VmVector& v, uint32_t i) noexcept {
     if (v.elem_tag == kVecTagF64) return v.read_f64_at(i);
-    if (v.elem_tag == kVecTagU64) return static_cast<double>(static_cast<uint64_t>(v.i64_data[i]));
-    return static_cast<double>(v.i64_data[i]);
+    if (v.elem_tag == kVecTagU64) return static_cast<double>(static_cast<uint64_t>(v.read_i64_at(i)));
+    return static_cast<double>(v.read_i64_at(i));
 }
 
 inline bool p4_is_scalar_f64_valid(const impulse_vm_workspace_t& ws, uint8_t reg) noexcept {
@@ -215,14 +215,14 @@ inline void p4_write_vec_elem_to_scalar(impulse_vm_workspace_t& ws,
     }
     switch (col.elem_tag) {
         case kVecTagI64: {
-            uint64_t v = static_cast<uint64_t>(col.i64_data[idx]);
+            uint64_t v = static_cast<uint64_t>(col.read_i64_at(idx));
             ws.write_r(dst, static_cast<uint8_t>(ScalarType::SCALAR_I64), v);
             ws.set_zf(v == 0ULL);
             ws.set_nf(false);
             break;
         }
         case kVecTagU64: {
-            uint64_t v = static_cast<uint64_t>(col.i64_data[idx]);
+            uint64_t v = static_cast<uint64_t>(col.read_i64_at(idx));
             ws.write_r(dst, static_cast<uint8_t>(ScalarType::SCALAR_U64), v);
             ws.set_zf(v == 0ULL);
             ws.set_nf(false);
@@ -240,7 +240,7 @@ inline void p4_write_vec_elem_to_scalar(impulse_vm_workspace_t& ws,
             break;
         }
         case kVecTagStr: {
-            VmStrSlice s = col.str_data[idx];
+            VmStrSlice s = col.read_str_at(idx);
             if (!s.valid) {
                 ws.write_r_null(dst);
                 ws.set_zf(true);
@@ -291,7 +291,7 @@ IMPULSE_VM_NOINLINE inline VmVector* p4_gather_from_vec(
                 if (idx_valid && !idx_valid[i]) continue;
                 uint32_t idx = indices[i];
                 if (idx < col.length && col.is_valid_at(idx)) {
-                    out[i] = col.i64_data[idx];
+                    out[i] = col.read_i64_at(idx);
                     valid[i >> 6] |= (1ULL << (i & 63u));
                 }
             }
@@ -347,7 +347,7 @@ IMPULSE_VM_NOINLINE inline VmVector* p4_gather_from_vec(
                 if (idx_valid && !idx_valid[i]) continue;
                 uint32_t idx = indices[i];
                 if (idx < col.length && col.is_valid_at(idx)) {
-                    out[i] = col.str_data[idx];
+                    out[i] = col.read_str_at(idx);
                 }
             }
             ov->str_data = out;
@@ -356,14 +356,49 @@ IMPULSE_VM_NOINLINE inline VmVector* p4_gather_from_vec(
         case kVecTagEmb: {
             double** out = (n > 0u) ? arena.alloc_array<double*>(n, 8) : nullptr;
             if (n > 0u && !out) return nullptr;
-            for (uint32_t i = 0; i < n; ++i) {
-                out[i] = nullptr;
-                if (!p4_lane_active(mask, i)) continue;
-                if (idx_valid && !idx_valid[i]) continue;
-                uint32_t idx = indices[i];
-                if (idx < col.length && col.is_valid_at(idx)) {
-                    out[i] = col.emb_rows[idx];
+            if (col.emb_f32_ro != nullptr && col.emb_dim > 0u) {
+                uint32_t valid_cnt = 0u;
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (!p4_lane_active(mask, i)) continue;
+                    if (idx_valid && !idx_valid[i]) continue;
+                    uint32_t idx = indices[i];
+                    if (idx < col.length && col.is_valid_at(idx)) ++valid_cnt;
                 }
+                if (static_cast<size_t>(valid_cnt) > (std::numeric_limits<size_t>::max)() / static_cast<size_t>(col.emb_dim)) {
+                    return nullptr;
+                }
+                const size_t total = static_cast<size_t>(valid_cnt) * static_cast<size_t>(col.emb_dim);
+                double* flat = (total > 0u) ? arena.alloc_array<double>(total, 8) : nullptr;
+                if (total > 0u && !flat) return nullptr;
+                size_t cursor = 0u;
+                for (uint32_t i = 0; i < n; ++i) {
+                    out[i] = nullptr;
+                    if (!p4_lane_active(mask, i)) continue;
+                    if (idx_valid && !idx_valid[i]) continue;
+                    uint32_t idx = indices[i];
+                    if (idx < col.length && col.is_valid_at(idx)) {
+                        double* row = flat + cursor;
+                        for (uint32_t d = 0; d < col.emb_dim; ++d) {
+                            row[d] = col.read_emb_elem_f64(idx, d);
+                        }
+                        out[i] = row;
+                        cursor += col.emb_dim;
+                    }
+                }
+                ov->emb_flat_buf = flat;
+                ov->emb_flat_bytes = total * sizeof(double);
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    out[i] = nullptr;
+                    if (!p4_lane_active(mask, i)) continue;
+                    if (idx_valid && !idx_valid[i]) continue;
+                    uint32_t idx = indices[i];
+                    if (idx < col.length && col.is_valid_at(idx)) {
+                        out[i] = col.emb_rows[idx];
+                    }
+                }
+                ov->emb_flat_buf = col.emb_flat_buf;
+                ov->emb_flat_bytes = col.emb_flat_bytes;
             }
             ov->emb_dim = col.emb_dim;
             ov->emb_rows = out;
@@ -391,7 +426,8 @@ inline const VmKeyCatalog* p4_find_key_catalog(const VmSnapshotView* snap, uint1
 inline int64_t p4_lookup_key(const VmKeyCatalog* kc, const VmStrSlice& key) noexcept {
     if (!kc || !key.valid) return -1;
     for (uint32_t i = 0; i < kc->count; ++i) {
-        if (kc->keys[i].valid && p4_str_eq(kc->keys[i], key)) return static_cast<int64_t>(i);
+        VmStrSlice cur = kc->get_key(i);
+        if (cur.valid && p4_str_eq(cur, key)) return static_cast<int64_t>(i);
     }
     return -1;
 }

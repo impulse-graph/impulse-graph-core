@@ -102,11 +102,10 @@ VM_OP_CASE(GRAPH_KERNEL) {
             if (use_par) {
                 vm_parallel_for_chunks(eff_dop, n, 512u, [&](uint32_t, uint32_t lo, uint32_t hi) noexcept {
                     for (uint32_t u = lo; u < hi; ++u) {
-                        if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-                        const uint32_t e0 = rel->csr_row_off(u);
-                        const uint32_t e1 = rel->csr_row_off(u + 1u);
-                        if (e1 > e0 && r < e1 - e0) {
-                            const uint64_t v64 = rel->csr_col_tgt(e0 + r);
+                        if (!node_in(u)) continue;
+                        auto er = rel->csr_range(u);
+                        if (r < er.count()) {
+                            const uint64_t v64 = rel->csr_col_tgt(er.begin + r);
                             if (v64 < n) {
                                 const uint32_t v = static_cast<uint32_t>(v64);
                                 if (v != u && node_in(v)) par_link(u, v);
@@ -117,11 +116,10 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 par_compress();
             } else {
                 for (uint32_t u = 0; u < n; ++u) {
-                    if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-                    const uint32_t e0 = rel->csr_row_off(u);
-                    const uint32_t e1 = rel->csr_row_off(u + 1u);
-                    if (e1 > e0 && r < e1 - e0) {
-                        const uint64_t v64 = rel->csr_col_tgt(e0 + r);
+                    if (!node_in(u)) continue;
+                    auto er = rel->csr_range(u);
+                    if (r < er.count()) {
+                        const uint64_t v64 = rel->csr_col_tgt(er.begin + r);
                         if (v64 < n) {
                             const uint32_t v = static_cast<uint32_t>(v64);
                             if (v != u && node_in(v)) uf_link(u, v);
@@ -167,12 +165,11 @@ VM_OP_CASE(GRAPH_KERNEL) {
         if (use_par) {
             vm_parallel_for_chunks(eff_dop, n, 512u, [&](uint32_t, uint32_t lo, uint32_t hi) noexcept {
                 for (uint32_t u = lo; u < hi; ++u) {
-                    if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                    if (!node_in(u)) continue;
                     if (skip_modal && vm_atomic_load_u32(&parent[u]) == modal_root) continue;
-                    const uint32_t e0 = rel->csr_row_off(u);
-                    const uint32_t e1 = rel->csr_row_off(u + 1u);
-                    const uint32_t e_start = (e1 > e0 && kNeighborRounds < e1 - e0) ? (e0 + kNeighborRounds) : e1;
-                    for (uint32_t e = e_start; e < e1; ++e) {
+                    auto er = rel->csr_range(u);
+                    const uint32_t e_start = (kNeighborRounds < er.count()) ? (er.begin + kNeighborRounds) : er.end;
+                    for (uint32_t e = e_start; e < er.end; ++e) {
                         const uint64_t v64 = rel->csr_col_tgt(e);
                         if (v64 < n) {
                             const uint32_t v = static_cast<uint32_t>(v64);
@@ -184,12 +181,11 @@ VM_OP_CASE(GRAPH_KERNEL) {
             par_compress();
         } else {
             for (uint32_t u = 0; u < n; ++u) {
-                if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                if (!node_in(u)) continue;
                 if (skip_modal && parent[u] == modal_root) continue;
-                const uint32_t e0 = rel->csr_row_off(u);
-                const uint32_t e1 = rel->csr_row_off(u + 1u);
-                const uint32_t e_start = (e1 > e0 && kNeighborRounds < e1 - e0) ? (e0 + kNeighborRounds) : e1;
-                for (uint32_t e = e_start; e < e1; ++e) {
+                auto er = rel->csr_range(u);
+                const uint32_t e_start = (kNeighborRounds < er.count()) ? (er.begin + kNeighborRounds) : er.end;
+                for (uint32_t e = e_start; e < er.end; ++e) {
                     const uint64_t v64 = rel->csr_col_tgt(e);
                     if (v64 < n) {
                         const uint32_t v = static_cast<uint32_t>(v64);
@@ -257,10 +253,9 @@ VM_OP_CASE(GRAPH_KERNEL) {
         std::memset(raw_deg, 0, (static_cast<size_t>(n) + 1u) * sizeof(uint32_t));
         uint64_t total_raw = 0ULL;
         for (uint32_t u = 0; u < n; ++u) {
-            if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-            const uint32_t e0 = rel->csr_row_off(u);
-            const uint32_t e1 = rel->csr_row_off(u + 1u);
-            for (uint32_t e = e0; e < e1; ++e) {
+            if (!node_in(u)) continue;
+            auto er = rel->csr_range(u);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
                 uint64_t v64 = rel->csr_col_tgt(e);
                 if (v64 < n && static_cast<uint32_t>(v64) != u && node_in(static_cast<uint32_t>(v64))) {
                     uint32_t v = static_cast<uint32_t>(v64);
@@ -283,10 +278,9 @@ VM_OP_CASE(GRAPH_KERNEL) {
         }
         if (n > 0u) std::memcpy(cur, raw_deg, static_cast<size_t>(n) * sizeof(uint32_t));
         for (uint32_t u = 0; u < n; ++u) {
-            if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-            const uint32_t e0 = rel->csr_row_off(u);
-            const uint32_t e1 = rel->csr_row_off(u + 1u);
-            for (uint32_t e = e0; e < e1; ++e) {
+            if (!node_in(u)) continue;
+            auto er = rel->csr_range(u);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
                 uint64_t v64 = rel->csr_col_tgt(e);
                 if (v64 < n && static_cast<uint32_t>(v64) != u && node_in(static_cast<uint32_t>(v64))) {
                     uint32_t v = static_cast<uint32_t>(v64);
@@ -314,11 +308,11 @@ VM_OP_CASE(GRAPH_KERNEL) {
     }
 
     auto row_start = [&](uint32_t u) noexcept -> uint32_t {
-        if (direct_csr) return (u + 1u < rel->row_off_len) ? rel->csr_row_off(u) : 0u;
+        if (direct_csr) return rel->csr_range(u).begin;
         return raw_deg[u];
     };
     auto row_len = [&](uint32_t u) noexcept -> uint32_t {
-        if (direct_csr) return (u + 1u < rel->row_off_len) ? (rel->csr_row_off(u + 1u) - rel->csr_row_off(u)) : 0u;
+        if (direct_csr) return rel->csr_range(u).count();
         return adj_len[u];
     };
     auto nbr_at = [&](uint32_t idx) noexcept -> uint32_t {
@@ -936,10 +930,9 @@ VM_OP_CASE(GRAPH_KERNEL) {
                         const uint32_t bit = static_cast<uint32_t>(std::countr_zero(bw));
                         bw &= (bw - 1ULL);
                         const uint32_t u = static_cast<uint32_t>((wi << 6) | bit);
-                        if (u >= n || u + 1u >= rel->row_off_len) continue;
-                        const uint64_t rs = rel->csr_row_off(u);
-                        const uint64_t re = rel->csr_row_off(u + 1u);
-                        for (uint64_t e = rs; e < re; ++e) {
+                        if (u >= n) continue;
+                        auto er = rel->csr_range(u);
+                        for (uint32_t e = er.begin; e < er.end; ++e) {
                             const uint64_t v64 = rel->csr_col_tgt(e);
                             if (v64 < n) {
                                 const uint32_t v = static_cast<uint32_t>(v64);
@@ -1079,10 +1072,8 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 sift_down(0u);
             }
             const double du = out[u];
-            if (u + 1u >= rel->row_off_len) continue;
-            const uint64_t rs = rel->csr_row_off(u);
-            const uint64_t re = rel->csr_row_off(u + 1u);
-            for (uint64_t e = rs; e < re; ++e) {
+            auto er = rel->csr_range(u);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
                 const uint64_t v64 = rel->csr_col_tgt(e);
                 if (v64 >= n) continue;
                 const uint32_t v = static_cast<uint32_t>(v64);
@@ -1162,14 +1153,13 @@ VM_OP_CASE(GRAPH_KERNEL) {
             out_deg[u] = 0u;
             if (!node_in(u)) continue;
             ++active_n;
-            if (u + 1u < rel->row_off_len) {
-                const uint64_t rs = rel->csr_row_off(u);
-                const uint64_t re = rel->csr_row_off(u + 1u);
+            auto er = rel->csr_range(u);
+            if (!er.empty()) {
                 if (f_mask == nullptr) {
-                    out_deg[u] = static_cast<uint32_t>(re - rs);
+                    out_deg[u] = er.count();
                 } else {
                     uint32_t deg = 0u;
-                    for (uint64_t e = rs; e < re; ++e) {
+                    for (uint32_t e = er.begin; e < er.end; ++e) {
                         const uint64_t v64 = rel->csr_col_tgt(e);
                         if (v64 < n && node_in(static_cast<uint32_t>(v64))) ++deg;
                     }
@@ -1243,11 +1233,11 @@ VM_OP_CASE(GRAPH_KERNEL) {
                     const double base = ((1.0 - damp) + damp * dangling) * inv_n;
                     for (uint32_t v = 0; v < n; ++v) r_next[v] = node_in(v) ? base : 0.0;
                     for (uint32_t u = 0; u < n; ++u) {
-                        if (!node_in(u) || out_deg[u] == 0u || u + 1u >= rel->row_off_len) continue;
+                        if (!node_in(u) || out_deg[u] == 0u) continue;
+                        auto er = rel->csr_range(u);
+                        if (er.empty()) continue;
                         const double contrib = damp * (r_cur[u] / static_cast<double>(out_deg[u]));
-                        const uint64_t rs = rel->csr_row_off(u);
-                        const uint64_t re = rel->csr_row_off(u + 1u);
-                        for (uint64_t e = rs; e < re; ++e) {
+                        for (uint32_t e = er.begin; e < er.end; ++e) {
                             const uint64_t v64 = rel->csr_col_tgt(e);
                             if (v64 < n) {
                                 const uint32_t v = static_cast<uint32_t>(v64);
@@ -1312,11 +1302,11 @@ VM_OP_CASE(GRAPH_KERNEL) {
             uint32_t sp = 0u;
             vis[start >> 6] |= (1ULL << (start & 63u));
             stk[sp] = start;
-            cur[sp] = (start + 1u < rel->row_off_len) ? rel->csr_row_off(start) : 0ULL;
+            cur[sp] = rel->csr_range(start).begin;
             ++sp;
             while (sp > 0u) {
                 const uint32_t u = stk[sp - 1u];
-                const uint64_t re = (u + 1u < rel->row_off_len) ? rel->csr_row_off(u + 1u) : 0ULL;
+                const uint64_t re = rel->csr_range(u).end;
                 if (cur[sp - 1u] < re) {
                     const uint64_t e = cur[sp - 1u]++;
                     const uint64_t v64 = rel->csr_col_tgt(e);
@@ -1325,7 +1315,7 @@ VM_OP_CASE(GRAPH_KERNEL) {
                         if (node_in(v) && ((vis[v >> 6] & (1ULL << (v & 63u))) == 0ULL)) {
                             vis[v >> 6] |= (1ULL << (v & 63u));
                             stk[sp] = v;
-                            cur[sp] = (v + 1u < rel->row_off_len) ? rel->csr_row_off(v) : 0ULL;
+                            cur[sp] = rel->csr_range(v).begin;
                             ++sp;
                         }
                     }
@@ -1408,13 +1398,10 @@ VM_OP_CASE(GRAPH_KERNEL) {
         for (uint32_t u = 0; u < n; ++u) {
             if (!node_in(u)) continue;
             ++active_n;
-            if (u + 1u < rel->row_off_len) {
-                const uint64_t rs = rel->csr_row_off(u);
-                const uint64_t re = rel->csr_row_off(u + 1u);
-                for (uint64_t e = rs; e < re; ++e) {
-                    const uint64_t v64 = rel->csr_col_tgt(e);
-                    if (v64 < n && node_in(static_cast<uint32_t>(v64))) ++in_deg[static_cast<uint32_t>(v64)];
-                }
+            auto er = rel->csr_range(u);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
+                const uint64_t v64 = rel->csr_col_tgt(e);
+                if (v64 < n && node_in(static_cast<uint32_t>(v64))) ++in_deg[static_cast<uint32_t>(v64)];
             }
         }
         uint32_t hsz = 0u;
@@ -1456,15 +1443,12 @@ VM_OP_CASE(GRAPH_KERNEL) {
             const uint32_t u = heap_pop();
             out[u] = static_cast<int64_t>(emitted++);
             vbits[u >> 6] |= (1ULL << (u & 63u));
-            if (u + 1u < rel->row_off_len) {
-                const uint64_t rs = rel->csr_row_off(u);
-                const uint64_t re = rel->csr_row_off(u + 1u);
-                for (uint64_t e = rs; e < re; ++e) {
-                    const uint64_t v64 = rel->csr_col_tgt(e);
-                    if (v64 < n) {
-                        const uint32_t v = static_cast<uint32_t>(v64);
-                        if (node_in(v) && --in_deg[v] == 0u) heap_push(v);
-                    }
+            auto er = rel->csr_range(u);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
+                const uint64_t v64 = rel->csr_col_tgt(e);
+                if (v64 < n) {
+                    const uint32_t v = static_cast<uint32_t>(v64);
+                    if (node_in(v) && --in_deg[v] == 0u) heap_push(v);
                 }
             }
         }
@@ -1502,10 +1486,8 @@ VM_OP_CASE(GRAPH_KERNEL) {
         for (uint32_t u = 0; u < n; ++u) {
             if (!node_in(u)) continue;
             ++active_n;
-            if (u + 1u < rel->row_off_len) {
-                uint32_t d = static_cast<uint32_t>(rel->csr_row_off(u + 1u) - rel->csr_row_off(u));
-                if (d > max_deg) max_deg = d;
-            }
+            uint32_t d = rel->csr_range(u).count();
+            if (d > max_deg) max_deg = d;
         }
         uint32_t* nbr_buf = ws.arena.alloc_array<uint32_t>(max_deg, 8);
         if ((n > 0u && (!lbl || !nxt)) || !nbr_buf) {
@@ -1593,15 +1575,14 @@ VM_OP_CASE(GRAPH_KERNEL) {
                     bool local_hub = false;
                     for (uint32_t u = u_lo; u < u_hi; ++u) {
                         if (!node_in(u)) { nxt[u] = u; continue; }
-                        if (u + 1u >= rel->row_off_len) { nxt[u] = lbl[u]; continue; }
-                        const uint64_t rs = rel->csr_row_off(u);
-                        const uint64_t re = rel->csr_row_off(u + 1u);
-                        if (re - rs > kLpaStackCap) {
+                        auto er = rel->csr_range(u);
+                        if (er.empty()) { nxt[u] = lbl[u]; continue; }
+                        if (er.count() > kLpaStackCap) {
                             local_hub = true;
                             continue;
                         }
                         uint32_t cnt = 0u;
-                        for (uint64_t e = rs; e < re; ++e) {
+                        for (uint32_t e = er.begin; e < er.end; ++e) {
                             const uint64_t v64 = rel->csr_col_tgt(e);
                             if (v64 < n && node_in(static_cast<uint32_t>(v64))) {
                                 stack_buf[cnt++] = lbl[static_cast<uint32_t>(v64)];
@@ -1621,12 +1602,11 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 changed = (par_changed.load(std::memory_order_acquire) != 0u);
                 if (has_hubs.load(std::memory_order_acquire) != 0u) {
                     for (uint32_t u = 0; u < n; ++u) {
-                        if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
-                        const uint64_t rs = rel->csr_row_off(u);
-                        const uint64_t re = rel->csr_row_off(u + 1u);
-                        if (re - rs <= kLpaStackCap) continue;
+                        if (!node_in(u)) continue;
+                        auto er = rel->csr_range(u);
+                        if (er.count() <= kLpaStackCap) continue;
                         uint32_t cnt = 0u;
-                        for (uint64_t e = rs; e < re; ++e) {
+                        for (uint32_t e = er.begin; e < er.end; ++e) {
                             const uint64_t v64 = rel->csr_col_tgt(e);
                             if (v64 < n && node_in(static_cast<uint32_t>(v64))) {
                                 nbr_buf[cnt++] = lbl[static_cast<uint32_t>(v64)];
@@ -1645,14 +1625,11 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 for (uint32_t u = 0; u < n; ++u) {
                     if (!node_in(u)) { nxt[u] = u; continue; }
                     uint32_t cnt = 0u;
-                    if (u + 1u < rel->row_off_len) {
-                        const uint64_t rs = rel->csr_row_off(u);
-                        const uint64_t re = rel->csr_row_off(u + 1u);
-                        for (uint64_t e = rs; e < re; ++e) {
-                            const uint64_t v64 = rel->csr_col_tgt(e);
-                            if (v64 < n && node_in(static_cast<uint32_t>(v64))) {
-                                nbr_buf[cnt++] = lbl[static_cast<uint32_t>(v64)];
-                            }
+                    auto er = rel->csr_range(u);
+                    for (uint32_t e = er.begin; e < er.end; ++e) {
+                        const uint64_t v64 = rel->csr_col_tgt(e);
+                        if (v64 < n && node_in(static_cast<uint32_t>(v64))) {
+                            nbr_buf[cnt++] = lbl[static_cast<uint32_t>(v64)];
                         }
                     }
                     if (cnt == 0u) {
@@ -1742,28 +1719,30 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 for (uint32_t i = 0; i < 1024u; ++i) locks[i].clear(std::memory_order_relaxed);
                 std::atomic<int> par_err{IMPULSE_VM_OK};
                 auto consider_par = [&](uint32_t cu, uint32_t a, uint32_t b, double ew, uint64_t ew_bits) noexcept {
-                    auto* w_atom = reinterpret_cast<std::atomic<uint64_t>*>(&best[cu].w_bits);
-                    const double cur_w = p1_bits_to_f64(w_atom->load(std::memory_order_relaxed));
+                    std::atomic_ref<uint64_t> w_atom(best[cu].w_bits);
+                    const double cur_w = p1_bits_to_f64(w_atom.load(std::memory_order_relaxed));
                     if (ew > cur_w) return;
                     auto& lk = locks[cu & kLockMask];
                     while (lk.test_and_set(std::memory_order_acquire)) {}
-                    const double locked_w = p1_bits_to_f64(w_atom->load(std::memory_order_relaxed));
+                    const double locked_w = p1_bits_to_f64(w_atom.load(std::memory_order_relaxed));
                     if (ew < locked_w ||
                         (ew == locked_w && (best[cu].u == UINT32_MAX || a < best[cu].u ||
                                             (a == best[cu].u && b < best[cu].v)))) {
                         best[cu].u = a;
                         best[cu].v = b;
-                        w_atom->store(ew_bits, std::memory_order_relaxed);
+                        w_atom.store(ew_bits, std::memory_order_relaxed);
                     }
                     lk.clear(std::memory_order_release);
                 };
                 vm_parallel_for_chunks(eff_dop, n, 1024u, [&](uint32_t, uint32_t u_lo, uint32_t u_hi) noexcept {
                     if (par_err.load(std::memory_order_relaxed) != IMPULSE_VM_OK) return;
                     for (uint32_t u = u_lo; u < u_hi; ++u) {
-                        if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                        if (!node_in(u)) continue;
+                        auto er = rel->csr_range(u);
+                        if (er.empty()) continue;
                         const uint32_t ru = parent[u];
-                        const uint64_t rs = rel->csr_row_off(u);
-                        const uint64_t re = rel->csr_row_off(u + 1u);
+                        const uint64_t rs = er.begin;
+                        const uint64_t re = er.end;
                         if (!weight_col) {
                             const uint64_t one_bits = p1_f64_to_bits(1.0);
                             for (uint64_t e = rs; e < re; ++e) {
@@ -1834,10 +1813,12 @@ VM_OP_CASE(GRAPH_KERNEL) {
                     }
                 };
                 for (uint32_t u = 0; u < n; ++u) {
-                    if (!node_in(u) || u + 1u >= rel->row_off_len) continue;
+                    if (!node_in(u)) continue;
+                    auto er = rel->csr_range(u);
+                    if (er.empty()) continue;
                     const uint32_t ru = parent[u];
-                    const uint64_t rs = rel->csr_row_off(u);
-                    const uint64_t re = rel->csr_row_off(u + 1u);
+                    const uint64_t rs = er.begin;
+                    const uint64_t re = er.end;
                     if (!weight_col) {
                         for (uint64_t e = rs; e < re; ++e) {
                             const uint64_t v64 = rel->csr_col_tgt(e);
@@ -1944,18 +1925,19 @@ VM_OP_CASE(GRAPH_KERNEL) {
             out[u] = 0.0;
             r_arr[u] = 0.0;
             out_deg[u] = 0u;
-            if (node_in(u) && u + 1u < rel->row_off_len) {
-                const uint64_t rs = rel->csr_row_off(u);
-                const uint64_t re = rel->csr_row_off(u + 1u);
-                if (f_mask == nullptr) {
-                    out_deg[u] = static_cast<uint32_t>(re - rs);
-                } else {
-                    uint32_t deg = 0u;
-                    for (uint64_t e = rs; e < re; ++e) {
-                        const uint64_t v64 = rel->csr_col_tgt(e);
-                        if (v64 < n && node_in(static_cast<uint32_t>(v64))) ++deg;
+            if (node_in(u)) {
+                auto er = rel->csr_range(u);
+                if (!er.empty()) {
+                    if (f_mask == nullptr) {
+                        out_deg[u] = er.count();
+                    } else {
+                        uint32_t deg = 0u;
+                        for (uint32_t e = er.begin; e < er.end; ++e) {
+                            const uint64_t v64 = rel->csr_col_tgt(e);
+                            if (v64 < n && node_in(static_cast<uint32_t>(v64))) ++deg;
+                        }
+                        out_deg[u] = deg;
                     }
-                    out_deg[u] = deg;
                 }
             }
         }
@@ -1995,11 +1977,10 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 const double ru = r_arr[u];
                 r_arr[u] = 0.0;
                 out[u] += alpha * ru;
-                if (deg > 0u && u + 1u < rel->row_off_len) {
+                if (deg > 0u) {
+                    auto er = rel->csr_range(u);
                     const double share = (1.0 - alpha) * ru / static_cast<double>(deg);
-                    const uint64_t rs = rel->csr_row_off(u);
-                    const uint64_t re = rel->csr_row_off(u + 1u);
-                    for (uint64_t e = rs; e < re; ++e) {
+                    for (uint32_t e = er.begin; e < er.end; ++e) {
                         const uint64_t v64 = rel->csr_col_tgt(e);
                         if (v64 < n) {
                             const uint32_t v = static_cast<uint32_t>(v64);
@@ -2071,10 +2052,9 @@ VM_OP_CASE(GRAPH_KERNEL) {
         if (n > 0u) std::memset(seen, 0, static_cast<size_t>(n) * sizeof(uint32_t));
 
         uint32_t deg_s = 0u;
-        if (node_in(s_node) && s_node + 1u < rel->row_off_len) {
-            const uint64_t rs = rel->csr_row_off(s_node);
-            const uint64_t re = rel->csr_row_off(s_node + 1u);
-            for (uint64_t e = rs; e < re; ++e) {
+        if (node_in(s_node)) {
+            auto er = rel->csr_range(s_node);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
                 const uint64_t w64 = rel->csr_col_tgt(e);
                 if (w64 < n) {
                     const uint32_t w = static_cast<uint32_t>(w64);
@@ -2099,18 +2079,15 @@ VM_OP_CASE(GRAPH_KERNEL) {
             }
             uint32_t cn = 0u;
             uint32_t deg_u = 0u;
-            if (u + 1u < rel->row_off_len) {
-                const uint64_t rs = rel->csr_row_off(u);
-                const uint64_t re = rel->csr_row_off(u + 1u);
-                for (uint64_t e = rs; e < re; ++e) {
-                    const uint64_t w64 = rel->csr_col_tgt(e);
-                    if (w64 < n) {
-                        const uint32_t w = static_cast<uint32_t>(w64);
-                        if (w != u && node_in(w) && seen[w] != epoch) {
-                            seen[w] = epoch;
-                            ++deg_u;
-                            if ((ns_bits[w >> 6] & (1ULL << (w & 63u))) != 0ULL) ++cn;
-                        }
+            auto er = rel->csr_range(u);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
+                const uint64_t w64 = rel->csr_col_tgt(e);
+                if (w64 < n) {
+                    const uint32_t w = static_cast<uint32_t>(w64);
+                    if (w != u && node_in(w) && seen[w] != epoch) {
+                        seen[w] = epoch;
+                        ++deg_u;
+                        if ((ns_bits[w >> 6] & (1ULL << (w & 63u))) != 0ULL) ++cn;
                     }
                 }
             }

@@ -218,7 +218,9 @@ std::vector<uint8_t> VmProgramBuilder::build_impb(
                 append_u16_le(cp_bytes, has_valid ? 1u : 0u);
                 uint32_t cnt = (e.elem_tag == 4u)
                     ? static_cast<uint32_t>(e.f64_vals.size())
-                    : static_cast<uint32_t>(e.i64_vals.size());
+                    : ((e.elem_tag == 7u)
+                        ? static_cast<uint32_t>(e.str_vals.size())
+                        : static_cast<uint32_t>(e.i64_vals.size()));
                 append_u32_le(cp_bytes, cnt);
                 append_u32_le(cp_bytes, 0u);
                 if (has_valid) {
@@ -230,6 +232,12 @@ std::vector<uint8_t> VmProgramBuilder::build_impb(
                         std::memcpy(&bits, &d, 8);
                         append_u64_le(cp_bytes, bits);
                     }
+                } else if (e.elem_tag == 7u) {
+                    for (const auto& s : e.str_vals) {
+                        append_u32_le(cp_bytes, static_cast<uint32_t>(s.size()));
+                        cp_bytes.insert(cp_bytes.end(), s.begin(), s.end());
+                    }
+                    pad8(cp_bytes);
                 } else {
                     for (int64_t v : e.i64_vals) append_u64_le(cp_bytes, static_cast<uint64_t>(v));
                 }

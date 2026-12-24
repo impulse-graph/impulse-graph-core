@@ -874,11 +874,13 @@ impulse_snapshot_t* impulse_snapshot_open_with_flags(
 
         uint64_t src_node_count = rel.node_count;
         uint64_t tgt_node_count = rel.node_count;
-        if (rel.src_domain_id < snap->domains.size()) {
-            src_node_count = snap->domains[rel.src_domain_id].node_count;
+        const auto* src_dom_ent = snap->find_domain_entry(rel.src_domain_id);
+        const auto* tgt_dom_ent = snap->find_domain_entry(rel.tgt_domain_id);
+        if (src_dom_ent) {
+            src_node_count = src_dom_ent->node_count;
         }
-        if (rel.tgt_domain_id < snap->domains.size()) {
-            tgt_node_count = snap->domains[rel.tgt_domain_id].node_count;
+        if (tgt_dom_ent) {
+            tgt_node_count = tgt_dom_ent->node_count;
         }
 
         bool is_edge64 = (rel.edge_index_width == 8 || rel.edge_index_width == 64);
@@ -887,8 +889,8 @@ impulse_snapshot_t* impulse_snapshot_open_with_flags(
 
         uint64_t edge_width_bytes = is_edge64 ? 8 : 4;
         uint64_t def_node_width_bytes = is_node16_def ? 2 : (is_node64_def ? 8 : 4);
-        uint8_t src_dom_w = (is_v11 && rel.src_domain_id < snap->domains.size()) ? snap->domains[rel.src_domain_id].dense_id_width : 0;
-        uint8_t tgt_dom_w = (is_v11 && rel.tgt_domain_id < snap->domains.size()) ? snap->domains[rel.tgt_domain_id].dense_id_width : 0;
+        uint8_t src_dom_w = (is_v11 && src_dom_ent) ? src_dom_ent->dense_id_width : 0;
+        uint8_t tgt_dom_w = (is_v11 && tgt_dom_ent) ? tgt_dom_ent->dense_id_width : 0;
         uint64_t src_node_width_bytes = (src_dom_w == 2 || src_dom_w == 4 || src_dom_w == 8) ? src_dom_w : def_node_width_bytes;
         uint64_t tgt_node_width_bytes = (tgt_dom_w == 2 || tgt_dom_w == 4 || tgt_dom_w == 8) ? tgt_dom_w : def_node_width_bytes;
         bool is_tgt_node16 = (tgt_node_width_bytes == 2);
@@ -1677,10 +1679,10 @@ static inline uint8_t effective_domain_node_width(
     uint16_t domain_id,
     uint8_t rel_node_id_width
 ) noexcept {
-    if (snapshot->header.version >= 11 &&
-        domain_id < snapshot->domains.size() &&
-        snapshot->domains[domain_id].dense_id_width != 0) {
-        return snapshot->domains[domain_id].dense_id_width;
+    if (snapshot->header.version >= 11) {
+        if (const auto* dom = snapshot->find_domain_entry(domain_id)) {
+            if (dom->dense_id_width != 0) return dom->dense_id_width;
+        }
     }
     return rel_node_id_width ? rel_node_id_width : 4;
 }
@@ -2224,11 +2226,12 @@ impulse_status_t impulse_snapshot_get_relation_csc_buffers(
     *out_csc_offsets = reinterpret_cast<const uint32_t*>(off_bytes);
     *out_csc_targets = reinterpret_cast<const uint32_t*>(tgt_bytes);
     uint8_t ew = (rel.edge_index_width == 8 || rel.edge_index_width == 64) ? 8 : 4;
+    const auto* csc_tgt_dom = snapshot->find_domain_entry(rel.tgt_domain_id);
     uint64_t csc_rows = is_virtual ? 0ULL
         : ((rel.csc_row_off_bytes >= ew)
             ? ((rel.csc_row_off_bytes / ew) - 1)
-            : ((rel.tgt_domain_id < snapshot->domains.size() && snapshot->domains[rel.tgt_domain_id].node_count > 0)
-                ? snapshot->domains[rel.tgt_domain_id].node_count
+            : ((csc_tgt_dom && csc_tgt_dom->node_count > 0)
+                ? csc_tgt_dom->node_count
                 : rel.node_count));
     if (out_csc_row_count) *out_csc_row_count = csc_rows;
     if (out_csc_edge_count) *out_csc_edge_count = rel.edge_count;
@@ -2255,11 +2258,12 @@ impulse_status_t impulse_snapshot_get_relation_csc_raw_buffers(
     *out_csc_offsets = (!is_virtual && rel.csc_row_off_offset > 0) ? (raw + rel.csc_row_off_offset) : nullptr;
     *out_csc_targets = (!is_virtual && rel.csc_col_idx_offset > 0) ? (raw + rel.csc_col_idx_offset) : nullptr;
     uint8_t ew = (rel.edge_index_width == 8 || rel.edge_index_width == 64) ? 8 : 4;
+    const auto* csc_tgt_dom = snapshot->find_domain_entry(rel.tgt_domain_id);
     uint64_t csc_rows = is_virtual ? 0ULL
         : ((rel.csc_row_off_bytes >= ew)
             ? ((rel.csc_row_off_bytes / ew) - 1)
-            : ((rel.tgt_domain_id < snapshot->domains.size() && snapshot->domains[rel.tgt_domain_id].node_count > 0)
-                ? snapshot->domains[rel.tgt_domain_id].node_count
+            : ((csc_tgt_dom && csc_tgt_dom->node_count > 0)
+                ? csc_tgt_dom->node_count
                 : rel.node_count));
     if (out_csc_row_count) *out_csc_row_count = csc_rows;
     if (out_csc_edge_count) *out_csc_edge_count = rel.edge_count;
@@ -2400,13 +2404,14 @@ static bool resolve_domain_key_slice_internal(
     const void** out_key_bytes,
     size_t* out_key_len
 ) {
-    if (domain_id >= snapshot->domains.size() || domain_id >= snapshot->domain_attributes.size()) {
+    const size_t dom_idx = snapshot->find_domain_index(domain_id);
+    if (dom_idx >= snapshot->domains.size() || dom_idx >= snapshot->domain_attributes.size()) {
         return false;
     }
-    const auto& dom = snapshot->domains[domain_id];
+    const auto& dom = snapshot->domains[dom_idx];
     if (node_id >= dom.node_count) return false;
     uint16_t kidx = dom.key_attr_index;
-    const auto& attrs = snapshot->domain_attributes[domain_id];
+    const auto& attrs = snapshot->domain_attributes[dom_idx];
     if (kidx == 0xFFFF || kidx >= attrs.size()) return false;
 
     const auto& attr = attrs[kidx];
@@ -2485,10 +2490,11 @@ impulse_status_t impulse_snapshot_resolve_key(
     uint32_t* out_node_id
 ) {
     if (!snapshot || !key_bytes || !out_node_id) return IMPULSE_ERR_INVALID_ARGUMENT;
-    if (domain_id >= snapshot->domains.size()) return IMPULSE_ERR_INVALID_ARGUMENT;
+    const auto* dom_ptr = snapshot->find_domain_entry(domain_id);
+    if (!dom_ptr) return IMPULSE_ERR_INVALID_ARGUMENT;
 
     try {
-    const auto& dom = snapshot->domains[domain_id];
+    const auto& dom = *dom_ptr;
     const uint8_t* raw = static_cast<const uint8_t*>(snapshot->mmap_ptr);
 
     for (const auto& idx : snapshot->indexes) {
@@ -2642,8 +2648,9 @@ impulse_status_t impulse_snapshot_resolve_dense_id(
     size_t* out_key_len
 ) {
     if (!snapshot || !out_key_bytes || !out_key_len) return IMPULSE_ERR_INVALID_ARGUMENT;
-    if (domain_id >= snapshot->domains.size()) return IMPULSE_ERR_INVALID_ARGUMENT;
-    if (node_id >= snapshot->domains[domain_id].node_count) return IMPULSE_ERR_INVALID_ARGUMENT;
+    const auto* dom_ptr = snapshot->find_domain_entry(domain_id);
+    if (!dom_ptr) return IMPULSE_ERR_INVALID_ARGUMENT;
+    if (node_id >= dom_ptr->node_count) return IMPULSE_ERR_INVALID_ARGUMENT;
 
     // Spec v0.10.0 §5.1: O(1) direct lookup via KeyAttrIndex
     if (resolve_domain_key_slice_internal(snapshot, domain_id, node_id, out_key_bytes, out_key_len)) {

@@ -92,6 +92,7 @@ struct VmArena {
     uint8_t* base = nullptr;
     size_t   cap  = 0;
     size_t   pos  = 0;
+    size_t   peak = 0; // high-water mark of pos before compaction/rewind
     size_t   mark = 0; // post-bindings reset watermark
     size_t   compact_threshold = 0; // trigger sliding compaction when pos > compact_threshold
 
@@ -107,6 +108,7 @@ struct VmArena {
         }
         void* ptr = base + aligned;
         pos = aligned + bytes;
+        if (pos > peak) peak = pos;
         return ptr;
     }
 
@@ -134,17 +136,31 @@ struct VmVector {
     uint8_t  elem_tag        = kVecTagI64;
     bool     nullable        = false;
     bool     f32_nan_as_null = false;   // Treat NaN in f32_ro_data as Kleene NULL
+    bool     f64_nan_as_null = false;   // Treat NaN in f64_data/f64_ro_bytes as Kleene NULL
     uint32_t length          = 0;
 
-    int64_t*     i64_data        = nullptr; // TAG_I64, TAG_U64
-    double*      f64_data        = nullptr; // TAG_F64 (owned/borrowed double*)
-    const float* f32_ro_data     = nullptr; // TAG_F64 Option B: read-only mmap/caller float* (widened on read)
-    uint64_t*    valid_bits      = nullptr; // nullptr => all valid
-    uint64_t*    bool_data_bits  = nullptr; // TAG_BOOL_3VL (data & ~valid == 0)
-    VmStrSlice*  str_data        = nullptr; // TAG_STR
+    int64_t*       i64_data       = nullptr; // TAG_I64, TAG_U64 (owned or 8B-aligned mmap)
+    const uint8_t* int_ro_data    = nullptr; // TAG_I64, TAG_U64 zero-copy narrow/unaligned mmap
+    uint8_t        int_ro_width   = 0;       // 1, 2, 4, or 8 bytes
+    double*        f64_data       = nullptr; // TAG_F64 (owned/borrowed double*)
+    const float*   f32_ro_data    = nullptr; // TAG_F64 Option B: 4B-aligned read-only mmap/caller float*
+    const uint8_t* f32_ro_bytes   = nullptr; // TAG_F64 unaligned read-only float32 bytes
+    const uint8_t* f64_ro_bytes   = nullptr; // TAG_F64 unaligned read-only mmap double bytes
+    uint64_t*      valid_bits     = nullptr; // nullptr => all valid (unless valid_ro_bytes != nullptr)
+    const uint8_t* valid_ro_bytes = nullptr; // zero-copy byte-addressed validity bitmap in mmap
+    uint64_t*      bool_data_bits = nullptr; // TAG_BOOL_3VL (data & ~valid == 0)
+    const uint8_t* bool_ro_bytes  = nullptr; // TAG_BOOL_3VL zero-copy packed 1-bit mmap bytes
+    VmStrSlice*    str_data       = nullptr; // TAG_STR (materialized)
+    const uint8_t* str_ro_offsets = nullptr; // TAG_STR zero-copy offsets[n+1] in mmap
+    const uint8_t* str_ro_data    = nullptr; // TAG_STR zero-copy UTF-8 payload in mmap
+    size_t         str_ro_bytes   = 0;
+    bool           str_ro_off64   = false;
 
-    uint32_t     emb_dim        = 0;
-    double**     emb_rows       = nullptr; // TAG_EMB (nullptr row => NULL)
+    uint32_t       emb_dim        = 0;
+    double**       emb_rows       = nullptr; // TAG_EMB (nullptr row => NULL)
+    double*        emb_flat_buf   = nullptr; // TAG_EMB backing contiguous arena flat buffer (when materialized)
+    size_t         emb_flat_bytes = 0;       // byte length of emb_flat_buf
+    const uint8_t* emb_f32_ro     = nullptr; // TAG_EMB zero-copy flat float32[length * emb_dim] in mmap
 
     // TAG_LANE_STATE (MITra)
     uint16_t     ls_dom           = 0;
@@ -154,37 +170,149 @@ struct VmVector {
     int64_t*     ls_witness       = nullptr; // flat [length * ls_k]
     uint8_t*     ls_witness_valid = nullptr;
 
-    inline bool is_valid_at(uint32_t idx) const noexcept {
-        if (elem_tag == kVecTagStr) {
-            return str_data != nullptr && str_data[idx].valid != 0;
+    inline bool raw_valid_bit(uint32_t idx) const noexcept {
+        if (valid_ro_bytes != nullptr) {
+            return ((valid_ro_bytes[idx >> 3] >> (idx & 7u)) & 1u) != 0u;
         }
-        if (elem_tag == kVecTagEmb) {
-            return emb_rows != nullptr && emb_rows[idx] != nullptr;
-        }
-        if (valid_bits != nullptr && (((valid_bits[idx >> 6] >> (idx & 63u)) & 1ULL) == 0ULL)) {
-            return false;
-        }
-        if (f32_ro_data != nullptr && f32_nan_as_null) {
-            return !std::isnan(f32_ro_data[idx]);
+        if (valid_bits != nullptr) {
+            return ((valid_bits[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL;
         }
         return true;
     }
 
+    inline VmStrSlice read_str_at(uint32_t idx) const noexcept {
+        if (str_data != nullptr) return str_data[idx];
+        if (str_ro_offsets == nullptr || idx >= length || !raw_valid_bit(idx)) {
+            return VmStrSlice{nullptr, 0u, 0u};
+        }
+        uint64_t start = 0u, end = 0u;
+        if (str_ro_off64) {
+            std::memcpy(&start, str_ro_offsets + static_cast<size_t>(idx) * sizeof(uint64_t), sizeof(uint64_t));
+            std::memcpy(&end,   str_ro_offsets + (static_cast<size_t>(idx) + 1u) * sizeof(uint64_t), sizeof(uint64_t));
+        } else {
+            uint32_t s32 = 0u, e32 = 0u;
+            std::memcpy(&s32, str_ro_offsets + static_cast<size_t>(idx) * sizeof(uint32_t), sizeof(uint32_t));
+            std::memcpy(&e32, str_ro_offsets + (static_cast<size_t>(idx) + 1u) * sizeof(uint32_t), sizeof(uint32_t));
+            start = s32;
+            end = e32;
+        }
+        if (end < start || end > str_ro_bytes || (end - start) > UINT32_MAX) {
+            return VmStrSlice{nullptr, 0u, 0u};
+        }
+        return VmStrSlice{reinterpret_cast<const char*>(str_ro_data + start), static_cast<uint32_t>(end - start), 1u};
+    }
+
+    inline int64_t read_i64_at(uint32_t idx) const noexcept {
+        if (i64_data != nullptr) return i64_data[idx];
+        if (int_ro_data == nullptr) return 0;
+        if (elem_tag == kVecTagU64) {
+            uint64_t u = 0;
+            if (int_ro_width == 1u) { uint8_t x = 0; std::memcpy(&x, int_ro_data + idx, 1); u = x; }
+            else if (int_ro_width == 2u) { uint16_t x = 0; std::memcpy(&x, int_ro_data + static_cast<size_t>(idx) * 2u, 2); u = x; }
+            else if (int_ro_width == 4u) { uint32_t x = 0; std::memcpy(&x, int_ro_data + static_cast<size_t>(idx) * 4u, 4); u = x; }
+            else { std::memcpy(&u, int_ro_data + static_cast<size_t>(idx) * 8u, 8); }
+            return static_cast<int64_t>(u);
+        }
+        if (int_ro_width == 1u) { int8_t x = 0; std::memcpy(&x, int_ro_data + idx, 1); return x; }
+        if (int_ro_width == 2u) { int16_t x = 0; std::memcpy(&x, int_ro_data + static_cast<size_t>(idx) * 2u, 2); return x; }
+        if (int_ro_width == 4u) { int32_t x = 0; std::memcpy(&x, int_ro_data + static_cast<size_t>(idx) * 4u, 4); return x; }
+        int64_t x = 0; std::memcpy(&x, int_ro_data + static_cast<size_t>(idx) * 8u, 8); return x;
+    }
+
+    inline bool is_valid_at(uint32_t idx) const noexcept {
+        if (elem_tag == kVecTagStr) {
+            if (str_ro_offsets != nullptr) return read_str_at(idx).valid != 0;
+            return str_data != nullptr && str_data[idx].valid != 0;
+        }
+        if (elem_tag == kVecTagEmb) {
+            if (emb_f32_ro != nullptr) return raw_valid_bit(idx);
+            return emb_rows != nullptr && emb_rows[idx] != nullptr;
+        }
+        if (!raw_valid_bit(idx)) return false;
+        if (f32_ro_data != nullptr && f32_nan_as_null) {
+            float f = 0.0f;
+            std::memcpy(&f, reinterpret_cast<const uint8_t*>(f32_ro_data) + static_cast<size_t>(idx) * sizeof(float), sizeof(float));
+            return !std::isnan(f);
+        }
+        if (f32_ro_bytes != nullptr && f32_nan_as_null) {
+            float f = 0.0f;
+            std::memcpy(&f, f32_ro_bytes + static_cast<size_t>(idx) * sizeof(float), sizeof(float));
+            return !std::isnan(f);
+        }
+        if (f64_ro_bytes != nullptr && f64_nan_as_null) {
+            double d = 0.0;
+            std::memcpy(&d, f64_ro_bytes + static_cast<size_t>(idx) * sizeof(double), sizeof(double));
+            return !std::isnan(d);
+        }
+        if (f64_data != nullptr && f64_nan_as_null) {
+            return !std::isnan(f64_data[idx]);
+        }
+        return true;
+    }
+
+    inline bool has_i64_backing() const noexcept {
+        return i64_data != nullptr || int_ro_data != nullptr;
+    }
+
     inline bool has_f64_backing() const noexcept {
-        return f64_data != nullptr || f32_ro_data != nullptr;
+        return f64_data != nullptr || f32_ro_data != nullptr || f32_ro_bytes != nullptr || f64_ro_bytes != nullptr;
+    }
+
+    inline bool has_str_backing() const noexcept {
+        return str_data != nullptr || str_ro_offsets != nullptr;
+    }
+
+    inline bool has_bool_backing() const noexcept {
+        return bool_data_bits != nullptr || bool_ro_bytes != nullptr;
+    }
+
+    inline bool has_emb_backing() const noexcept {
+        return emb_rows != nullptr || emb_f32_ro != nullptr;
     }
 
     inline double read_f64_at(uint32_t idx) const noexcept {
         if (f32_ro_data != nullptr) {
-            double d = static_cast<double>(f32_ro_data[idx]);
+            float f = 0.0f;
+            std::memcpy(&f, reinterpret_cast<const uint8_t*>(f32_ro_data) + static_cast<size_t>(idx) * sizeof(float), sizeof(float));
+            double d = static_cast<double>(f);
             return (f32_nan_as_null && std::isnan(d)) ? 0.0 : d;
         }
-        return f64_data[idx];
+        if (f32_ro_bytes != nullptr) {
+            float f = 0.0f;
+            std::memcpy(&f, f32_ro_bytes + static_cast<size_t>(idx) * sizeof(float), sizeof(float));
+            double d = static_cast<double>(f);
+            return (f32_nan_as_null && std::isnan(d)) ? 0.0 : d;
+        }
+        if (f64_ro_bytes != nullptr) {
+            double d = 0.0;
+            std::memcpy(&d, f64_ro_bytes + static_cast<size_t>(idx) * sizeof(double), sizeof(double));
+            return (f64_nan_as_null && std::isnan(d)) ? 0.0 : d;
+        }
+        double d = f64_data[idx];
+        return (f64_nan_as_null && std::isnan(d)) ? 0.0 : d;
+    }
+
+    inline double read_emb_elem_f64(uint32_t u, uint32_t d) const noexcept {
+        if (emb_f32_ro != nullptr) {
+            float f = 0.0f;
+            std::memcpy(&f, emb_f32_ro + (static_cast<size_t>(u) * emb_dim + d) * sizeof(float), sizeof(float));
+            return static_cast<double>(f);
+        }
+        return emb_rows[u][d];
     }
 
     inline bool bool_data_at(uint32_t idx) const noexcept {
+        if (bool_ro_bytes != nullptr) {
+            return raw_valid_bit(idx) && (((bool_ro_bytes[idx >> 3] >> (idx & 7u)) & 1u) != 0u);
+        }
         return bool_data_bits != nullptr &&
                ((bool_data_bits[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL;
+    }
+
+    inline bool needs_collect_materialization() const noexcept {
+        return int_ro_data != nullptr || f32_ro_data != nullptr || f32_ro_bytes != nullptr ||
+               f64_ro_bytes != nullptr || f64_nan_as_null || valid_ro_bytes != nullptr ||
+               bool_ro_bytes != nullptr || str_ro_offsets != nullptr || emb_f32_ro != nullptr;
     }
 
     inline bool matches_expected_param_tag(uint16_t tag) const noexcept {
@@ -545,6 +673,35 @@ struct VmRelView {
         return has_csr && ((section_features & IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED) == IMPULSE_SECTION_FEAT_SIMPLE_UNDIRECTED);
     }
 
+    struct EdgeRange {
+        uint32_t begin = 0;
+        uint32_t end   = 0;
+        inline uint32_t count() const noexcept { return (end >= begin) ? (end - begin) : 0u; }
+        inline bool empty() const noexcept { return end <= begin; }
+    };
+
+    inline EdgeRange csr_range(uint64_t u) const noexcept {
+        if ((!csr_row_off_raw && !row_offsets) || row_off_len == 0u ||
+            u >= static_cast<uint64_t>(row_off_len - 1u)) {
+            return EdgeRange{0u, 0u};
+        }
+        const uint32_t u32 = static_cast<uint32_t>(u);
+        const uint32_t lo = csr_row_off(u32);
+        const uint32_t hi = csr_row_off(u32 + 1u);
+        return (hi >= lo) ? EdgeRange{lo, hi} : EdgeRange{0u, 0u};
+    }
+
+    inline EdgeRange csc_range(uint64_t v) const noexcept {
+        if (!csc_row_off_raw || csc_row_off_len == 0u ||
+            v >= static_cast<uint64_t>(csc_row_off_len - 1u)) {
+            return EdgeRange{0u, 0u};
+        }
+        const uint32_t v32 = static_cast<uint32_t>(v);
+        const uint32_t lo = csc_row_off(v32);
+        const uint32_t hi = csc_row_off(v32 + 1u);
+        return (hi >= lo) ? EdgeRange{lo, hi} : EdgeRange{0u, 0u};
+    }
+
     inline uint32_t csr_row_off(uint32_t u) const noexcept {
         if (csr_row_off_raw) {
             if (edge_idx_width == 8u) {
@@ -665,9 +822,15 @@ struct VmDomAttrEntry {
 };
 
 struct VmKeyCatalog {
-    uint16_t           dom_id = 0;
-    const VmStrSlice* keys   = nullptr;
-    uint32_t           count  = 0;
+    uint16_t          dom_id  = 0;
+    const VmStrSlice* keys    = nullptr;
+    uint32_t          count   = 0;
+    const VmVector*   key_vec = nullptr;
+
+    inline VmStrSlice get_key(uint32_t i) const noexcept {
+        if (key_vec != nullptr) return key_vec->read_str_at(i);
+        return (keys != nullptr && i < count) ? keys[i] : VmStrSlice{nullptr, 0u, 0u};
+    }
 };
 
 struct VmIndexEntry {
@@ -733,6 +896,17 @@ bool vm_exec_morsel_p4_op(
     uint64_t w) noexcept;
 
 const VmSnapshotView* vm_get_cached_snapshot_view(const impulse_snapshot_t* snapshot) noexcept;
+
+impulse_vm_status_t execute_impb_internal(
+    const void* impb_bytes,
+    size_t impb_len,
+    const impulse_snapshot_t* snapshot,
+    const impulse_vm_params_t* params,
+    impulse_vm_workspace_t* scratch_ws,
+    void* result_buf,
+    size_t result_cap,
+    size_t* out_result_bytes,
+    bool already_validated) noexcept;
 
 } // namespace impulse::vm
 
@@ -813,16 +987,50 @@ struct impulse_vm_workspace {
             size_t   bytes;
             size_t   align;
         };
-        constexpr size_t kMaxSlices = 1024u;
+        constexpr size_t kMaxSlices = 2048u;
         Slice slices[kMaxSlices];
         size_t n_slices = 0u;
         bool overflowed = false;
 
+        auto compact_slices_in_place = [&]() noexcept {
+            if (n_slices <= 1u) return;
+            std::sort(slices, slices + n_slices, [](const Slice& a, const Slice& b) {
+                if (a.old_ptr != b.old_ptr) return a.old_ptr < b.old_ptr;
+                return a.bytes > b.bytes;
+            });
+            size_t m = 0u;
+            for (size_t i = 0; i < n_slices; ++i) {
+                if (m > 0u) {
+                    Slice& prev = slices[m - 1u];
+                    const uint8_t* prev_end = prev.old_ptr + prev.bytes;
+                    if (slices[i].old_ptr <= prev_end) {
+                        const uint8_t* cur_end = slices[i].old_ptr + slices[i].bytes;
+                        const size_t rel_off = static_cast<size_t>(slices[i].old_ptr - prev.old_ptr);
+                        const bool align_ok = (slices[i].align <= prev.align) ||
+                            (((rel_off & (slices[i].align - 1u)) == 0u) &&
+                             ((static_cast<size_t>(prev.old_ptr - arena.base) & (slices[i].align - 1u)) == 0u));
+                        if (align_ok) {
+                            if (slices[i].align > prev.align) prev.align = slices[i].align;
+                            if (cur_end > prev_end) {
+                                prev.bytes = static_cast<size_t>(cur_end - prev.old_ptr);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                slices[m++] = slices[i];
+            }
+            n_slices = m;
+        };
+
         auto add_slice = [&](const void* p, size_t bytes, size_t align) noexcept {
             if (!p || bytes == 0u || !in_movable(p)) return;
             if (n_slices >= kMaxSlices) {
-                overflowed = true;
-                return;
+                compact_slices_in_place();
+                if (n_slices >= kMaxSlices) {
+                    overflowed = true;
+                    return;
+                }
             }
             slices[n_slices++] = {
                 const_cast<uint8_t*>(static_cast<const uint8_t*>(p)),
@@ -844,7 +1052,8 @@ struct impulse_vm_workspace {
         };
 
         // Track unique VmVector* roots so inner arrays are scanned & remapped once
-        constexpr size_t kMaxVecs = 256u;
+        // (640 covers 16 v_regs + 16*16 call_frames + 272 spill_slots + 64 outputs = 608 max)
+        constexpr size_t kMaxVecs = 640u;
         impulse::vm::VmVector* uniq_vecs[kMaxVecs];
         size_t n_vecs = 0u;
 
@@ -875,19 +1084,54 @@ struct impulse_vm_workspace {
             if (v->bool_data_bits && vwords > 0u) add_slice(v->bool_data_bits, vwords * sizeof(uint64_t), 8u);
             if (v->str_data && len > 0u) {
                 add_slice(v->str_data, len * sizeof(impulse::vm::VmStrSlice), alignof(impulse::vm::VmStrSlice));
+                const uint8_t* run_start = nullptr;
+                const uint8_t* run_end = nullptr;
                 for (size_t i = 0; i < len && !overflowed; ++i) {
-                    if (v->str_data[i].valid && v->str_data[i].ptr && v->str_data[i].len > 0u) {
-                        add_slice(v->str_data[i].ptr, v->str_data[i].len, 1u);
+                    if (!v->str_data[i].valid || !v->str_data[i].ptr || v->str_data[i].len == 0u) continue;
+                    const auto* sp = reinterpret_cast<const uint8_t*>(v->str_data[i].ptr);
+                    if (!in_movable(sp)) continue;
+                    const size_t slen = v->str_data[i].len;
+                    if (run_start && sp >= run_start && sp + slen <= run_end) continue;
+                    if (run_start && sp == run_end) {
+                        run_end = sp + slen;
+                    } else if (run_start && sp + slen == run_start) {
+                        run_start = sp;
+                    } else {
+                        if (run_start) add_slice(run_start, static_cast<size_t>(run_end - run_start), 1u);
+                        run_start = sp;
+                        run_end = sp + slen;
                     }
                 }
+                if (run_start && !overflowed) add_slice(run_start, static_cast<size_t>(run_end - run_start), 1u);
+            }
+            if (v->emb_flat_buf && v->emb_flat_bytes > 0u) {
+                add_slice(v->emb_flat_buf, v->emb_flat_bytes, 8u);
             }
             if (v->emb_rows && len > 0u) {
                 add_slice(v->emb_rows, len * sizeof(double*), 8u);
                 if (v->emb_dim > 0u) {
                     const size_t rbytes = static_cast<size_t>(v->emb_dim) * sizeof(double);
+                    const auto* flat_lo = reinterpret_cast<const uint8_t*>(v->emb_flat_buf);
+                    const auto* flat_hi = flat_lo ? (flat_lo + v->emb_flat_bytes) : nullptr;
+                    const uint8_t* run_start = nullptr;
+                    const uint8_t* run_end = nullptr;
                     for (size_t i = 0; i < len && !overflowed; ++i) {
-                        if (v->emb_rows[i]) add_slice(v->emb_rows[i], rbytes, 8u);
+                        if (!v->emb_rows[i]) continue;
+                        const auto* rp = reinterpret_cast<const uint8_t*>(v->emb_rows[i]);
+                        if (!in_movable(rp)) continue;
+                        if (flat_lo && rp >= flat_lo && rp + rbytes <= flat_hi) continue;
+                        if (run_start && rp >= run_start && rp + rbytes <= run_end) continue;
+                        if (run_start && rp == run_end) {
+                            run_end = rp + rbytes;
+                        } else if (run_start && rp + rbytes == run_start) {
+                            run_start = rp;
+                        } else {
+                            if (run_start) add_slice(run_start, static_cast<size_t>(run_end - run_start), 8u);
+                            run_start = rp;
+                            run_end = rp + rbytes;
+                        }
                     }
+                    if (run_start && !overflowed) add_slice(run_start, static_cast<size_t>(run_end - run_start), 8u);
                 }
             }
             if (v->elem_tag == impulse::vm::kVecTagLaneState && len > 0u && v->ls_k > 0u) {
@@ -901,13 +1145,18 @@ struct impulse_vm_workspace {
 
         // 1. Scan all live roots
         for (uint32_t i = 0; i < 16u; ++i) {
-            scan_frontier(f_regs[i]);
+            if (is_f_init(static_cast<uint8_t>(i))) scan_frontier(f_regs[i]);
             scan_vec(v_regs[i]);
         }
         const uint32_t depth = state.call_depth;
         for (uint32_t d = 0; d < depth && d < impulse::vm::kMaxCallDepth; ++d) {
-            for (uint32_t i = 0; i < 16u; ++i) {
-                scan_frontier(call_frames[d].saved_f[i]);
+            const uint8_t fs = call_frames[d].f_stride;
+            const uint8_t vs = call_frames[d].v_stride;
+            const uint16_t sfv = call_frames[d].saved_f_valid;
+            for (uint32_t i = 0; i < fs && i < 16u; ++i) {
+                if (((sfv >> i) & 1u) != 0u) scan_frontier(call_frames[d].saved_f[i]);
+            }
+            for (uint32_t i = 0; i < vs && i < 16u; ++i) {
                 scan_vec(call_frames[d].saved_v[i]);
             }
         }
@@ -922,11 +1171,23 @@ struct impulse_vm_workspace {
         }
         if (str_table_ptr && str_cap > 0u) {
             add_slice(str_table_ptr, static_cast<size_t>(str_cap) * sizeof(impulse::vm::VmStrSlice), alignof(impulse::vm::VmStrSlice));
+            const uint8_t* run_start = nullptr;
+            const uint8_t* run_end = nullptr;
             for (uint32_t i = 0; i < str_count && i < str_cap && !overflowed; ++i) {
-                if (str_table_ptr[i].valid && str_table_ptr[i].ptr && str_table_ptr[i].len > 0u) {
-                    add_slice(str_table_ptr[i].ptr, str_table_ptr[i].len, 1u);
+                if (!str_table_ptr[i].valid || !str_table_ptr[i].ptr || str_table_ptr[i].len == 0u) continue;
+                const auto* sp = reinterpret_cast<const uint8_t*>(str_table_ptr[i].ptr);
+                if (!in_movable(sp)) continue;
+                const size_t slen = str_table_ptr[i].len;
+                if (run_start && sp >= run_start && sp + slen <= run_end) continue;
+                if (run_start && sp == run_end) {
+                    run_end = sp + slen;
+                } else {
+                    if (run_start) add_slice(run_start, static_cast<size_t>(run_end - run_start), 1u);
+                    run_start = sp;
+                    run_end = sp + slen;
                 }
             }
+            if (run_start && !overflowed) add_slice(run_start, static_cast<size_t>(run_end - run_start), 1u);
         }
         if (overflowed) {
             reset_arena_compact_threshold();
@@ -939,11 +1200,8 @@ struct impulse_vm_workspace {
             return;
         }
 
-        // 2. Sort slices by ascending old_ptr (larger block first on ties)
-        std::sort(slices, slices + n_slices, [](const Slice& a, const Slice& b) {
-            if (a.old_ptr != b.old_ptr) return a.old_ptr < b.old_ptr;
-            return a.bytes > b.bytes;
-        });
+        // 2. Sort slices and merge duplicates / overlapping / alignment-compatible touching intervals
+        compact_slices_in_place();
 
         // 3. Dry-run layout to compute new_ptr and verify monotonicity (new_ptr <= old_ptr)
         size_t write_pos = arena.mark;
@@ -981,12 +1239,11 @@ struct impulse_vm_workspace {
             has_top = true;
         }
 
-        // 4. Slide non-duplicate, non-interior blocks leftwards
-        top_idx = 0u;
-        has_top = false;
+        // 4. Slide non-duplicate, non-interior blocks leftwards and compact disjoint top-level list
+        size_t n_top = 0u;
         for (size_t i = 0; i < n_slices; ++i) {
-            if (has_top) {
-                const Slice& prev = slices[top_idx];
+            if (n_top > 0u) {
+                const Slice& prev = slices[n_top - 1u];
                 if (slices[i].old_ptr >= prev.old_ptr &&
                     slices[i].old_ptr + slices[i].bytes <= prev.old_ptr + prev.bytes) {
                     continue;
@@ -995,22 +1252,24 @@ struct impulse_vm_workspace {
             if (slices[i].new_ptr != slices[i].old_ptr) {
                 std::memmove(slices[i].new_ptr, slices[i].old_ptr, slices[i].bytes);
             }
-            top_idx = i;
-            has_top = true;
+            slices[n_top++] = slices[i];
         }
 
-        // 5. Remap all pointers using binary search over sorted slices
+        // 5. Remap all pointers (exact and interior) using binary search over disjoint sorted top slices
         auto lookup_new = [&](const void* p) noexcept -> void* {
             if (!p || !in_movable(p)) return const_cast<void*>(p);
             const auto* target = static_cast<const uint8_t*>(p);
-            size_t lo = 0u, hi = n_slices;
+            size_t lo = 0u, hi = n_top;
             while (lo < hi) {
                 size_t mid = lo + (hi - lo) / 2u;
-                if (slices[mid].old_ptr < target) lo = mid + 1u;
+                if (slices[mid].old_ptr <= target) lo = mid + 1u;
                 else hi = mid;
             }
-            if (lo < n_slices && slices[lo].old_ptr == target) {
-                return slices[lo].new_ptr;
+            if (lo > 0u) {
+                const Slice& s = slices[lo - 1u];
+                if (target < s.old_ptr + s.bytes) {
+                    return s.new_ptr + (target - s.old_ptr);
+                }
             }
             return const_cast<void*>(p);
         };
@@ -1023,12 +1282,17 @@ struct impulse_vm_workspace {
         };
 
         for (uint32_t i = 0; i < 16u; ++i) {
-            remap_frontier(f_regs[i]);
+            if (is_f_init(static_cast<uint8_t>(i))) remap_frontier(f_regs[i]);
             if (v_regs[i]) v_regs[i] = static_cast<impulse::vm::VmVector*>(lookup_new(v_regs[i]));
         }
         for (uint32_t d = 0; d < depth && d < impulse::vm::kMaxCallDepth; ++d) {
-            for (uint32_t i = 0; i < 16u; ++i) {
-                remap_frontier(call_frames[d].saved_f[i]);
+            const uint8_t fs = call_frames[d].f_stride;
+            const uint8_t vs = call_frames[d].v_stride;
+            const uint16_t sfv = call_frames[d].saved_f_valid;
+            for (uint32_t i = 0; i < fs && i < 16u; ++i) {
+                if (((sfv >> i) & 1u) != 0u) remap_frontier(call_frames[d].saved_f[i]);
+            }
+            for (uint32_t i = 0; i < vs && i < 16u; ++i) {
                 if (call_frames[d].saved_v[i]) {
                     call_frames[d].saved_v[i] = static_cast<impulse::vm::VmVector*>(lookup_new(call_frames[d].saved_v[i]));
                 }
@@ -1044,7 +1308,18 @@ struct impulse_vm_workspace {
             if (outputs[i].vec) outputs[i].vec = static_cast<impulse::vm::VmVector*>(lookup_new(outputs[i].vec));
         }
 
-        // Remap inner pointers of each unique VmVector (using its new address)
+        // Remap inner pointers of each unique VmVector (using its new address).
+        // Shallow-copied VmVectors (e.g. unmasked OP_COLLECT) can alias the same str_data or emb_rows array,
+        // so deduplicate inner array pointers to guarantee each array's elements are remapped at most once.
+        const void* remapped_inner[kMaxVecs * 2u]{};
+        size_t n_remapped_inner = 0u;
+        auto mark_inner_remapped = [&](const void* p) noexcept -> bool {
+            for (size_t k = 0; k < n_remapped_inner; ++k) {
+                if (remapped_inner[k] == p) return false;
+            }
+            if (n_remapped_inner < (kMaxVecs * 2u)) remapped_inner[n_remapped_inner++] = p;
+            return true;
+        };
         for (size_t vi = 0; vi < n_vecs; ++vi) {
             auto* v = static_cast<impulse::vm::VmVector*>(lookup_new(uniq_vecs[vi]));
             if (!v) continue;
@@ -1054,16 +1329,23 @@ struct impulse_vm_workspace {
             if (v->bool_data_bits) v->bool_data_bits = static_cast<uint64_t*>(lookup_new(v->bool_data_bits));
             if (v->str_data) {
                 v->str_data = static_cast<impulse::vm::VmStrSlice*>(lookup_new(v->str_data));
-                for (uint32_t i = 0; i < v->length; ++i) {
-                    if (v->str_data[i].valid && v->str_data[i].ptr) {
-                        v->str_data[i].ptr = static_cast<const char*>(lookup_new(v->str_data[i].ptr));
+                if (mark_inner_remapped(v->str_data)) {
+                    for (uint32_t i = 0; i < v->length; ++i) {
+                        if (v->str_data[i].valid && v->str_data[i].ptr) {
+                            v->str_data[i].ptr = static_cast<const char*>(lookup_new(v->str_data[i].ptr));
+                        }
                     }
                 }
             }
+            if (v->emb_flat_buf) {
+                v->emb_flat_buf = static_cast<double*>(lookup_new(v->emb_flat_buf));
+            }
             if (v->emb_rows) {
                 v->emb_rows = static_cast<double**>(lookup_new(v->emb_rows));
-                for (uint32_t i = 0; i < v->length; ++i) {
-                    if (v->emb_rows[i]) v->emb_rows[i] = static_cast<double*>(lookup_new(v->emb_rows[i]));
+                if (mark_inner_remapped(v->emb_rows)) {
+                    for (uint32_t i = 0; i < v->length; ++i) {
+                        if (v->emb_rows[i]) v->emb_rows[i] = static_cast<double*>(lookup_new(v->emb_rows[i]));
+                    }
                 }
             }
             if (v->elem_tag == impulse::vm::kVecTagLaneState) {
@@ -1101,7 +1383,8 @@ struct impulse_vm_workspace {
         }
         const uint32_t depth = state.call_depth;
         for (uint32_t d = 0; d < depth && d < impulse::vm::kMaxCallDepth; ++d) {
-            for (uint32_t i = 0; i < 16u; ++i) {
+            const uint8_t vs = call_frames[d].v_stride;
+            for (uint32_t i = 0; i < vs && i < 16u; ++i) {
                 if (aliases(call_frames[d].saved_v[i])) return true;
             }
         }
@@ -1227,6 +1510,7 @@ struct impulse_vm_workspace {
     }
 
     inline uint64_t intern_scalar_str(const char* ptr, uint32_t len) noexcept {
+        if (len > 0u && ptr == nullptr) return 0ULL;
         if (!str_table_ptr || str_cap == 0u) {
             str_table_ptr = str_table;
             str_cap = impulse::vm::kMaxScalarStrings;
@@ -1371,5 +1655,16 @@ bool vm_exec_morsel_p4_op(
     uint64_t w) noexcept;
 
 const VmSnapshotView* vm_get_cached_snapshot_view(const impulse_snapshot_t* snapshot) noexcept;
+
+impulse_vm_status_t execute_impb_internal(
+    const void* impb_bytes,
+    size_t impb_len,
+    const impulse_snapshot_t* snapshot,
+    const impulse_vm_params_t* params,
+    impulse_vm_workspace_t* scratch_ws,
+    void* result_buf,
+    size_t result_cap,
+    size_t* out_result_bytes,
+    bool already_validated) noexcept;
 
 } // namespace impulse::vm

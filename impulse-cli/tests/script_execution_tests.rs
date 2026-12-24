@@ -65,9 +65,11 @@ fn test_unified_benchmark_snapshot_and_multi_script_execution() {
         run_rebac.err()
     );
 
-    // 4. Test ImpK Triangles Script against Unified Snapshot
+    // 4. Test ImpK Triangles Script against Unified Snapshot (mapped to Vertex/FOLLOWS)
     let impk_triangles = fs::read_to_string("examples/cugraph_benchmarks/triangles.impk")
-        .expect("Failed to read triangles.impk");
+        .expect("Failed to read triangles.impk")
+        .replace("EDGE", "FOLLOWS")
+        .replace("\"Node\"", "\"Vertex\"");
     let tri_asm = compiler::compile_script_to_impas_with_snapshot(
         Some(&snapshot_path),
         &impk_triangles,
@@ -92,9 +94,11 @@ fn test_unified_benchmark_snapshot_and_multi_script_execution() {
         run_tri.err()
     );
 
-    // 5. Test ImpK BFS Script against Unified Snapshot
+    // 5. Test ImpK BFS Script against Unified Snapshot (mapped to Vertex/FOLLOWS)
     let impk_bfs = fs::read_to_string("examples/cugraph_benchmarks/bfs.impk")
-        .expect("Failed to read bfs.impk");
+        .expect("Failed to read bfs.impk")
+        .replace("EDGE", "FOLLOWS")
+        .replace("\"Node\"", "\"Vertex\"");
     let bfs_asm = compiler::compile_script_to_impas_with_snapshot(
         Some(&snapshot_path),
         &impk_bfs,
@@ -116,9 +120,11 @@ fn test_unified_benchmark_snapshot_and_multi_script_execution() {
         run_bfs.err()
     );
 
-    // 6. Test ImpK PageRank Script against Unified Snapshot
+    // 6. Test ImpK PageRank Script against Unified Snapshot (mapped to Vertex/FOLLOWS)
     let impk_pr = fs::read_to_string("examples/cugraph_benchmarks/pagerank.impk")
-        .expect("Failed to read pagerank.impk");
+        .expect("Failed to read pagerank.impk")
+        .replace("EDGE", "FOLLOWS")
+        .replace("\"Node\"", "\"Vertex\"");
     let pr_asm = compiler::compile_script_to_impas_with_snapshot(
         Some(&snapshot_path),
         &impk_pr,
@@ -133,7 +139,7 @@ fn test_unified_benchmark_snapshot_and_multi_script_execution() {
     let assemble_pr = commands::assemble::run(&pr_impas_path, &pr_impb_path);
     assert!(assemble_pr.is_ok(), "Failed to assemble PageRank bytecode");
 
-    let run_pr = commands::run::run(&snapshot_path, &pr_impb_path, 0);
+    let run_pr = commands::run::run(&snapshot_path, &pr_impb_path, 0.85_f64.to_bits());
     assert!(
         run_pr.is_ok(),
         "Failed to execute PageRank query against unified snapshot: {:?}",

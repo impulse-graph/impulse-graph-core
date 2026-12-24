@@ -87,7 +87,7 @@ void serialize_vec(ByteBuf& b, const VmVector& v) {
                     b.add_u8(0u);
                 } else {
                     b.add_u8(1u);
-                    b.add_u64_le(static_cast<uint64_t>(v.i64_data[i]));
+                    b.add_u64_le(static_cast<uint64_t>(v.read_i64_at(i)));
                 }
             }
             break;
@@ -119,11 +119,12 @@ void serialize_vec(ByteBuf& b, const VmVector& v) {
         }
         case kVecTagStr: {
             for (uint32_t i = 0; i < v.length; ++i) {
-                if (v.str_data == nullptr || v.str_data[i].valid == 0) {
+                VmStrSlice s = v.read_str_at(i);
+                if (s.valid == 0) {
                     b.add_u8(0u);
                 } else {
                     b.add_u8(1u);
-                    b.add_string(v.str_data[i].ptr, v.str_data[i].len);
+                    b.add_string(s.ptr, s.len);
                 }
             }
             break;
@@ -131,13 +132,14 @@ void serialize_vec(ByteBuf& b, const VmVector& v) {
         case kVecTagEmb: {
             b.add_u32_le(v.emb_dim);
             for (uint32_t i = 0; i < v.length; ++i) {
-                if (v.emb_rows == nullptr || v.emb_rows[i] == nullptr) {
+                if (!v.is_valid_at(i)) {
                     b.add_u8(0u);
                 } else {
                     b.add_u8(1u);
                     for (uint32_t d = 0; d < v.emb_dim; ++d) {
+                        double val = v.read_emb_elem_f64(i, d);
                         uint64_t bits = 0;
-                        std::memcpy(&bits, &v.emb_rows[i][d], 8);
+                        std::memcpy(&bits, &val, 8);
                         b.add_u64_le(bits);
                     }
                 }

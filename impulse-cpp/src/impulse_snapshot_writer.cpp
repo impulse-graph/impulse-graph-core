@@ -504,10 +504,11 @@ impulse_status_t impulse_writer_finalize(impulse_writer_t* writer) {
 
     // Infer domain node counts from registered relations if not explicitly populated
     for (const auto& rel : writer->relations) {
-        if (rel.src_domain_id < writer->domains.size()) {
-            writer->domains[rel.src_domain_id].node_count = std::max(
-                writer->domains[rel.src_domain_id].node_count, rel.node_count
-            );
+        for (auto& dom : writer->domains) {
+            if (dom.domain_id == rel.src_domain_id) {
+                dom.node_count = std::max(dom.node_count, rel.node_count);
+                break;
+            }
         }
     }
 
