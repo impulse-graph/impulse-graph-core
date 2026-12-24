@@ -21,7 +21,7 @@ VM_OP_CASE(LANE_INIT_SEEDS) {
     uint32_t cnt = 0u;
     for (uint32_t lane = 0; lane < k; ++lane) {
         if (!seeds->is_valid_at(lane)) continue;
-        int64_t u_s = seeds->i64_data[lane];
+        int64_t u_s = seeds->read_i64_at(lane);
         uint64_t u = static_cast<uint64_t>(u_s);
         if (u_s < 0 || u >= dcard) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
         pairs[cnt++] = {u, 1ULL << lane};

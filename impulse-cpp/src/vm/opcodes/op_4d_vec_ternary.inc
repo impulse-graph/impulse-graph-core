@@ -28,8 +28,8 @@ VM_OP_CASE(VEC_TERNARY) {
             int64_t ts = static_cast<int64_t>(ws.read_r_raw(s3));
             for (uint32_t i = 0; i < n; ++i) {
                 if (!v_start->is_valid_at(i)) continue;
-                int64_t st = v_start->i64_data[i];
-                bool ok = (ts >= st) && (!v_end->is_valid_at(i) || ts < v_end->i64_data[i]);
+                int64_t st = v_start->read_i64_at(i);
+                bool ok = (ts >= st) && (!v_end->is_valid_at(i) || ts < v_end->read_i64_at(i));
                 uint64_t bit = 1ULL << (i & 63u);
                 out_valid[i >> 6] |= bit;
                 if (ok) out_data[i >> 6] |= bit;
@@ -73,9 +73,9 @@ VM_OP_CASE(VEC_TERNARY) {
             for (uint32_t i = 0; i < n; ++i) {
                 if (!va->is_valid_at(i)) continue;
                 if (scalar_b ? !b_sc_valid : !vb->is_valid_at(i)) continue;
-                int64_t b_val = scalar_b ? b_sc : vb->i64_data[i];
+                int64_t b_val = scalar_b ? b_sc : vb->read_i64_at(i);
                 int64_t q = 0;
-                if (p4_i128_mul_div(va->i64_data[i], b_val, d, &q)) {
+                if (p4_i128_mul_div(va->read_i64_at(i), b_val, d, &q)) {
                     out[i] = q;
                     out_valid[i >> 6] |= (1ULL << (i & 63u));
                 }

@@ -29,6 +29,7 @@ struct VmConstPoolDef {
     std::vector<uint64_t> frontier_ids;
     std::vector<int64_t> i64_vals;
     std::vector<double> f64_vals;
+    std::vector<std::string> str_vals;
     std::vector<uint64_t> valid_bits;
 };
 
@@ -199,6 +200,17 @@ public:
         return id;
     }
 
+    uint32_t add_const_pool_vec_str(const std::vector<std::string>& vals) {
+        uint32_t id = static_cast<uint32_t>(const_pool_.size());
+        VmConstPoolDef def;
+        def.id = id;
+        def.kind = 1; // Vec
+        def.elem_tag = 7; // kVecTagStr
+        def.str_vals = vals;
+        const_pool_.push_back(std::move(def));
+        return id;
+    }
+
     const std::vector<uint64_t>& words() const noexcept { return words_; }
     const std::vector<VmConstPoolDef>& const_pool() const noexcept { return const_pool_; }
 
@@ -208,6 +220,14 @@ public:
 
     void replace_words(std::vector<uint64_t> new_words) noexcept {
         words_ = std::move(new_words);
+    }
+
+    void truncate_to(size_t n) noexcept {
+        if (n < words_.size()) words_.resize(n);
+    }
+
+    void truncate_const_pool_to(size_t n) noexcept {
+        if (n < const_pool_.size()) const_pool_.resize(n);
     }
 
     /** Serializes words + const_pool into a checksummed .impb v0.11 container. */

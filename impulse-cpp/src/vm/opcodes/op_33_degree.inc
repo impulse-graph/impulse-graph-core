@@ -20,8 +20,7 @@ VM_OP_CASE(DEGREE) {
             if (!f_src->materialize_1bit(ws.arena, &ids, &n)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
             uint64_t sum = 0ULL;
             for (uint32_t i = 0; i < n; ++i) {
-                uint32_t u = ids[i];
-                if (u + 1u < rel->row_off_len) sum += (rel->csr_row_off(u + 1u) - rel->csr_row_off(u));
+                sum += rel->csr_range(ids[i]).count();
             }
             ws.write_r(dst, static_cast<uint8_t>(ScalarType::SCALAR_U64), sum);
             p1_set_scalar_flags(ws, true, sum);
@@ -37,10 +36,7 @@ VM_OP_CASE(DEGREE) {
             if (!f_tgt->materialize_1bit(ws.arena, &ids, &n)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
             uint64_t sum = 0ULL;
             for (uint32_t i = 0; i < n; ++i) {
-                uint32_t v = ids[i];
-                if (rel->csc_row_off_len > 0u && v < rel->csc_row_off_len - 1u) {
-                    sum += (rel->csc_row_off(v + 1u) - rel->csc_row_off(v));
-                }
+                sum += rel->csc_range(ids[i]).count();
             }
             ws.write_r(dst, static_cast<uint8_t>(ScalarType::SCALAR_U64), sum);
             p1_set_scalar_flags(ws, true, sum);
@@ -66,7 +62,7 @@ VM_OP_CASE(DEGREE) {
             std::memset(valid, 0, vwords * sizeof(uint64_t));
             for (uint32_t u = 0; u < n; ++u) {
                 if (!fm || fm->contains_1bit(u)) {
-                    vals[u] = (u + 1u < rel->row_off_len) ? static_cast<int64_t>(rel->csr_row_off(u + 1u) - rel->csr_row_off(u)) : 0;
+                    vals[u] = static_cast<int64_t>(rel->csr_range(u).count());
                     valid[u >> 6] |= (1ULL << (u & 63u));
                 }
             }
@@ -95,8 +91,7 @@ VM_OP_CASE(DEGREE) {
             std::memset(valid, 0, vwords * sizeof(uint64_t));
             for (uint32_t v = 0; v < n; ++v) {
                 if (!fm || fm->contains_1bit(v)) {
-                    vals[v] = (rel->csc_row_off_len > 0u && v < rel->csc_row_off_len - 1u)
-                        ? static_cast<int64_t>(rel->csc_row_off(v + 1u) - rel->csc_row_off(v)) : 0;
+                    vals[v] = static_cast<int64_t>(rel->csc_range(v).count());
                     valid[v >> 6] |= (1ULL << (v & 63u));
                 }
             }
@@ -112,8 +107,7 @@ VM_OP_CASE(DEGREE) {
             uint64_t u64 = ws.read_r_raw(s1);
             uint64_t dcard = (rel->src_dom < snap->domain_count) ? snap->domain_cards[rel->src_dom] : 0ULL;
             if (u64 >= dcard) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break; }
-            uint32_t u = static_cast<uint32_t>(u64);
-            uint64_t deg = (u + 1u < rel->row_off_len) ? static_cast<uint64_t>(rel->csr_row_off(u + 1u) - rel->csr_row_off(u)) : 0ULL;
+            uint64_t deg = static_cast<uint64_t>(rel->csr_range(u64).count());
             ws.write_r(dst, static_cast<uint8_t>(ScalarType::SCALAR_U64), deg);
             p1_set_scalar_flags(ws, true, deg);
             ws.state.pc += 1u;
@@ -125,9 +119,7 @@ VM_OP_CASE(DEGREE) {
             uint64_t v64 = ws.read_r_raw(s1);
             uint64_t dcard = (rel->tgt_dom < snap->domain_count) ? snap->domain_cards[rel->tgt_dom] : 0ULL;
             if (v64 >= dcard) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break; }
-            uint32_t v = static_cast<uint32_t>(v64);
-            uint64_t deg = (rel->csc_row_off_len > 0u && v < rel->csc_row_off_len - 1u)
-                ? static_cast<uint64_t>(rel->csc_row_off(v + 1u) - rel->csc_row_off(v)) : 0ULL;
+            uint64_t deg = static_cast<uint64_t>(rel->csc_range(v64).count());
             ws.write_r(dst, static_cast<uint8_t>(ScalarType::SCALAR_U64), deg);
             p1_set_scalar_flags(ws, true, deg);
             ws.state.pc += 1u;

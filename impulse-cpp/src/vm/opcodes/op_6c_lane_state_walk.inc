@@ -94,9 +94,11 @@ VM_OP_CASE(LANE_STATE_WALK) {
                 if (u_valid[l] != 0u) { u_active = true; break; }
             }
             if (!u_active) continue;
-            if (rel->row_off_len == 0u || u >= rel->row_off_len - 1u) continue;
-            for (uint32_t e = rel->csr_row_off(u); e < rel->csr_row_off(u + 1u); ++e) {
-                uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
+            auto er = rel->csr_range(u);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
+                uint64_t v64 = rel->csr_col_tgt(e);
+                if (v64 >= static_cast<uint64_t>(n_out)) continue;
+                uint32_t v = static_cast<uint32_t>(v64);
                 p5_relax_lane_edge(u, v, e, k, semi, mask, scalar_w, scalar_w_valid, scalar_w_val, weight_col,
                                    ls->ls_vals, ls->ls_valid, ov->ls_vals, ov->ls_valid,
                                    ov->ls_witness, ov->ls_witness_valid, n_out, hits);
@@ -110,9 +112,11 @@ VM_OP_CASE(LANE_STATE_WALK) {
                 if (v_valid[l] != 0u) { v_active = true; break; }
             }
             if (!v_active) continue;
-            if (rel->csc_row_off_len == 0u || v >= rel->csc_row_off_len - 1u) continue;
-            for (uint32_t p = rel->csc_row_off(v); p < rel->csc_row_off(v + 1u); ++p) {
-                uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
+            auto er = rel->csc_range(v);
+            for (uint32_t p = er.begin; p < er.end; ++p) {
+                uint64_t u64 = rel->csc_col_src(p);
+                if (u64 >= static_cast<uint64_t>(n_out)) continue;
+                uint32_t u = static_cast<uint32_t>(u64);
                 uint32_t e = rel->csc_edge_id(p);
                 p5_relax_lane_edge(v, u, e, k, semi, mask,
                                    scalar_w, scalar_w_valid, scalar_w_val, weight_col,

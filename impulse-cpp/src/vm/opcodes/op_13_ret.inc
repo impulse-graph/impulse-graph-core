@@ -43,6 +43,7 @@ VM_OP_CASE(RET) {
                     }
                     ws.set_f_init(i, true);
                 } else {
+                    ws.f_regs[i].reset_empty(0u, 0u);
                     ws.set_f_init(i, false);
                 }
             } else if (((saved_fvm >> i) & 1u) != 0u) {
@@ -52,6 +53,7 @@ VM_OP_CASE(RET) {
                 }
                 ws.set_f_init(i, true);
             } else {
+                ws.f_regs[i].reset_empty(0u, 0u);
                 ws.set_f_init(i, false);
             }
         }

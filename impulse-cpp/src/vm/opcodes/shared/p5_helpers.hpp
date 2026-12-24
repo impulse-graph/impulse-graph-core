@@ -153,20 +153,12 @@ IMPULSE_VM_NOINLINE inline bool p5_lane_walk_step_once(
     size_t cap = 0u;
     if (do_fwd) {
         for (uint32_t i = 0; i < cur.len; ++i) {
-            uint64_t u64 = cur.nodes[i];
-            if (rel.row_off_len > 0u && u64 < rel.row_off_len - 1u) {
-                uint32_t u = static_cast<uint32_t>(u64);
-                cap += (rel.csr_row_off(u + 1u) - rel.csr_row_off(u));
-            }
+            cap += rel.csr_range(cur.nodes[i]).count();
         }
     }
     if (do_rev) {
         for (uint32_t i = 0; i < cur.len; ++i) {
-            uint64_t v64 = cur.nodes[i];
-            if (rel.csc_row_off_len > 0u && v64 < rel.csc_row_off_len - 1u) {
-                uint32_t v = static_cast<uint32_t>(v64);
-                cap += (rel.csc_row_off(v + 1u) - rel.csc_row_off(v));
-            }
+            cap += rel.csc_range(cur.nodes[i]).count();
         }
     }
     if (cap == 0u) { out->nodes = nullptr; out->masks = nullptr; out->len = 0u; return true; }
@@ -177,34 +169,28 @@ IMPULSE_VM_NOINLINE inline bool p5_lane_walk_step_once(
 
     if (do_fwd) {
         for (uint32_t i = 0; i < cur.len; ++i) {
-            uint64_t u64 = cur.nodes[i];
             uint64_t mask = cur.masks[i];
-            if (rel.row_off_len > 0u && u64 < rel.row_off_len - 1u) {
-                uint32_t u = static_cast<uint32_t>(u64);
-                for (uint32_t e = rel.csr_row_off(u); e < rel.csr_row_off(u + 1u); ++e) {
-                    uint64_t v = rel.csr_col_tgt(e);
-                    uint64_t ev = !edge_mask ? ~0ULL
-                        : ((e < edge_mask->length && edge_mask->is_valid_at(e)) ? static_cast<uint64_t>(edge_mask->i64_data[e]) : 0ULL);
-                    uint64_t pass = mask & ev & ~excl.get(v);
-                    if (pass != 0ULL) pairs[cnt++] = {v, pass};
-                }
+            auto er = rel.csr_range(cur.nodes[i]);
+            for (uint32_t e = er.begin; e < er.end; ++e) {
+                uint64_t v = rel.csr_col_tgt(e);
+                uint64_t ev = !edge_mask ? ~0ULL
+                    : ((e < edge_mask->length && edge_mask->is_valid_at(e)) ? static_cast<uint64_t>(edge_mask->read_i64_at(e)) : 0ULL);
+                uint64_t pass = mask & ev & ~excl.get(v);
+                if (pass != 0ULL) pairs[cnt++] = {v, pass};
             }
         }
     }
     if (do_rev) {
         for (uint32_t i = 0; i < cur.len; ++i) {
-            uint64_t v64 = cur.nodes[i];
             uint64_t mask = cur.masks[i];
-            if (rel.csc_row_off_len > 0u && v64 < rel.csc_row_off_len - 1u) {
-                uint32_t v = static_cast<uint32_t>(v64);
-                for (uint32_t p = rel.csc_row_off(v); p < rel.csc_row_off(v + 1u); ++p) {
-                    uint64_t u = rel.csc_col_src(p);
-                    uint32_t e = rel.csc_edge_id(p);
-                    uint64_t ev = !edge_mask ? ~0ULL
-                        : ((e < edge_mask->length && edge_mask->is_valid_at(e)) ? static_cast<uint64_t>(edge_mask->i64_data[e]) : 0ULL);
-                    uint64_t pass = mask & ev & ~excl.get(u);
-                    if (pass != 0ULL) pairs[cnt++] = {u, pass};
-                }
+            auto er = rel.csc_range(cur.nodes[i]);
+            for (uint32_t p = er.begin; p < er.end; ++p) {
+                uint64_t u = rel.csc_col_src(p);
+                uint32_t e = rel.csc_edge_id(p);
+                uint64_t ev = !edge_mask ? ~0ULL
+                    : ((e < edge_mask->length && edge_mask->is_valid_at(e)) ? static_cast<uint64_t>(edge_mask->read_i64_at(e)) : 0ULL);
+                uint64_t pass = mask & ev & ~excl.get(u);
+                if (pass != 0ULL) pairs[cnt++] = {u, pass};
             }
         }
     }
@@ -233,6 +219,60 @@ inline double p5_sim_metric(uint8_t metric, const double* a, uint32_t a_len, con
     double dot = 0.0, na = 0.0, nb = 0.0, l2 = 0.0;
     for (uint32_t i = 0; i < d; ++i) {
         double x = a[i], y = b[i];
+        dot += x * y;
+        na  += x * x;
+        nb  += y * y;
+        double diff = x - y;
+        l2  += diff * diff;
+    }
+    switch (metric) {
+        case 0: return dot;
+        case 1: {
+            double denom = std::sqrt(na) * std::sqrt(nb);
+            return (denom == 0.0) ? std::numeric_limits<double>::quiet_NaN() : (dot / denom);
+        }
+        case 2: return -l2;
+        case 3: return l2;
+        default: return std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+inline double p5_sim_metric_emb_row(uint8_t metric, const double* q, uint32_t q_len, const VmVector& col, uint32_t u) noexcept {
+    if (col.emb_rows != nullptr) {
+        return p5_sim_metric(metric, q, q_len, col.emb_rows[u], col.emb_dim);
+    }
+    uint32_t d = (q_len < col.emb_dim) ? q_len : col.emb_dim;
+    double dot = 0.0, na = 0.0, nb = 0.0, l2 = 0.0;
+    for (uint32_t i = 0; i < d; ++i) {
+        double x = q[i];
+        double y = col.read_emb_elem_f64(u, i);
+        dot += x * y;
+        na  += x * x;
+        nb  += y * y;
+        double diff = x - y;
+        l2  += diff * diff;
+    }
+    switch (metric) {
+        case 0: return dot;
+        case 1: {
+            double denom = std::sqrt(na) * std::sqrt(nb);
+            return (denom == 0.0) ? std::numeric_limits<double>::quiet_NaN() : (dot / denom);
+        }
+        case 2: return -l2;
+        case 3: return l2;
+        default: return std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+inline double p5_sim_metric_emb_pair(uint8_t metric, const VmVector& col, uint32_t u, uint32_t v) noexcept {
+    if (col.emb_rows != nullptr) {
+        return p5_sim_metric(metric, col.emb_rows[u], col.emb_dim, col.emb_rows[v], col.emb_dim);
+    }
+    uint32_t d = col.emb_dim;
+    double dot = 0.0, na = 0.0, nb = 0.0, l2 = 0.0;
+    for (uint32_t i = 0; i < d; ++i) {
+        double x = col.read_emb_elem_f64(u, i);
+        double y = col.read_emb_elem_f64(v, i);
         dot += x * y;
         na  += x * x;
         nb  += y * y;

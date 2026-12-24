@@ -27,7 +27,7 @@ VM_OP_CASE(GATHER_NODE_ATTR) {
         if (n > 0u) std::memset(valid, 0, n);
         for (uint32_t i = 0; i < n; ++i) {
             if (!p4_lane_active(mask, i) || !idx_vec->is_valid_at(i)) continue;
-            int64_t u = idx_vec->i64_data[i];
+            int64_t u = idx_vec->read_i64_at(i);
             if (u < 0 || static_cast<uint64_t>(u) >= col->length) {
                 ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
             }

@@ -59,7 +59,7 @@ VM_OP_CASE(VEC_REDUCE) {
             VmSum128 acc{};
             for (uint32_t i = 0; i < n; ++i) {
                 if (!p4_lane_active(mask, i) || !v->is_valid_at(i)) continue;
-                acc.add(v->i64_data[i]);
+                acc.add(v->read_i64_at(i));
             }
             int64_t res = 0LL;
             bool out_valid = false;
@@ -82,7 +82,7 @@ VM_OP_CASE(VEC_REDUCE) {
             if (!p4_is_numeric_vec(v)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
             uint64_t cnt = 0ULL;
             double sum = 0.0;
-            if (!mask && v->elem_tag == kVecTagF64 && v->f64_data != nullptr) {
+            if (!mask && v->elem_tag == kVecTagF64 && v->f64_data != nullptr && v->valid_ro_bytes == nullptr) {
                 const double* data = v->f64_data;
                 const uint64_t* vbits = v->valid_bits;
                 if (!vbits) {
@@ -116,7 +116,7 @@ VM_OP_CASE(VEC_REDUCE) {
             if (!p4_is_numeric_vec(v)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
             uint64_t cnt = 0ULL;
             double l1 = 0.0;
-            if (!mask && v->elem_tag == kVecTagF64 && v->f64_data != nullptr) {
+            if (!mask && v->elem_tag == kVecTagF64 && v->f64_data != nullptr && v->valid_ro_bytes == nullptr) {
                 const double* data = v->f64_data;
                 const uint64_t* vbits = v->valid_bits;
                 for (uint32_t i = 0; i < n; ++i) {
@@ -139,7 +139,7 @@ VM_OP_CASE(VEC_REDUCE) {
             if (!p4_is_numeric_vec(v)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; VM_DISPATCH(); }
             uint64_t cnt = 0ULL;
             double l2sq = 0.0;
-            if (!mask && v->elem_tag == kVecTagF64 && v->f64_data != nullptr) {
+            if (!mask && v->elem_tag == kVecTagF64 && v->f64_data != nullptr && v->valid_ro_bytes == nullptr) {
                 const double* data = v->f64_data;
                 const uint64_t* vbits = v->valid_bits;
                 for (uint32_t i = 0; i < n; ++i) {

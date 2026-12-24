@@ -95,21 +95,18 @@ inline bool p3_fwd_step(VmArena& arena,
                         uint32_t** out_ptr, uint32_t* out_len) noexcept {
     size_t cap = 0u;
     for (uint32_t i = 0; i < src_len; ++i) {
-        uint32_t u = src[i];
-        if (u + 1u < rel.row_off_len) cap += (rel.csr_row_off(u + 1u) - rel.csr_row_off(u));
+        cap += rel.csr_range(src[i]).count();
     }
     if (cap == 0u) { *out_ptr = nullptr; *out_len = 0u; return true; }
     uint32_t* buf = arena.alloc_array<uint32_t>(cap, 8);
     if (!buf) return false;
     uint32_t cnt = 0u;
     for (uint32_t i = 0; i < src_len; ++i) {
-        uint32_t u = src[i];
-        if (u + 1u < rel.row_off_len) {
-            for (uint32_t e = rel.csr_row_off(u); e < rel.csr_row_off(u + 1u); ++e) {
-                uint32_t v = static_cast<uint32_t>(rel.csr_col_tgt(e));
-                if (!p3_sorted_contains(excl1, excl1_len, v) && !p3_sorted_contains(excl2, excl2_len, v)) {
-                    buf[cnt++] = v;
-                }
+        auto er = rel.csr_range(src[i]);
+        for (uint32_t e = er.begin; e < er.end; ++e) {
+            uint32_t v = static_cast<uint32_t>(rel.csr_col_tgt(e));
+            if (!p3_sorted_contains(excl1, excl1_len, v) && !p3_sorted_contains(excl2, excl2_len, v)) {
+                buf[cnt++] = v;
             }
         }
     }
@@ -126,23 +123,18 @@ inline bool p3_rev_step(VmArena& arena,
                         uint32_t** out_ptr, uint32_t* out_len) noexcept {
     size_t cap = 0u;
     for (uint32_t i = 0; i < tgt_len; ++i) {
-        uint32_t v = tgt[i];
-        if (rel.csc_row_off_len > 0u && v < rel.csc_row_off_len - 1u) {
-            cap += (rel.csc_row_off(v + 1u) - rel.csc_row_off(v));
-        }
+        cap += rel.csc_range(tgt[i]).count();
     }
     if (cap == 0u) { *out_ptr = nullptr; *out_len = 0u; return true; }
     uint32_t* buf = arena.alloc_array<uint32_t>(cap, 8);
     if (!buf) return false;
     uint32_t cnt = 0u;
     for (uint32_t i = 0; i < tgt_len; ++i) {
-        uint32_t v = tgt[i];
-        if (rel.csc_row_off_len > 0u && v < rel.csc_row_off_len - 1u) {
-            for (uint32_t p = rel.csc_row_off(v); p < rel.csc_row_off(v + 1u); ++p) {
-                uint32_t u = static_cast<uint32_t>(rel.csc_col_src(p));
-                if (!p3_sorted_contains(excl1, excl1_len, u) && !p3_sorted_contains(excl2, excl2_len, u)) {
-                    buf[cnt++] = u;
-                }
+        auto er = rel.csc_range(tgt[i]);
+        for (uint32_t p = er.begin; p < er.end; ++p) {
+            uint32_t u = static_cast<uint32_t>(rel.csc_col_src(p));
+            if (!p3_sorted_contains(excl1, excl1_len, u) && !p3_sorted_contains(excl2, excl2_len, u)) {
+                buf[cnt++] = u;
             }
         }
     }
@@ -201,7 +193,7 @@ inline bool p3_eval_edge_pred(const VmVector& col, uint32_t e, uint8_t cmp_op,
             default: return false;
         }
     } else if (col.elem_tag == kVecTagI64) {
-        int64_t lv = col.i64_data[e];
+        int64_t lv = col.read_i64_at(e);
         int64_t rv = static_cast<int64_t>(rhs_bits);
         switch (cmp_op) {
             case 0: return lv == rv;
@@ -213,7 +205,7 @@ inline bool p3_eval_edge_pred(const VmVector& col, uint32_t e, uint8_t cmp_op,
             default: return false;
         }
     } else if (col.elem_tag == kVecTagU64) {
-        uint64_t lv = static_cast<uint64_t>(col.i64_data[e]);
+        uint64_t lv = static_cast<uint64_t>(col.read_i64_at(e));
         uint64_t rv = rhs_bits;
         switch (cmp_op) {
             case 0: return lv == rv;
@@ -369,6 +361,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
     bool    need_vu64_accum[8]{};
     bool    need_vi64_accum[8]{};
     bool    need_rcnt_accum[8]{};
+    bool    has_vf64_minmax[8]{};
     for (int d = 0; d < 8; ++d) {
         committed_f_dom[d]  = -1;
         committed_ml_dom[d] = -1;
@@ -410,6 +403,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 case 3:
                 case 4:
                     committed_vf64[c_dst] = true;
+                    has_vf64_minmax[c_dst] = true;
                     if (!c_accum) { need_vf64_accum[c_dst] = false; need_vf64_zero[c_dst] = false; }
                     break;
                 case 5:
@@ -437,7 +431,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
         if (committed_f_dom[d] >= 0) {
             uint16_t dom = static_cast<uint16_t>(committed_f_dom[d]);
             uint64_t dcard = (dom < view.domain_count) ? view.domain_cards[dom] : 0ULL;
-            if (dcard > 0ULL && dcard <= (1ULL << 22)) {
+            if (dcard > 0ULL && dcard <= (1ULL << 30)) {
                 size_t bw = (static_cast<size_t>(dcard) + 63u) >> 6;
                 uint64_t* bits = ws.arena.alloc_array<uint64_t>(bw, 64);
                 if (bits) {
@@ -468,7 +462,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
         if (committed_ml_dom[d] >= 0) {
             uint16_t dom = static_cast<uint16_t>(committed_ml_dom[d]);
             uint64_t dcard = (dom < view.domain_count) ? view.domain_cards[dom] : 0ULL;
-            if (dcard > 0ULL && dcard <= (1ULL << 22)) {
+            if (dcard > 0ULL && dcard <= (1ULL << 30)) {
                 uint64_t* dense = ws.arena.alloc_array<uint64_t>(static_cast<size_t>(dcard), 64);
                 if (dense) {
                     std::memset(dense, 0, static_cast<size_t>(dcard) * sizeof(uint64_t));
@@ -505,20 +499,20 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 if (need_vf64_accum[d]) {
                     acc_vf64_valid[d] = ws.arena.alloc_array<uint8_t>(vd->length, 8);
                     if (!acc_vf64_valid[d]) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; return; }
-                    if (vd->f64_data != nullptr) {
+                    if (vd->f64_data != nullptr && !vd->f64_nan_as_null) {
                         std::memcpy(acc_vf64[d], vd->f64_data, static_cast<size_t>(vd->length) * sizeof(double));
                     } else {
                         for (uint32_t i = 0; i < vd->length; ++i) acc_vf64[d][i] = vd->read_f64_at(i);
                     }
                     for (uint32_t i = 0; i < vd->length; ++i) acc_vf64_valid[d][i] = vd->is_valid_at(i) ? 1u : 0u;
-                } else if (need_vf64_zero[d]) {
+                } else if (need_vf64_zero[d] && !has_vf64_minmax[d]) {
                     std::memset(acc_vf64[d], 0, static_cast<size_t>(vd->length) * sizeof(double));
-                    acc_vf64_valid[d] = nullptr; // Lazy: all valid until a NaN occurs
+                    acc_vf64_valid[d] = nullptr; // All valid; IEEE NaN sticky and canonicalized at commit
                 } else {
                     acc_vf64_valid[d] = ws.arena.alloc_array<uint8_t>(vd->length, 8);
                     if (!acc_vf64_valid[d]) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; return; }
                     std::memset(acc_vf64[d], 0, static_cast<size_t>(vd->length) * sizeof(double));
-                    std::memset(acc_vf64_valid[d], 0, vd->length);
+                    std::memset(acc_vf64_valid[d], need_vf64_zero[d] ? 1 : 0, vd->length);
                 }
             }
         }
@@ -530,7 +524,11 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 acc_vu64_valid[d] = ws.arena.alloc_array<uint8_t>(vd->length, 8);
                 if (!acc_vu64[d] || !acc_vu64_valid[d]) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; return; }
                 if (need_vu64_accum[d]) {
-                    std::memcpy(acc_vu64[d], vd->i64_data, static_cast<size_t>(vd->length) * sizeof(int64_t));
+                    if (vd->i64_data != nullptr) {
+                        std::memcpy(acc_vu64[d], vd->i64_data, static_cast<size_t>(vd->length) * sizeof(int64_t));
+                    } else {
+                        for (uint32_t i = 0; i < vd->length; ++i) acc_vu64[d][i] = vd->read_i64_at(i);
+                    }
                     for (uint32_t i = 0; i < vd->length; ++i) acc_vu64_valid[d][i] = vd->is_valid_at(i) ? 1u : 0u;
                 } else {
                     std::memset(acc_vu64[d], 0, static_cast<size_t>(vd->length) * sizeof(int64_t));
@@ -546,7 +544,11 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 acc_vi64_valid[d] = ws.arena.alloc_array<uint8_t>(vd->length, 8);
                 if (!acc_vi64[d] || !acc_vi64_valid[d]) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; return; }
                 if (need_vi64_accum[d]) {
-                    std::memcpy(acc_vi64[d], vd->i64_data, static_cast<size_t>(vd->length) * sizeof(int64_t));
+                    if (vd->i64_data != nullptr) {
+                        std::memcpy(acc_vi64[d], vd->i64_data, static_cast<size_t>(vd->length) * sizeof(int64_t));
+                    } else {
+                        for (uint32_t i = 0; i < vd->length; ++i) acc_vi64[d][i] = vd->read_i64_at(i);
+                    }
                     for (uint32_t i = 0; i < vd->length; ++i) acc_vi64_valid[d][i] = vd->is_valid_at(i) ? 1u : 0u;
                 } else {
                     std::memset(acc_vi64[d], 0, static_cast<size_t>(vd->length) * sizeof(int64_t));
@@ -609,19 +611,28 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         if (csr_src_idx >= s_len) goto stream_chunk_ready;
                         if (walk_stream->multi_lane) {
                             csr_cur_lm = walk_stream->ml_masks[csr_src_idx];
-                            csr_cur_u = static_cast<uint32_t>(walk_stream->ml_nodes[csr_src_idx]);
+                            uint64_t u64 = walk_stream->ml_nodes[csr_src_idx];
                             ++csr_src_idx;
-                            if (csr_cur_lm == 0ULL) continue;
+                            if (csr_cur_lm == 0ULL) {
+                                csr_edge_idx = 0u;
+                                csr_edge_end = 0u;
+                                continue;
+                            }
+                            auto er = rel.csr_range(u64);
+                            if (er.empty()) {
+                                csr_edge_idx = 0u;
+                                csr_edge_end = 0u;
+                                continue;
+                            }
+                            csr_cur_u = static_cast<uint32_t>(u64);
+                            csr_edge_idx = er.begin;
+                            csr_edge_end = er.end;
                         } else {
                             csr_cur_u = walk_stream->src_ids[csr_src_idx++];
                             csr_cur_lm = 1ULL;
-                        }
-                        if (csr_cur_u + 1u < rel.row_off_len) {
-                            csr_edge_idx = rel.csr_row_off(csr_cur_u);
-                            csr_edge_end = rel.csr_row_off(csr_cur_u + 1u);
-                        } else {
-                            csr_edge_idx = 0u;
-                            csr_edge_end = 0u;
+                            auto er = rel.csr_range(csr_cur_u);
+                            csr_edge_idx = er.begin;
+                            csr_edge_end = er.end;
                         }
                     }
                     if (!hoisted_bufs) {
@@ -646,19 +657,28 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         if (csr_src_idx >= s_len) goto stream_chunk_ready;
                         if (walk_stream->multi_lane) {
                             csr_cur_lm = walk_stream->ml_masks[csr_src_idx];
-                            csr_cur_u = static_cast<uint32_t>(walk_stream->ml_nodes[csr_src_idx]);
+                            uint64_t u64 = walk_stream->ml_nodes[csr_src_idx];
                             ++csr_src_idx;
-                            if (csr_cur_lm == 0ULL) continue;
+                            if (csr_cur_lm == 0ULL) {
+                                csr_edge_idx = 0u;
+                                csr_edge_end = 0u;
+                                continue;
+                            }
+                            auto er = rel.csc_range(u64);
+                            if (er.empty()) {
+                                csr_edge_idx = 0u;
+                                csr_edge_end = 0u;
+                                continue;
+                            }
+                            csr_cur_u = static_cast<uint32_t>(u64);
+                            csr_edge_idx = er.begin;
+                            csr_edge_end = er.end;
                         } else {
                             csr_cur_u = walk_stream->src_ids[csr_src_idx++];
                             csr_cur_lm = 1ULL;
-                        }
-                        if (rel.csc_row_off_len > 0u && csr_cur_u < rel.csc_row_off_len - 1u) {
-                            csr_edge_idx = rel.csc_row_off(csr_cur_u);
-                            csr_edge_end = rel.csc_row_off(csr_cur_u + 1u);
-                        } else {
-                            csr_edge_idx = 0u;
-                            csr_edge_end = 0u;
+                            auto er = rel.csc_range(csr_cur_u);
+                            csr_edge_idx = er.begin;
+                            csr_edge_end = er.end;
                         }
                     }
                     if (!hoisted_bufs) {
@@ -726,6 +746,11 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
         if (ws.gas_remaining > 0ULL) --ws.gas_remaining;
 
         const size_t chunk_mark = ws.arena.pos;
+
+        // Clear morsel-private scratch registers F9..F15 and V12..V15 at each chunk boundary
+        // so rewound arena pointers from a prior chunk cannot dangle into the next chunk.
+        for (uint8_t k = 9u; k < 16u; ++k) ws.set_f_init(k, false);
+        for (uint8_t k = 12u; k < 16u; ++k) ws.v_regs[k] = nullptr;
 
         ws.f_regs[8].reset_empty(0xFFFFu, len);
         ws.f_regs[8].nodes = mf0_ids;
@@ -849,6 +874,13 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         if (!ws.v_regs[s1]) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
                         ws.v_regs[dst] = ws.v_regs[s1];
                         ws.state.pc += 1u;
+                    } else if (subop == 4u) { // CLEAR_F
+                        ws.f_regs[dst].reset_empty(0u, 0u);
+                        ws.set_f_init(dst, false);
+                        ws.state.pc += 1u;
+                    } else if (subop == 5u) { // CLEAR_V
+                        ws.v_regs[dst] = nullptr;
+                        ws.state.pc += 1u;
                     } else {
                         ws.status = IMPULSE_VM_ERR_INVALID_OPCODE;
                     }
@@ -903,6 +935,10 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 }
                 case Opcode::OP_GATHER_NODE_ATTR:
                 case Opcode::OP_GATHER_EDGE_ATTR: {
+                    if (subop != 0u) {
+                        vm_exec_morsel_p4_op(ws, &view, bw);
+                        break;
+                    }
                     const VmVector* idx_vec = ws.v_regs[s1];
                     if (!idx_vec || idx_vec->elem_tag != kVecTagU64) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
                     if (idx_vec->length < len) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break; }
@@ -914,8 +950,14 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         col = p3_find_edge_attr(view.relations[imm_lo], imm_hi);
                     }
                     if (!col) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break; }
+                    if (col->elem_tag == kVecTagEmb) {
+                        vm_exec_morsel_p4_op(ws, &view, bw);
+                        break;
+                    }
                     // Fast path: unmasked, all-valid u64 index vector (M0/M1/M2) into f64 column
-                    if (!use_sparse_mask && col->elem_tag == kVecTagF64 && col->f64_data != nullptr && idx_vec->valid_bits == nullptr) {
+                    if (!use_sparse_mask && col->elem_tag == kVecTagF64 && col->f64_data != nullptr && !col->f64_nan_as_null &&
+                        col->valid_ro_bytes == nullptr && idx_vec->i64_data != nullptr &&
+                        idx_vec->valid_bits == nullptr && idx_vec->valid_ro_bytes == nullptr) {
                         size_t vwords = (static_cast<size_t>(len) + 63u) >> 6;
                         if (vwords == 0u) vwords = 1u;
                         uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
@@ -970,7 +1012,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                     bool oob = false;
                     for_each_lane([&](uint32_t i) {
                         if (!oob && idx_vec->is_valid_at(i)) {
-                            uint64_t id = static_cast<uint64_t>(idx_vec->i64_data[i]);
+                            uint64_t id = static_cast<uint64_t>(idx_vec->read_i64_at(i));
                             if (id >= col->length) oob = true;
                         }
                     });
@@ -990,7 +1032,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         if (!ov->f64_data) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
                         for_each_lane([&](uint32_t i) {
                             if (!idx_vec->is_valid_at(i)) return;
-                            uint32_t id = static_cast<uint32_t>(idx_vec->i64_data[i]);
+                            uint32_t id = static_cast<uint32_t>(idx_vec->read_i64_at(i));
                             if (col->is_valid_at(id)) {
                                 ov->f64_data[i] = col->read_f64_at(id);
                                 vbits[i >> 6] |= (1ULL << (i & 63u));
@@ -1001,9 +1043,9 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         if (!ov->i64_data) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
                         for_each_lane([&](uint32_t i) {
                             if (!idx_vec->is_valid_at(i)) return;
-                            uint32_t id = static_cast<uint32_t>(idx_vec->i64_data[i]);
+                            uint32_t id = static_cast<uint32_t>(idx_vec->read_i64_at(i));
                             if (col->is_valid_at(id)) {
-                                ov->i64_data[i] = col->i64_data[id];
+                                ov->i64_data[i] = col->read_i64_at(id);
                                 vbits[i >> 6] |= (1ULL << (i & 63u));
                             }
                         });
@@ -1013,10 +1055,23 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         std::memset(ov->str_data, 0, static_cast<size_t>(len) * sizeof(VmStrSlice));
                         for_each_lane([&](uint32_t i) {
                             if (!idx_vec->is_valid_at(i)) return;
-                            uint32_t id = static_cast<uint32_t>(idx_vec->i64_data[i]);
+                            uint32_t id = static_cast<uint32_t>(idx_vec->read_i64_at(i));
                             if (col->is_valid_at(id)) {
-                                ov->str_data[i] = col->str_data[id];
+                                ov->str_data[i] = col->read_str_at(id);
                                 vbits[i >> 6] |= (1ULL << (i & 63u));
+                            }
+                        });
+                    } else if (col->elem_tag == kVecTagBool3vl) {
+                        ov->bool_data_bits = ws.arena.alloc_array<uint64_t>(vwords, 8);
+                        if (!ov->bool_data_bits) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
+                        std::memset(ov->bool_data_bits, 0, vwords * sizeof(uint64_t));
+                        for_each_lane([&](uint32_t i) {
+                            if (!idx_vec->is_valid_at(i)) return;
+                            uint32_t id = static_cast<uint32_t>(idx_vec->read_i64_at(i));
+                            if (col->is_valid_at(id)) {
+                                uint64_t bit = 1ULL << (i & 63u);
+                                vbits[i >> 6] |= bit;
+                                if (col->bool_data_at(id)) ov->bool_data_bits[i >> 6] |= bit;
                             }
                         });
                     } else {
@@ -1028,75 +1083,29 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                     break;
                 }
                 case Opcode::OP_COALESCE: {
-                    const VmVector* lhs = ws.v_regs[s1];
-                    if (!lhs) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
-                    size_t vwords = (static_cast<size_t>(len) + 63u) >> 6;
-                    if (vwords == 0u) vwords = 1u;
-                    uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
-                    auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
-                    if (!vbits || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
-                    std::memset(vbits, 0, vwords * sizeof(uint64_t));
-                    new (ov) VmVector();
-                    ov->elem_tag = lhs->elem_tag;
-                    ov->length = len;
-                    ov->valid_bits = vbits;
-                    const VmVector* rv = scalar ? nullptr : ws.v_regs[s2];
-                    if (lhs->elem_tag == kVecTagF64) {
-                        ov->f64_data = ws.arena.alloc_array<double>(len, 8);
-                        if (!ov->f64_data) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
-                        double r_sc = scalar && ws.is_r_valid(s2) ? p1_bits_to_f64(ws.read_r_raw(s2)) : std::numeric_limits<double>::quiet_NaN();
-                        bool r_sc_ok = scalar && ws.is_r_valid(s2) && !std::isnan(r_sc);
-                        for_each_lane([&](uint32_t i) {
-                            if (i < lhs->length && lhs->is_valid_at(i)) {
-                                ov->f64_data[i] = lhs->read_f64_at(i);
-                                vbits[i >> 6] |= (1ULL << (i & 63u));
-                            } else if (scalar) {
-                                if (r_sc_ok) { ov->f64_data[i] = r_sc; vbits[i >> 6] |= (1ULL << (i & 63u)); }
-                            } else if (rv && rv->elem_tag == kVecTagF64 && i < rv->length && rv->is_valid_at(i)) {
-                                ov->f64_data[i] = rv->read_f64_at(i);
-                                vbits[i >> 6] |= (1ULL << (i & 63u));
-                            }
-                        });
-                        ws.v_regs[dst] = ov;
-                        ws.state.pc += 1u;
-                    } else if (lhs->elem_tag == kVecTagI64 || lhs->elem_tag == kVecTagU64) {
-                        ov->i64_data = ws.arena.alloc_array<int64_t>(len, 8);
-                        if (!ov->i64_data) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
-                        for_each_lane([&](uint32_t i) {
-                            if (i < lhs->length && lhs->is_valid_at(i)) {
-                                ov->i64_data[i] = lhs->i64_data[i];
-                                vbits[i >> 6] |= (1ULL << (i & 63u));
-                            } else if (scalar) {
-                                if (ws.is_r_valid(s2)) { ov->i64_data[i] = static_cast<int64_t>(ws.read_r_raw(s2)); vbits[i >> 6] |= (1ULL << (i & 63u)); }
-                            } else if (rv && rv->elem_tag == lhs->elem_tag && i < rv->length && rv->is_valid_at(i)) {
-                                ov->i64_data[i] = rv->i64_data[i];
-                                vbits[i >> 6] |= (1ULL << (i & 63u));
-                            }
-                        });
-                        ws.v_regs[dst] = ov;
-                        ws.state.pc += 1u;
-                    } else {
-                        ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH;
-                    }
+                    vm_exec_morsel_p4_op(ws, &view, bw);
                     break;
                 }
                 case Opcode::OP_VEC_MATH_ARITH: {
                     const VmVector* lhs = ws.v_regs[s1];
-                    if (!lhs || lhs->elem_tag != kVecTagF64) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
+                    if (!p2_is_numeric_vec(lhs)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
+                    const bool is_binary = (subop <= 7u);
+                    const VmVector* rv = (is_binary && !scalar) ? ws.v_regs[s2] : nullptr;
+                    if (is_binary && !scalar && !p2_is_numeric_vec(rv)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
                     size_t vwords = (static_cast<size_t>(len) + 63u) >> 6;
                     if (vwords == 0u) vwords = 1u;
                     uint64_t* vbits = ws.arena.alloc_array<uint64_t>(vwords, 8);
                     double* out = ws.arena.alloc_array<double>(len, 8);
                     auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
                     if (!vbits || !out || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
-                    const VmVector* rv = scalar ? nullptr : ws.v_regs[s2];
-                    double r_sc = scalar && ws.is_r_valid(s2) ? p1_bits_to_f64(ws.read_r_raw(s2)) : std::numeric_limits<double>::quiet_NaN();
-                    bool r_sc_ok = scalar && ws.is_r_valid(s2) && !std::isnan(r_sc);
-                    if (!use_sparse_mask && lhs->length >= len &&
+                    const bool r_sc_v = is_binary && scalar && ws.is_r_valid(s2);
+                    double r_sc = r_sc_v ? p1_bits_to_f64(ws.read_r_raw(s2)) : std::numeric_limits<double>::quiet_NaN();
+                    bool r_sc_ok = (r_sc_v && !std::isnan(r_sc));
+                    if (!use_sparse_mask && lhs->elem_tag == kVecTagF64 && lhs->length >= len &&
                         (subop <= 3u || subop == 8u || subop == 9u || subop == 10u) &&
-                        lhs->f64_data != nullptr &&
-                        (subop >= 8u || scalar || (rv && rv->elem_tag == kVecTagF64 && rv->f64_data != nullptr && rv->length >= len))) {
-                        if (subop >= 8u) {
+                        lhs->f64_data != nullptr && !lhs->f64_nan_as_null && lhs->valid_ro_bytes == nullptr &&
+                        (!is_binary || scalar || (rv && rv->elem_tag == kVecTagF64 && rv->f64_data != nullptr && !rv->f64_nan_as_null && rv->valid_ro_bytes == nullptr && rv->length >= len))) {
+                        if (!is_binary) {
                             simd::f64_arith_unary_valid(subop, lhs->f64_data, lhs->valid_bits, out, vbits, len);
                         } else if (scalar) {
                             if (r_sc_ok) {
@@ -1111,21 +1120,48 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         std::memset(vbits, 0, vwords * sizeof(uint64_t));
                         for_each_lane([&](uint32_t i) {
                             if (i >= lhs->length || !lhs->is_valid_at(i)) return;
-                            double x = lhs->read_f64_at(i);
+                            double x = p2_read_numeric_as_f64(*lhs, i);
+                            if (std::isnan(x)) return;
                             double r = std::numeric_limits<double>::quiet_NaN();
-                            if (subop == 8u) r = -x;
-                            else if (subop == 9u) r = std::fabs(x);
-                            else if (subop == 10u) { if (x < 0.0) return; r = std::sqrt(x); }
-                            else {
-                                bool has_y = scalar ? r_sc_ok : (rv && rv->elem_tag == kVecTagF64 && i < rv->length && rv->is_valid_at(i));
+                            if (!is_binary) {
+                                switch (subop) {
+                                    case 8u:  r = -x; break;
+                                    case 9u:  r = std::fabs(x); break;
+                                    case 10u: r = (x < 0.0) ? std::numeric_limits<double>::quiet_NaN() : std::sqrt(x); break;
+                                    case 11u: r = (x <= 0.0) ? std::numeric_limits<double>::quiet_NaN() : (1.0 / std::sqrt(x)); break;
+                                    case 12u: r = std::floor(x); break;
+                                    case 13u: r = std::ceil(x); break;
+                                    case 14u: r = (x >= 0.0) ? std::floor(x) : std::ceil(x); break;
+                                    case 15u: {
+                                        if (!std::isfinite(x) || x == 0.0) {
+                                            r = x;
+                                        } else if (x > 0.0) {
+                                            double fl = std::floor(x);
+                                            r = (x - fl >= 0.5) ? (fl + 1.0) : fl;
+                                        } else {
+                                            double cl = std::ceil(x);
+                                            r = (cl - x >= 0.5) ? (cl - 1.0) : cl;
+                                        }
+                                        break;
+                                    }
+                                    default: break;
+                                }
+                            } else {
+                                bool has_y = scalar ? r_sc_ok : (rv && i < rv->length && rv->is_valid_at(i));
                                 if (!has_y) return;
-                                double y = scalar ? r_sc : rv->read_f64_at(i);
-                                if (subop == 0u) r = x + y;
-                                else if (subop == 1u) r = x - y;
-                                else if (subop == 2u) r = x * y;
-                                else if (subop == 3u) r = (y == 0.0) ? std::numeric_limits<double>::quiet_NaN() : (x / y);
-                                else if (subop == 6u) r = p1_ieee_min_f64(x, y);
-                                else if (subop == 7u) r = p1_ieee_max_f64(x, y);
+                                double y = scalar ? r_sc : p2_read_numeric_as_f64(*rv, i);
+                                if (std::isnan(y)) return;
+                                switch (subop) {
+                                    case 0u: r = x + y; break;
+                                    case 1u: r = x - y; break;
+                                    case 2u: r = x * y; break;
+                                    case 3u: r = (y == 0.0) ? std::numeric_limits<double>::quiet_NaN() : (x / y); break;
+                                    case 4u: r = (y == 0.0) ? std::numeric_limits<double>::quiet_NaN() : std::fmod(x, y); break;
+                                    case 5u: r = p1_ieee_min_f64(x, y); break;
+                                    case 6u: r = p1_ieee_max_f64(x, y); break;
+                                    case 7u: r = std::copysign(x, y); break;
+                                    default: break;
+                                }
                             }
                             if (!std::isnan(r)) {
                                 out[i] = r;
@@ -1141,10 +1177,14 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 }
                 case Opcode::OP_VEC_CMP: {
                     const VmVector* lhs = ws.v_regs[s1];
+                    if (subop >= 6u) {
+                        vm_exec_morsel_p4_op(ws, &view, bw);
+                        break;
+                    }
                     if (lhs && (lhs->elem_tag == kVecTagI64 || lhs->elem_tag == kVecTagU64)) {
                         const VmVector* rv = scalar ? nullptr : ws.v_regs[s2];
-                        if (!use_sparse_mask && subop <= 5u && lhs->length >= len &&
-                            (scalar || (rv && (rv->elem_tag == kVecTagI64 || rv->elem_tag == kVecTagU64) && rv->length >= len))) {
+                        if (!use_sparse_mask && subop <= 5u && lhs->length >= len && lhs->i64_data != nullptr && lhs->valid_ro_bytes == nullptr &&
+                            (scalar || (rv && (rv->elem_tag == kVecTagI64 || rv->elem_tag == kVecTagU64) && rv->i64_data != nullptr && rv->valid_ro_bytes == nullptr && rv->length >= len))) {
                             size_t vwords = (static_cast<size_t>(len) + 63u) >> 6;
                             if (vwords == 0u) vwords = 1u;
                             uint64_t* valid = ws.arena.alloc_array<uint64_t>(vwords, 8);
@@ -1168,17 +1208,18 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         break;
                     }
                     if (!lhs || lhs->elem_tag != kVecTagF64) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
+                    const VmVector* rv = scalar ? nullptr : ws.v_regs[s2];
+                    if (!scalar && !p2_is_numeric_vec(rv)) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
                     size_t vwords = (static_cast<size_t>(len) + 63u) >> 6;
                     if (vwords == 0u) vwords = 1u;
                     uint64_t* valid = ws.arena.alloc_array<uint64_t>(vwords, 8);
                     uint64_t* data  = ws.arena.alloc_array<uint64_t>(vwords, 8);
                     auto* ov = static_cast<VmVector*>(ws.arena.alloc(sizeof(VmVector), alignof(VmVector)));
                     if (!valid || !data || !ov) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
-                    const VmVector* rv = scalar ? nullptr : ws.v_regs[s2];
                     bool r_sc_ok = scalar && ws.is_r_valid(s2);
                     double r_sc = r_sc_ok ? p1_bits_to_f64(ws.read_r_raw(s2)) : std::numeric_limits<double>::quiet_NaN();
-                    if (!use_sparse_mask && subop <= 5u && lhs->length >= len &&
-                        (scalar || (rv && rv->elem_tag == kVecTagF64 && rv->length >= len))) {
+                    if (!use_sparse_mask && subop <= 5u && lhs->length >= len && lhs->f64_data != nullptr && !lhs->f64_nan_as_null && lhs->valid_ro_bytes == nullptr &&
+                        (scalar || (rv && rv->elem_tag == kVecTagF64 && rv->f64_data != nullptr && !rv->f64_nan_as_null && rv->valid_ro_bytes == nullptr && rv->length >= len))) {
                         simd::f64_cmp_words(subop, lhs->f64_data, rv ? rv->f64_data : nullptr,
                                             scalar, r_sc, r_sc_ok,
                                             lhs->valid_bits, rv ? rv->valid_bits : nullptr,
@@ -1188,10 +1229,10 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         std::memset(data, 0, vwords * sizeof(uint64_t));
                         for_each_lane([&](uint32_t i) {
                             if (i >= lhs->length || !lhs->is_valid_at(i)) return;
-                            bool has_y = scalar ? r_sc_ok : (rv && rv->elem_tag == kVecTagF64 && i < rv->length && rv->is_valid_at(i));
+                            bool has_y = scalar ? r_sc_ok : (rv && i < rv->length && rv->is_valid_at(i));
                             if (!has_y) return;
                             double x = lhs->read_f64_at(i);
-                            double y = scalar ? r_sc : rv->f64_data[i];
+                            double y = scalar ? r_sc : p2_read_numeric_as_f64(*rv, i);
                             if (std::isnan(x) || std::isnan(y)) return;
                             bool res = false;
                             if (subop == 0u) res = (x == y);
@@ -1212,14 +1253,25 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                     break;
                 }
                 case Opcode::OP_SET_CONVERT: {
-                    if (subop != 2u) { ws.status = IMPULSE_VM_ERR_INVALID_OPCODE; break; }
+                    if (subop != 2u) {
+                        vm_exec_morsel_p4_op(ws, &view, bw);
+                        break;
+                    }
                     const VmVector* bv = ws.v_regs[s1];
                     if (!bv || bv->elem_tag != kVecTagBool3vl) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
-                    uint32_t* tmp = (bv->length > 0u) ? ws.arena.alloc_array<uint32_t>(bv->length, 8) : nullptr;
-                    if (bv->length > 0u && !tmp) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
-                    uint32_t cnt = (bv->length > 0u)
-                        ? simd::b2f_extract_words(bv->valid_bits, bv->bool_data_bits, bv->length, tmp)
-                        : 0u;
+                    const uint32_t lim = (bv->length < len) ? bv->length : len;
+                    uint32_t* tmp = (lim > 0u) ? ws.arena.alloc_array<uint32_t>(lim, 8) : nullptr;
+                    if (lim > 0u && !tmp) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
+                    uint32_t cnt = 0u;
+                    if (lim > 0u) {
+                        if (bv->bool_data_bits != nullptr && bv->valid_ro_bytes == nullptr) {
+                            cnt = simd::b2f_extract_words(bv->valid_bits, bv->bool_data_bits, lim, tmp);
+                        } else {
+                            for (uint32_t i = 0; i < lim; ++i) {
+                                if (bv->is_valid_at(i) && bv->bool_data_at(i)) tmp[cnt++] = i;
+                            }
+                        }
+                    }
                     if (!ws.f_regs[dst].init_from_sorted_ids(ws.arena, 0xFFFFu, len, tmp, cnt, kGeomP0, true)) {
                         ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break;
                     }
@@ -1235,13 +1287,16 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                     if (cmask && !cmask->materialize_1bit(ws.arena, &cm_ids, &cm_len)) {
                         ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break;
                     }
+                    const bool full_dense_mask = (!masked && cm_len == len &&
+                        (len == 0u || (cm_ids != nullptr && cm_ids[len - 1u] == len - 1u)));
                     switch (subop) {
                         case 0: { // .yield_frontier
                             const VmVector* ids = ws.v_regs[s1];
                             if (!ids || ids->elem_tag != kVecTagU64) { ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH; break; }
                             uint64_t* __restrict fbits = acc_f_bits[dst];
                             uint32_t fcap = acc_f_bit_cap[dst];
-                            if (!masked && fbits && ids->valid_bits == nullptr && ids->length >= len) {
+                            if (full_dense_mask && fbits && ids->i64_data != nullptr &&
+                                ids->valid_bits == nullptr && ids->valid_ro_bytes == nullptr && ids->length >= len) {
                                 const int64_t* __restrict id_arr = ids->i64_data;
                                 for (uint32_t i = 0; i < len; ++i) {
                                     uint32_t id = static_cast<uint32_t>(id_arr[i]);
@@ -1260,7 +1315,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                                 for (uint32_t k = 0; k < cm_len; ++k) {
                                     uint32_t i = cm_ids[k];
                                     if (i < ids->length && ids->is_valid_at(i)) {
-                                        uint32_t id = static_cast<uint32_t>(ids->i64_data[i]);
+                                        uint32_t id = static_cast<uint32_t>(ids->read_i64_at(i));
                                         if (fbits && id < fcap) {
                                             uint64_t bit = 1ULL << (id & 63u);
                                             uint32_t wi = id >> 6;
@@ -1288,12 +1343,14 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                             uint64_t r_val = r_ok ? ws.read_r_raw(s2) : 0ULL;
                             uint64_t* __restrict dense = acc_ml_dense[dst];
                             const uint32_t dcap = acc_ml_dense_cap[dst];
-                            if (dense && !scalar && !masked &&
-                                ids->valid_bits == nullptr && lms->valid_bits == nullptr &&
-                                ids->length >= cm_len && lms->length >= cm_len) {
+                            if (full_dense_mask && dense && !scalar &&
+                                ids->i64_data != nullptr && lms->i64_data != nullptr &&
+                                ids->valid_bits == nullptr && ids->valid_ro_bytes == nullptr &&
+                                lms->valid_bits == nullptr && lms->valid_ro_bytes == nullptr &&
+                                ids->length >= len && lms->length >= len) {
                                 const int64_t* __restrict id_arr = ids->i64_data;
                                 const int64_t* __restrict lm_arr = lms->i64_data;
-                                for (uint32_t i = 0; i < cm_len; ++i) {
+                                for (uint32_t i = 0; i < len; ++i) {
                                     uint64_t lm = static_cast<uint64_t>(lm_arr[i]);
                                     if (lm != 0ULL) {
                                         uint64_t tgt = static_cast<uint64_t>(id_arr[i]);
@@ -1313,9 +1370,9 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                                     if (i >= ids->length || !ids->is_valid_at(i)) continue;
                                     bool has_lm = scalar ? r_ok : (i < lms->length && lms->is_valid_at(i));
                                     if (!has_lm) continue;
-                                    uint64_t lm = scalar ? r_val : static_cast<uint64_t>(lms->i64_data[i]);
+                                    uint64_t lm = scalar ? r_val : static_cast<uint64_t>(lms->read_i64_at(i));
                                     if (lm != 0ULL) {
-                                        uint64_t tgt = static_cast<uint64_t>(ids->i64_data[i]);
+                                        uint64_t tgt = static_cast<uint64_t>(ids->read_i64_at(i));
                                         if (dense && tgt < dcap) {
                                             dense[tgt] |= lm;
                                         } else {
@@ -1340,15 +1397,18 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                             double r_val = r_ok ? p1_bits_to_f64(ws.read_r_raw(s2)) : std::numeric_limits<double>::quiet_NaN();
                             // Fast path: non-accum scatter_add with all-valid dense sink (1 L2 write per edge!)
                             if (subop == 2u && !scalar && acc_vf64_valid[dst] == nullptr &&
-                                vals && vals->elem_tag == kVecTagF64 &&
-                                ids->valid_bits == nullptr && ids->length >= len && vals->length >= len) {
+                                vals && vals->elem_tag == kVecTagF64 && vals->f64_data != nullptr && vals->valid_ro_bytes == nullptr &&
+                                ids->i64_data != nullptr && ids->valid_bits == nullptr && ids->valid_ro_bytes == nullptr &&
+                                ids->length >= len && vals->length >= len) {
                                 double* __restrict dst_arr = acc_vf64[dst];
                                 const uint32_t dst_len = acc_vf64_len[dst];
                                 const int64_t* __restrict id_arr = ids->i64_data;
                                 const double* __restrict val_arr = vals->f64_data;
                                 const uint64_t* val_bits = vals->valid_bits;
+                                const uint32_t min_len = (ids->length < vals->length) ? ids->length : vals->length;
                                 for (uint32_t k = 0; k < cm_len; ++k) {
                                     uint32_t i = cm_ids[k];
+                                    if (IMPULSE_VM_UNLIKELY(i >= min_len)) continue;
                                     if (val_bits && (((val_bits[i >> 6] >> (i & 63u)) & 1ULL) == 0ULL)) continue;
                                     double v = val_arr[i];
                                     if (IMPULSE_VM_UNLIKELY(!(v == v))) continue;
@@ -1362,29 +1422,27 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                                 if (ws.status == IMPULSE_VM_OK) ws.state.pc += 1u;
                                 break;
                             }
-                            if (acc_vf64_valid[dst] == nullptr && acc_vf64_len[dst] > 0u) {
-                                can_rewind_chunks = false;
-                                acc_vf64_valid[dst] = ws.arena.alloc_array<uint8_t>(acc_vf64_len[dst], 8);
-                                if (!acc_vf64_valid[dst]) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
-                                std::memset(acc_vf64_valid[dst], 1, acc_vf64_len[dst]);
-                            }
                             for (uint32_t k = 0; k < cm_len; ++k) {
                                 uint32_t i = cm_ids[k];
                                 if (i >= ids->length || !ids->is_valid_at(i)) continue;
                                 bool has_v = scalar ? (r_ok && !std::isnan(r_val))
                                                     : (vals && vals->elem_tag == kVecTagF64 && i < vals->length && vals->is_valid_at(i));
                                 if (!has_v) continue;
-                                double v = scalar ? r_val : vals->f64_data[i];
+                                double v = scalar ? r_val : vals->read_f64_at(i);
                                 if (std::isnan(v)) continue;
-                                uint64_t tgt64 = static_cast<uint64_t>(ids->i64_data[i]);
+                                uint64_t tgt64 = static_cast<uint64_t>(ids->read_i64_at(i));
                                 if (tgt64 >= acc_vf64_len[dst]) {
                                     ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break;
                                 }
                                 uint32_t ti = static_cast<uint32_t>(tgt64);
                                 if (subop == 2u) {
-                                    double prev = acc_vf64_valid[dst][ti] ? acc_vf64[dst][ti] : 0.0;
-                                    acc_vf64[dst][ti] = prev + v;
-                                    acc_vf64_valid[dst][ti] = 1u;
+                                    if (acc_vf64_valid[dst] == nullptr) {
+                                        acc_vf64[dst][ti] += v;
+                                    } else {
+                                        double prev = acc_vf64_valid[dst][ti] ? acc_vf64[dst][ti] : 0.0;
+                                        acc_vf64[dst][ti] = prev + v;
+                                        acc_vf64_valid[dst][ti] = 1u;
+                                    }
                                 } else if (subop == 3u) {
                                     acc_vf64[dst][ti] = acc_vf64_valid[dst][ti] ? p1_ieee_min_f64(acc_vf64[dst][ti], v) : v;
                                     acc_vf64_valid[dst][ti] = 1u;
@@ -1408,8 +1466,8 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                                 bool has_v = scalar ? ws.is_r_valid(s2)
                                                     : (vals && (vals->elem_tag == kVecTagU64 || vals->elem_tag == kVecTagI64) && i < vals->length && vals->is_valid_at(i));
                                 if (!has_v) continue;
-                                uint64_t v = scalar ? ws.read_r_raw(s2) : static_cast<uint64_t>(vals->i64_data[i]);
-                                uint64_t tgt64 = static_cast<uint64_t>(ids->i64_data[i]);
+                                uint64_t v = scalar ? ws.read_r_raw(s2) : static_cast<uint64_t>(vals->read_i64_at(i));
+                                uint64_t tgt64 = static_cast<uint64_t>(ids->read_i64_at(i));
                                 if (tgt64 >= acc_vu64_len[dst]) {
                                     ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break;
                                 }
@@ -1444,8 +1502,8 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                                 if (i >= ids->length || !ids->is_valid_at(i)) continue;
                                 bool has_v = scalar ? r_ok : (i < vals->length && vals->is_valid_at(i));
                                 if (!has_v) continue;
-                                int64_t v = scalar ? r_val : vals->i64_data[i];
-                                int64_t tgt_s = ids->i64_data[i];
+                                int64_t v = scalar ? r_val : vals->read_i64_at(i);
+                                int64_t tgt_s = ids->read_i64_at(i);
                                 if (tgt_s < 0 || static_cast<uint64_t>(tgt_s) >= acc_vi64_len[dst]) {
                                     ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; break;
                                 }
@@ -1475,7 +1533,9 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 case Opcode::OP_VEC_INT_BITWISE:
                 case Opcode::OP_VEC_TERNARY:
                 case Opcode::OP_VEC_BLEND:
+                case Opcode::OP_VEC_POINT:
                 case Opcode::OP_VEC_DECIMAL_ALU:
+                case Opcode::OP_VECTOR_RERANK:
                     vm_exec_morsel_p4_op(ws, &view, bw);
                     break;
                 default:
@@ -1495,6 +1555,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
 
     // Clean up morsel-private registers 8..15
     for (uint8_t k = 8u; k < 16u; ++k) {
+        ws.f_regs[k].reset_empty(0u, 0u);
         ws.set_f_init(k, false);
         ws.v_regs[k] = nullptr;
     }

@@ -25,11 +25,8 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
         }
         size_t cap = 0u;
         for (uint32_t i = 0; i < src_len; ++i) {
-            uint32_t u = src_ids[i];
-            if (u + 1u < rel->row_off_len) {
-                uint32_t deg = rel->csr_row_off(u + 1u) - rel->csr_row_off(u);
-                cap += (deg <= k) ? deg : k;
-            }
+            uint32_t deg = rel->csr_range(src_ids[i]).count();
+            cap += (deg <= k) ? deg : k;
         }
         uint32_t* out_buf = (cap > 0u) ? ws.arena.alloc_array<uint32_t>(cap, 8) : nullptr;
         if (cap > 0u && !out_buf) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
@@ -45,9 +42,9 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
         uint32_t cnt = 0u;
         for (uint32_t i = 0; i < src_len; ++i) {
             uint32_t u = src_ids[i];
-            if (rel->row_off_len == 0u || u >= rel->row_off_len - 1u) continue;
-            uint32_t lo = rel->csr_row_off(u), hi = rel->csr_row_off(u + 1u);
-            uint32_t deg = hi - lo;
+            auto r = rel->csr_range(u);
+            if (r.empty()) continue;
+            uint32_t lo = r.begin, hi = r.end, deg = r.count();
             if (deg <= k) {
                 for (uint32_t e = lo; e < hi; ++e) out_buf[cnt++] = static_cast<uint32_t>(rel->csr_col_tgt(e));
             } else {
@@ -114,13 +111,11 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
         uint64_t dcard = (rel->src_dom < snap->domain_count) ? snap->domain_cards[rel->src_dom] : 0ULL;
         for (uint32_t i = 0; i < n; ++i) {
             if (!seeds->is_valid_at(i)) continue;
-            int64_t u_s = seeds->i64_data[i];
+            int64_t u_s = seeds->read_i64_at(i);
             uint64_t u64 = static_cast<uint64_t>(u_s);
             if (u_s < 0 || u64 >= dcard) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-            uint32_t u = static_cast<uint32_t>(u64);
-            uint32_t lo = (rel->row_off_len > 0u && u < rel->row_off_len - 1u) ? rel->csr_row_off(u) : 0u;
-            uint32_t hi = (rel->row_off_len > 0u && u < rel->row_off_len - 1u) ? rel->csr_row_off(u + 1u) : 0u;
-            uint32_t deg = hi - lo;
+            auto r = rel->csr_range(u64);
+            uint32_t lo = r.begin, deg = r.count();
             if (deg > 0u) {
                 for (uint32_t j = 0; j < k; ++j) {
                     uint64_t r = p3_splitmix_sample(seed, u64, static_cast<uint64_t>(j));
@@ -158,13 +153,11 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
         uint64_t dcard = (rel->src_dom < snap->domain_count) ? snap->domain_cards[rel->src_dom] : 0ULL;
         for (uint32_t i = 0; i < n; ++i) {
             if (!walkers->is_valid_at(i)) continue;
-            int64_t u_s = walkers->i64_data[i];
+            int64_t u_s = walkers->read_i64_at(i);
             uint64_t u64 = static_cast<uint64_t>(u_s);
             if (u_s < 0 || u64 >= dcard) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-            uint32_t u = static_cast<uint32_t>(u64);
-            uint32_t lo = (rel->row_off_len > 0u && u < rel->row_off_len - 1u) ? rel->csr_row_off(u) : 0u;
-            uint32_t hi = (rel->row_off_len > 0u && u < rel->row_off_len - 1u) ? rel->csr_row_off(u + 1u) : 0u;
-            uint32_t deg = hi - lo;
+            auto r = rel->csr_range(u64);
+            uint32_t lo = r.begin, deg = r.count();
             if (deg == 0u) {
                 if (stay) {
                     out[i] = u_s;

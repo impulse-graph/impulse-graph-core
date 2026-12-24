@@ -286,6 +286,14 @@ IMPULSE_API uint32_t impulse_vm_get_output_count(
     const impulse_vm_workspace_t* ws
 );
 
+/**
+ * 7b2. Return peak scratch bytes consumed from the workspace scratch buffer
+ *      (header + arena high-water mark) during the most recent execution.
+ */
+IMPULSE_API size_t impulse_vm_workspace_peak_bytes(
+    const impulse_vm_workspace_t* ws
+);
+
 IMPULSE_API int impulse_vm_get_output(
     const impulse_vm_workspace_t* ws,
     uint32_t index,

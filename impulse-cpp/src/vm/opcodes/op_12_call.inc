@@ -35,7 +35,9 @@ VM_OP_CASE(CALL) {
             frame.saved_f[i].reset_empty(0u, 0u);
         }
     }
+    for (uint8_t i = fs; i < 16u; ++i) frame.saved_f[i].reset_empty(0u, 0u);
     for (uint8_t i = 0; i < vs; ++i) frame.saved_v[i] = ws.v_regs[i];
+    for (uint8_t i = vs; i < 16u; ++i) frame.saved_v[i] = nullptr;
 
     if (rs > 0u) {
         for (uint8_t i = 0; i < 16u; ++i) {
@@ -59,9 +61,11 @@ VM_OP_CASE(CALL) {
                     }
                     ws.set_f_init(i, true);
                 } else {
+                    ws.f_regs[i].reset_empty(0u, 0u);
                     ws.set_f_init(i, false);
                 }
             } else {
+                ws.f_regs[i].reset_empty(0u, 0u);
                 ws.set_f_init(i, false);
             }
         }

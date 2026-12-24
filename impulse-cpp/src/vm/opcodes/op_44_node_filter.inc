@@ -72,16 +72,16 @@ VM_OP_CASE(NODE_FILTER) {
                 }
             } else if (col->elem_tag == kVecTagI64 || col->elem_tag == kVecTagU64) {
                 bool is_u = (col->elem_tag == kVecTagU64);
-                int64_t x = col->i64_data[u];
+                int64_t x = col->read_i64_at(u);
                 bool lo_ok = scalar_rhs ? ws.is_r_valid(s2)
                                         : (v_s2 && (v_s2->elem_tag == kVecTagI64 || v_s2->elem_tag == kVecTagU64) && u < v_s2->length && v_s2->is_valid_at(u));
                 if (lo_ok) {
-                    int64_t lo = scalar_rhs ? static_cast<int64_t>(ws.read_r_raw(s2)) : v_s2->i64_data[u];
+                    int64_t lo = scalar_rhs ? static_cast<int64_t>(ws.read_r_raw(s2)) : v_s2->read_i64_at(u);
                     if (subop == 6u) {
                         bool hi_ok = scalar_rhs ? ws.is_r_valid(s3)
                                                 : (v_s3 && (v_s3->elem_tag == kVecTagI64 || v_s3->elem_tag == kVecTagU64) && u < v_s3->length && v_s3->is_valid_at(u));
                         if (hi_ok) {
-                            int64_t hi = scalar_rhs ? static_cast<int64_t>(ws.read_r_raw(s3)) : v_s3->i64_data[u];
+                            int64_t hi = scalar_rhs ? static_cast<int64_t>(ws.read_r_raw(s3)) : v_s3->read_i64_at(u);
                             if (is_u) {
                                 uint64_t xu = static_cast<uint64_t>(x), lou = static_cast<uint64_t>(lo), hiu = static_cast<uint64_t>(hi);
                                 keep = (xu >= lou && xu <= hiu);
@@ -97,6 +97,73 @@ VM_OP_CASE(NODE_FILTER) {
                         } else {
                             cmp = (x < lo) ? -1 : (x > lo ? 1 : 0);
                         }
+                        keep = p4_eval_cmp_op(subop, cmp);
+                    }
+                }
+            } else if (col->elem_tag == kVecTagStr && col->has_str_backing()) {
+                VmStrSlice x = col->read_str_at(u);
+                bool lo_ok = false;
+                VmStrSlice lo{};
+                if (scalar_rhs) {
+                    if (ws.is_r_valid(s2)) {
+                        lo = ws.resolve_scalar_str(ws.read_r_raw(s2));
+                        lo_ok = (lo.valid != 0u);
+                    }
+                } else if (v_s2 && v_s2->elem_tag == kVecTagStr && v_s2->has_str_backing() && u < v_s2->length && v_s2->is_valid_at(u)) {
+                    lo = v_s2->read_str_at(u);
+                    lo_ok = (lo.valid != 0u);
+                }
+                if (lo_ok && x.valid != 0u) {
+                    if (subop == 6u) {
+                        bool hi_ok = false;
+                        VmStrSlice hi{};
+                        if (scalar_rhs) {
+                            if (ws.is_r_valid(s3)) {
+                                hi = ws.resolve_scalar_str(ws.read_r_raw(s3));
+                                hi_ok = (hi.valid != 0u);
+                            }
+                        } else if (v_s3 && v_s3->elem_tag == kVecTagStr && v_s3->has_str_backing() && u < v_s3->length && v_s3->is_valid_at(u)) {
+                            hi = v_s3->read_str_at(u);
+                            hi_ok = (hi.valid != 0u);
+                        }
+                        if (hi_ok) {
+                            keep = (p4_str_cmp(x, lo) >= 0 && p4_str_cmp(x, hi) <= 0);
+                        }
+                    } else {
+                        keep = p4_eval_cmp_op(subop, p4_str_cmp(x, lo));
+                    }
+                }
+            } else if (col->elem_tag == kVecTagBool3vl && col->has_bool_backing()) {
+                bool x = col->bool_data_at(u);
+                bool lo_ok = false;
+                bool lo = false;
+                if (scalar_rhs) {
+                    if (ws.is_r_valid(s2)) {
+                        lo = (ws.read_r_raw(s2) != 0ULL);
+                        lo_ok = true;
+                    }
+                } else if (v_s2 && v_s2->elem_tag == kVecTagBool3vl && v_s2->has_bool_backing() && u < v_s2->length && v_s2->is_valid_at(u)) {
+                    lo = v_s2->bool_data_at(u);
+                    lo_ok = true;
+                }
+                if (lo_ok) {
+                    if (subop == 6u) {
+                        bool hi_ok = false;
+                        bool hi = false;
+                        if (scalar_rhs) {
+                            if (ws.is_r_valid(s3)) {
+                                hi = (ws.read_r_raw(s3) != 0ULL);
+                                hi_ok = true;
+                            }
+                        } else if (v_s3 && v_s3->elem_tag == kVecTagBool3vl && v_s3->has_bool_backing() && u < v_s3->length && v_s3->is_valid_at(u)) {
+                            hi = v_s3->bool_data_at(u);
+                            hi_ok = true;
+                        }
+                        if (hi_ok) {
+                            keep = ((!lo || x) && (!x || hi));
+                        }
+                    } else {
+                        int cmp = (x == lo) ? 0 : (x ? 1 : -1);
                         keep = p4_eval_cmp_op(subop, cmp);
                     }
                 }

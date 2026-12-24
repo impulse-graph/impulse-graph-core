@@ -40,7 +40,7 @@ VM_OP_CASE(VEC_INT_BITWISE) {
 
     for (uint32_t i = 0; i < n; ++i) {
         if (!p4_lane_active(mask, i) || !va->is_valid_at(i)) continue;
-        uint64_t a = static_cast<uint64_t>(va->i64_data[i]);
+        uint64_t a = static_cast<uint64_t>(va->read_i64_at(i));
         uint64_t res = 0ULL;
         if (is_unary) {
             switch (subop) {
@@ -53,7 +53,7 @@ VM_OP_CASE(VEC_INT_BITWISE) {
             }
         } else {
             if (scalar_rhs ? !s_valid : !vb->is_valid_at(i)) continue;
-            uint64_t b = scalar_rhs ? s_val : static_cast<uint64_t>(vb->i64_data[i]);
+            uint64_t b = scalar_rhs ? s_val : static_cast<uint64_t>(vb->read_i64_at(i));
             unsigned sh = static_cast<unsigned>(b & 63ULL);
             switch (subop) {
                 case 0: res = a & b; break;

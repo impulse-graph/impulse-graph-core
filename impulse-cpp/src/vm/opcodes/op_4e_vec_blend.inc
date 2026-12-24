@@ -75,12 +75,12 @@ VM_OP_CASE(VEC_BLEND) {
                 if (t_is_r) {
                     if (st_valid) { out[i] = st_val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
                 } else if (vt->is_valid_at(i)) {
-                    out[i] = vt->i64_data[i]; out_valid[i >> 6] |= (1ULL << (i & 63u));
+                    out[i] = vt->read_i64_at(i); out_valid[i >> 6] |= (1ULL << (i & 63u));
                 }
             } else if (f_is_r) {
                 if (sf_valid) { out[i] = sf_val; out_valid[i >> 6] |= (1ULL << (i & 63u)); }
             } else if (vf->is_valid_at(i)) {
-                out[i] = vf->i64_data[i]; out_valid[i >> 6] |= (1ULL << (i & 63u));
+                out[i] = vf->read_i64_at(i); out_valid[i >> 6] |= (1ULL << (i & 63u));
             }
         }
         new (ov) VmVector();
