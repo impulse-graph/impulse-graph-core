@@ -16,6 +16,7 @@
 #undef OP_GATHER_EDGE_ATTR
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
