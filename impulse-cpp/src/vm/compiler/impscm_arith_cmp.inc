@@ -958,20 +958,31 @@
                     const TypedVal& dyn = lhs.has_const_str ? rhs : lhs;
                     PinGuard spg(pinned_r_mask, pinned_f_mask, pinned_v_mask);
                     pin_r(dyn);
-                    uint32_t cp_id = b.add_const_pool_vec_str({lit});
-                    uint8_t v_lit = alloc_v();
-                    b.emit(Opcode::OP_LOAD_CONST_POOL, subop::kLOAD_CONST_POOL_VEC, 0, v_lit, 0, 0, 0, cp_id);
+                    auto& cb = const_builder();
+                    auto alloc_hoisted_v = [&]() -> uint8_t {
+                        if (!morsel) return alloc_v();
+                        const uint32_t busy = live_v_mask() | pinned_v_mask;
+                        for (uint8_t cand = 0u; cand < 8u; ++cand) {
+                            if ((busy & (1u << cand)) == 0u) return cand;
+                        }
+                        throw std::runtime_error(
+                            "REGISTER_EXHAUSTION: no free V0..V7 register to hoist scalar string comparison for edge-stream morsel");
+                    };
+                    uint32_t cp_id = cb.add_const_pool_vec_str({lit});
+                    uint8_t v_lit = alloc_hoisted_v();
+                    cb.emit(Opcode::OP_LOAD_CONST_POOL, subop::kLOAD_CONST_POOL_VEC, 0, v_lit, 0, 0, 0, cp_id);
                     pinned_v_mask |= (1u << v_lit);
-                    uint8_t v_bool = alloc_v();
+                    uint8_t v_bool = alloc_hoisted_v();
                     uint8_t sp_sub = (cmp_op == DecimalCmpOp::EQ)
                         ? subop::kVEC_STR_PRED_EQ : subop::kVEC_STR_PRED_NE;
-                    b.emit(Opcode::OP_VEC_STR_PRED, sp_sub, FLAG_SCALAR_RHS, v_bool, v_lit, dyn.reg, 0, 0);
+                    cb.emit(Opcode::OP_VEC_STR_PRED, sp_sub, FLAG_SCALAR_RHS, v_bool, v_lit, dyn.reg, 0, 0);
                     pinned_v_mask |= (1u << v_bool);
                     uint8_t r_zero = alloc_r();
                     emit_const_i64(r_zero, 0LL);
                     pinned_r_mask |= (1u << r_zero);
                     uint8_t dst = alloc_r();
-                    b.emit(Opcode::OP_VEC_POINT, subop::kVEC_POINT_VEC_GET, 0, dst, v_bool, r_zero, 0, 0);
+                    cb.emit(Opcode::OP_VEC_POINT, subop::kVEC_POINT_VEC_GET, 0, dst, v_bool, r_zero, 0, 0);
+                    note_hoisted_r(dst);
                     return TypedVal::scalar(ValBank::ScalarBool, dst);
                 }
                 throw std::runtime_error("TYPE_MISMATCH: comparing two runtime scalar strings is not supported in v0.11 ISA");

@@ -680,15 +680,42 @@ struct VmRelView {
         inline bool empty() const noexcept { return end <= begin; }
     };
 
+    inline uint64_t csr_row_off64(uint32_t u) const noexcept {
+        if (csr_row_off_raw) {
+            if (edge_idx_width == 8u) {
+                uint64_t v = 0;
+                std::memcpy(&v, csr_row_off_raw + static_cast<size_t>(u) * 8u, 8u);
+                return v;
+            }
+            uint32_t v = 0;
+            std::memcpy(&v, csr_row_off_raw + static_cast<size_t>(u) * 4u, 4u);
+            return static_cast<uint64_t>(v);
+        }
+        return static_cast<uint64_t>(row_offsets[u]);
+    }
+
+    inline uint64_t csc_row_off64(uint32_t v) const noexcept {
+        if (edge_idx_width == 8u) {
+            uint64_t x = 0;
+            std::memcpy(&x, csc_row_off_raw + static_cast<size_t>(v) * 8u, 8u);
+            return x;
+        }
+        uint32_t x = 0;
+        std::memcpy(&x, csc_row_off_raw + static_cast<size_t>(v) * 4u, 4u);
+        return static_cast<uint64_t>(x);
+    }
+
     inline EdgeRange csr_range(uint64_t u) const noexcept {
         if ((!csr_row_off_raw && !row_offsets) || row_off_len == 0u ||
             u >= static_cast<uint64_t>(row_off_len - 1u)) {
             return EdgeRange{0u, 0u};
         }
         const uint32_t u32 = static_cast<uint32_t>(u);
-        const uint32_t lo = csr_row_off(u32);
-        const uint32_t hi = csr_row_off(u32 + 1u);
-        return (hi >= lo) ? EdgeRange{lo, hi} : EdgeRange{0u, 0u};
+        const uint64_t lo = csr_row_off64(u32);
+        const uint64_t hi = csr_row_off64(u32 + 1u);
+        return (hi >= lo && hi <= static_cast<uint64_t>(col_tgt_len))
+            ? EdgeRange{static_cast<uint32_t>(lo), static_cast<uint32_t>(hi)}
+            : EdgeRange{0u, 0u};
     }
 
     inline EdgeRange csc_range(uint64_t v) const noexcept {
@@ -697,9 +724,11 @@ struct VmRelView {
             return EdgeRange{0u, 0u};
         }
         const uint32_t v32 = static_cast<uint32_t>(v);
-        const uint32_t lo = csc_row_off(v32);
-        const uint32_t hi = csc_row_off(v32 + 1u);
-        return (hi >= lo) ? EdgeRange{lo, hi} : EdgeRange{0u, 0u};
+        const uint64_t lo = csc_row_off64(v32);
+        const uint64_t hi = csc_row_off64(v32 + 1u);
+        return (hi >= lo && hi <= static_cast<uint64_t>(col_tgt_len))
+            ? EdgeRange{static_cast<uint32_t>(lo), static_cast<uint32_t>(hi)}
+            : EdgeRange{0u, 0u};
     }
 
     inline uint32_t csr_row_off(uint32_t u) const noexcept {
