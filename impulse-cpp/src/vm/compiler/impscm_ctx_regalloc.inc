@@ -183,7 +183,7 @@
                        tv.lazy_param_id, tv.lazy_param_tag);
             tv.reg = vreg;
             tv.is_lazy_param = false;
-            if (for_morsel || __builtin_popcount(pinned_v_mask & 0xFFFFu) < 12) {
+            if (for_morsel || std::popcount(static_cast<uint32_t>(pinned_v_mask & 0xFFFFu)) < 12) {
                 pin_v(tv);
             }
         }
