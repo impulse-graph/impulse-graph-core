@@ -2490,11 +2490,11 @@ impulse_status_t impulse_snapshot_resolve_key(
     uint32_t* out_node_id
 ) {
     if (!snapshot || !key_bytes || !out_node_id) return IMPULSE_ERR_INVALID_ARGUMENT;
-    const auto* dom_ptr = snapshot->find_domain_entry(domain_id);
-    if (!dom_ptr) return IMPULSE_ERR_INVALID_ARGUMENT;
+    const size_t dom_idx = snapshot->find_domain_index(domain_id);
+    if (dom_idx >= snapshot->domains.size()) return IMPULSE_ERR_INVALID_ARGUMENT;
 
     try {
-    const auto& dom = *dom_ptr;
+    const auto& dom = snapshot->domains[dom_idx];
     const uint8_t* raw = static_cast<const uint8_t*>(snapshot->mmap_ptr);
 
     for (const auto& idx : snapshot->indexes) {
@@ -2517,9 +2517,9 @@ impulse_status_t impulse_snapshot_resolve_key(
                 if (count >= dom.node_count) {
                     const uint32_t* perm = reinterpret_cast<const uint32_t*>(index_data);
                     uint8_t base_type = 0;
-                    if (domain_id < snapshot->domain_attributes.size() &&
-                        dom.key_attr_index < snapshot->domain_attributes[domain_id].size()) {
-                        base_type = snapshot->domain_attributes[domain_id][dom.key_attr_index].type_code & 0x7F;
+                    if (dom_idx < snapshot->domain_attributes.size() &&
+                        dom.key_attr_index < snapshot->domain_attributes[dom_idx].size()) {
+                        base_type = snapshot->domain_attributes[dom_idx][dom.key_attr_index].type_code & 0x7F;
                     }
                     auto cmp_keys = [&](const void* a, size_t alen, const void* b, size_t blen) -> int {
                         if ((base_type == 0x01 || base_type == 0x02) && alen == 1 && blen == 1) {

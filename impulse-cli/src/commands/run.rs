@@ -28,6 +28,7 @@ use std::ptr;
 
 #[derive(Debug, Clone, Default)]
 pub struct RunVerifyOptions {
+    pub input_f64: Option<f64>,
     pub verify: bool,
     pub never_corrupt: bool,
     pub opt_disable_mask: u64,
@@ -165,8 +166,8 @@ pub fn run_with_options(
             return Err(format!("impulse_workspace_init failed: {}", wrc).into());
         }
 
-        // Infer seed domain from first WALK/SPMV instruction's relation src_domain_id (fallback 0)
-        // and inspect OP_LOAD_PARAM(0x06) for param_id=0 to bind scalar vs frontier accurately.
+        // Infer seed domain from first WALK/SPMV instruction's relation domain (fallback 0)
+        // and inspect OP_LOAD_PARAM(0x07) for param_id=0 to bind scalar vs frontier accurately.
         let mut seed_domain: u16 = 0;
         let mut param0_scalar_kind: Option<u32> = None;
         {
@@ -174,12 +175,15 @@ pub fn run_with_options(
             let word_count =
                 u32::from_le_bytes(prog_bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
             let code_end = (32 + word_count * 8).min(prog_bytes.len());
+            let chunks = prog_bytes[32..code_end].as_chunks::<8>().0;
             let mut found_walk = false;
-            for &chunk in prog_bytes[32..code_end].as_chunks::<8>().0 {
-                let w = u64::from_le_bytes(chunk);
+            let mut idx = 0usize;
+            while idx < chunks.len() {
+                let w = u64::from_le_bytes(chunks[idx]);
                 let op = (w & 0xFF) as u8;
+                let subop = ((w >> 8) & 0x0F) as u8;
+                let flags = ((w >> 12) & 0x0F) as u8;
                 if op == 0x07 && param0_scalar_kind.is_none() {
-                    let subop = ((w >> 8) & 0x0F) as u8;
                     let param_id = ((w >> 32) & 0xFFFF) as u16;
                     let expected_hi = ((w >> 48) & 0xFFFF) as u16;
                     if param_id == 0 && subop == 0 {
@@ -196,14 +200,27 @@ pub fn run_with_options(
                 if !found_walk
                     && (op == 0x30 || op == 0x31 || op == 0x34 || op == 0x35 || op == 0x3B)
                 {
+                    let is_rev = match op {
+                        0x30 => matches!(subop, 1 | 5 | 6 | 9),
+                        0x31 => subop >= 8,
+                        0x34 => matches!(subop, 1 | 3 | 10 | 12),
+                        0x35 => matches!(subop, 1 | 3),
+                        _ => false,
+                    };
                     let rel_id = ((w >> 32) & 0xFFFF) as usize;
                     if let Some(ref reader) = reader_opt {
                         if let Some(rel) = reader.relations().get(rel_id) {
-                            seed_domain = rel.src_domain_id;
+                            seed_domain = if is_rev {
+                                rel.tgt_domain_id
+                            } else {
+                                rel.src_domain_id
+                            };
                         }
                     }
                     found_walk = true;
                 }
+                // Skip trailing 64-bit payload word on FLAG_EXTENDED (0x08) instructions.
+                idx += if (flags & 0x08) != 0 { 2 } else { 1 };
             }
         }
 
@@ -266,13 +283,18 @@ pub fn run_with_options(
 
         if !param0_overridden {
             if let Some(scalar_kind) = param0_scalar_kind {
+                let scalar_bits = if scalar_kind == IMPULSE_VM_PARAM_SCALAR_F64 {
+                    opts.input_f64.unwrap_or(seed as f64).to_bits()
+                } else {
+                    seed
+                };
                 bindings.push(impulse_vm_param_binding_t {
                     param_id: 0,
                     kind: scalar_kind,
                     domain_id: seed_domain,
                     reserved: 0,
                     count: 0,
-                    scalar_bits: seed,
+                    scalar_bits,
                     data_ptr: ptr::null(),
                     valid_bits: ptr::null(),
                 });

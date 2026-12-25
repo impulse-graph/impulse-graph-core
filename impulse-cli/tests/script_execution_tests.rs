@@ -139,7 +139,15 @@ fn test_unified_benchmark_snapshot_and_multi_script_execution() {
     let assemble_pr = commands::assemble::run(&pr_impas_path, &pr_impb_path);
     assert!(assemble_pr.is_ok(), "Failed to assemble PageRank bytecode");
 
-    let run_pr = commands::run::run(&snapshot_path, &pr_impb_path, 0.85_f64.to_bits());
+    let run_pr = commands::run::run_with_options(
+        &snapshot_path,
+        &pr_impb_path,
+        0,
+        &commands::run::RunVerifyOptions {
+            input_f64: Some(0.85),
+            ..Default::default()
+        },
+    );
     assert!(
         run_pr.is_ok(),
         "Failed to execute PageRank query against unified snapshot: {:?}",

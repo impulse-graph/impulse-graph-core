@@ -105,7 +105,8 @@ VM_OP_CASE(NODE_FILTER) {
                 bool lo_ok = false;
                 VmStrSlice lo{};
                 if (scalar_rhs) {
-                    if (ws.is_r_valid(s2)) {
+                    if (ws.is_r_valid(s2) &&
+                        ws.read_r_type(s2) == static_cast<uint8_t>(ScalarType::SCALAR_STR_HANDLE)) {
                         lo = ws.resolve_scalar_str(ws.read_r_raw(s2));
                         lo_ok = (lo.valid != 0u);
                     }
@@ -118,7 +119,8 @@ VM_OP_CASE(NODE_FILTER) {
                         bool hi_ok = false;
                         VmStrSlice hi{};
                         if (scalar_rhs) {
-                            if (ws.is_r_valid(s3)) {
+                            if (ws.is_r_valid(s3) &&
+                                ws.read_r_type(s3) == static_cast<uint8_t>(ScalarType::SCALAR_STR_HANDLE)) {
                                 hi = ws.resolve_scalar_str(ws.read_r_raw(s3));
                                 hi_ok = (hi.valid != 0u);
                             }

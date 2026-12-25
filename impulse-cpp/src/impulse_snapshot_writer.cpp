@@ -1032,13 +1032,21 @@ static impulse_status_t populate_writer_from_snapshot(
         }
     }
 
+    auto find_writer_domain_idx = [&](uint16_t dom_id) -> size_t {
+        for (size_t di = 0; di < writer->domains.size(); ++di) {
+            if (writer->domains[di].domain_id == dom_id) return di;
+        }
+        return SIZE_MAX;
+    };
+
     auto can_expand_domain = [&](uint16_t dom_id, uint64_t required_nodes, size_t mutating_rel_idx) -> bool {
-        if (dom_id >= writer->domains.size()) return true;
-        if (required_nodes <= writer->domains[dom_id].node_count) return true;
-        if (dom_id < writer->domain_attributes.size() && !writer->domain_attributes[dom_id].empty()) {
+        const size_t di = find_writer_domain_idx(dom_id);
+        if (di == SIZE_MAX) return writer->domains.empty();
+        if (required_nodes <= writer->domains[di].node_count) return true;
+        if (di < writer->domain_attributes.size() && !writer->domain_attributes[di].empty()) {
             return false;
         }
-        const uint8_t dw = writer->domains[dom_id].dense_id_width;
+        const uint8_t dw = writer->domains[di].dense_id_width;
         if ((dw == 2 && required_nodes > 0x10000ULL) || (dw == 4 && required_nodes > 0x100000000ULL)) {
             return false;
         }
@@ -1115,10 +1123,11 @@ static impulse_status_t populate_writer_from_snapshot(
             edges_mutated = true;
             const bool is_edge64 = (rel.edge_index_width == 8 || rel.edge_index_width == 64);
             uint8_t eff_tgt_w = rel.node_id_width ? rel.node_id_width : 4;
-            if (base_snapshot->header.version >= 11 &&
-                rel.tgt_domain_id < base_snapshot->domains.size() &&
-                base_snapshot->domains[rel.tgt_domain_id].dense_id_width != 0) {
-                eff_tgt_w = base_snapshot->domains[rel.tgt_domain_id].dense_id_width;
+            if (base_snapshot->header.version >= 11) {
+                const auto* tgt_dom = base_snapshot->find_domain_entry(rel.tgt_domain_id);
+                if (tgt_dom && tgt_dom->dense_id_width != 0) {
+                    eff_tgt_w = tgt_dom->dense_id_width;
+                }
             }
             const bool is_node16 = (eff_tgt_w == 2 || eff_tgt_w == 16);
             const bool is_node64 = (eff_tgt_w == 8 || eff_tgt_w == 64);
@@ -1146,10 +1155,11 @@ static impulse_status_t populate_writer_from_snapshot(
             };
 
             uint8_t eff_src_w = rel.node_id_width ? rel.node_id_width : 4;
-            if (base_snapshot->header.version >= 11 &&
-                rel.src_domain_id < base_snapshot->domains.size() &&
-                base_snapshot->domains[rel.src_domain_id].dense_id_width != 0) {
-                eff_src_w = base_snapshot->domains[rel.src_domain_id].dense_id_width;
+            if (base_snapshot->header.version >= 11) {
+                const auto* src_dom = base_snapshot->find_domain_entry(rel.src_domain_id);
+                if (src_dom && src_dom->dense_id_width != 0) {
+                    eff_src_w = src_dom->dense_id_width;
+                }
             }
             const bool is_src16 = (eff_src_w == 2 || eff_src_w == 16);
             const bool is_src64 = (eff_src_w == 8 || eff_src_w == 64);
@@ -1236,11 +1246,12 @@ static impulse_status_t populate_writer_from_snapshot(
                     return IMPULSE_ERR_INVALID_ARGUMENT;
                 }
                 if (max_tgt_seen == UINT64_MAX) return IMPULSE_ERR_INVALID_ARGUMENT;
-                if (rel.tgt_domain_id < writer->domains.size() && max_tgt_seen + 1 > writer->domains[rel.tgt_domain_id].node_count) {
+                const size_t tgt_di = find_writer_domain_idx(rel.tgt_domain_id);
+                if (tgt_di != SIZE_MAX && max_tgt_seen + 1 > writer->domains[tgt_di].node_count) {
                     if (!can_expand_domain(rel.tgt_domain_id, max_tgt_seen + 1, r)) {
                         return IMPULSE_ERR_INVALID_ARGUMENT;
                     }
-                    writer->domains[rel.tgt_domain_id].node_count = max_tgt_seen + 1;
+                    writer->domains[tgt_di].node_count = max_tgt_seen + 1;
                 }
             }
 
