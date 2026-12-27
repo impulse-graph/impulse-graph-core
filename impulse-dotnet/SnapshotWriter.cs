@@ -91,6 +91,18 @@ public sealed class SnapshotWriter : IDisposable
         if (st != ImpulseStatus.Ok) throw new InvalidOperationException($"SetMetadata failed: {st}");
     }
 
+    public unsafe void AddDomainAttributeInt32(ushort domainIndex, string name, ReadOnlySpan<int> values)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        fixed (int* ptr = values)
+        {
+            var st = NativeMethods.impulse_writer_add_domain_attribute(
+                EnsureOpen(), domainIndex, name, 0x03 /* INT32 */, 1,
+                ptr, (ulong)values.Length * sizeof(int), null, 0);
+            if (st != ImpulseStatus.Ok) throw new InvalidOperationException($"AddDomainAttributeInt32 failed: {st}");
+        }
+    }
+
     public void FinalizeSnapshot()
     {
         var st = NativeMethods.impulse_writer_finalize(EnsureOpen());

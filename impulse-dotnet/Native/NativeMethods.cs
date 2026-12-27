@@ -314,6 +314,19 @@ internal static unsafe partial class NativeMethods
         string value
     );
 
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ImpulseStatus impulse_writer_add_domain_attribute(
+        nint writer,
+        ushort domainIndex,
+        string name,
+        byte typeCode,
+        uint dimension,
+        void* data,
+        ulong dataBytes,
+        void* offsets,
+        ulong offsetsBytes
+    );
+
     [LibraryImport(LibName)]
     public static partial ImpulseStatus impulse_writer_finalize(nint writer);
 }

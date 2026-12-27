@@ -1171,6 +1171,8 @@ public sealed class Snapshot : IDisposable
         return h;
     }
 
+    public DomainAnchor Domain(string domainName) => new DomainAnchor(this, domainName);
+
     public Vm.GraphKernels Kernels() => new Vm.GraphKernels(this);
 
     public unsafe byte[] CompileImpK(string script, int optLevel = 1) =>

@@ -8,6 +8,7 @@ namespace ImpulseGraph.Vm;
 /// Fluent C# QueryBuilder for assembling impOps bytecode instruction sequences.
 /// Compiles zero-allocation impulse_instruction_t streams for Impulse VM execution.
 /// </summary>
+[Obsolete("Legacy v0.10 bytecode is retired; use Snapshot.Domain(...).Traverse(...) or Snapshot.ImpScm/ImpK/ImpLog.")]
 public sealed class QueryBuilder
 {
     private readonly List<ImpulseInstruction> _instructions = new();
