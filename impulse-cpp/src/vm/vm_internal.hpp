@@ -922,7 +922,9 @@ struct VmOutputSlot {
 bool vm_exec_morsel_p4_op(
     impulse_vm_workspace_t& ws,
     const VmSnapshotView* snap,
-    uint64_t w) noexcept;
+    uint64_t w,
+    const uint64_t* words = nullptr,
+    size_t word_count = 0u) noexcept;
 
 const VmSnapshotView* vm_get_cached_snapshot_view(const impulse_snapshot_t* snapshot) noexcept;
 
@@ -1681,7 +1683,9 @@ impulse_vm_status_t execute_words_internal(
 bool vm_exec_morsel_p4_op(
     impulse_vm_workspace_t& ws,
     const VmSnapshotView* snap,
-    uint64_t w) noexcept;
+    uint64_t w,
+    const uint64_t* words,
+    size_t word_count) noexcept;
 
 const VmSnapshotView* vm_get_cached_snapshot_view(const impulse_snapshot_t* snapshot) noexcept;
 
