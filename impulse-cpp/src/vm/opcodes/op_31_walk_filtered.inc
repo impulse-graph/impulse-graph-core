@@ -129,7 +129,7 @@ VM_OP_CASE(WALK_FILTERED) {
                             size_t wi = u >> 6;
                             if ((vis_bits[wi] & bit) != 0ULL) continue;
                             if (excl_bits && (excl_bits[wi] & bit) != 0ULL) continue;
-                            uint32_t e = static_cast<uint32_t>(rel->csc_edge_id(p));
+                            uint64_t e = rel->csc_edge_id(p);
                             if (p3_eval_edge_pred(*col, e, cmp_op, rhs_valid, rhs_bits, rhs_ty)) {
                                 vis_bits[wi] |= bit;
                             }
@@ -223,7 +223,7 @@ VM_OP_CASE(WALK_FILTERED) {
                         uint64_t u64 = rel->csc_col_src(p);
                         if (u64 >= out_card) continue;
                         uint32_t u = static_cast<uint32_t>(u64);
-                        uint32_t e = static_cast<uint32_t>(rel->csc_edge_id(p));
+                        uint64_t e = rel->csc_edge_id(p);
                         if (!p3_sorted_contains(s_excl, s_excl_len, u) &&
                             p3_eval_edge_pred(*col, e, cmp_op, rhs_valid, rhs_bits, rhs_ty)) {
                             if (!out_acc.push(ws.arena, u)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
