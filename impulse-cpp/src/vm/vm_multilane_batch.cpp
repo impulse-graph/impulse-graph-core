@@ -89,7 +89,9 @@ impulse_vm_status_t execute_multilane_counterfactual_batch(
         pack_ml_word(Opcode::OP_HALT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
     };
 
-    std::vector<uint8_t> arena_buf(scratch_bytes, 0u);
+    std::vector<uint8_t> arena_buf(scratch_bytes + 128u, 0u);
+    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(arena_buf.data());
+    uint8_t* const aligned_arena = reinterpret_cast<uint8_t*>((raw_addr + 127u) & ~uintptr_t(127u));
     std::vector<int64_t> chunk_edge_mask(static_cast<size_t>(edge_count), 0LL);
     std::map<uint64_t, std::vector<uint64_t>> merged;
 
@@ -133,7 +135,7 @@ impulse_vm_status_t execute_multilane_counterfactual_batch(
 
         // 3. Re-initialize reusable caller-owned workspace for this chunk
         impulse_vm_workspace_t* ws = nullptr;
-        impulse_vm_status_t st = impulse_workspace_init(arena_buf.data(), arena_buf.size(), &ws);
+        impulse_vm_status_t st = impulse_workspace_init(aligned_arena, scratch_bytes, &ws);
         if (st != IMPULSE_VM_OK) return st;
 
         // Bind F0 = chunk multi-lane seed frontier
