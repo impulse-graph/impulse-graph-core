@@ -504,32 +504,112 @@ class Snapshot:
         effective_catalog = catalog if catalog is not None else self._catalog
         return Traversal(self, start_node=start_node, catalog=effective_catalog)
 
+    def _merge_cypher_catalog(self, catalog: Union[str, dict, None]) -> dict:
+        merged: dict = dict(self._auto_catalog) if hasattr(self, "_auto_catalog") and self._auto_catalog else {}
+        if isinstance(self._catalog, dict):
+            merged.update(self._catalog)
+        if isinstance(catalog, dict):
+            merged.update(catalog)
+        elif isinstance(catalog, str):
+            import json
+            with open(catalog, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                merged.update(loaded)
+        return merged
+
+    def _rewrite_key_lookup_where(self, query: str) -> str:
+        """Resolve WHERE <var>.name = '<key>' via resolve_dense_id when no 'name' attribute exists."""
+        import re
+
+        m = re.search(
+            r"\bWHERE\s+([A-Za-z_][A-Za-z0-9_]*)\.name\s*=\s*['\"]([^'\"]+)['\"]",
+            query,
+            flags=re.IGNORECASE,
+        )
+        if not m:
+            return query
+        var, key = m.group(1), m.group(2)
+        dom_id = 0
+        m_lbl = re.search(
+            rf"\(\s*{re.escape(var)}\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
+            query,
+        )
+        if m_lbl:
+            try:
+                dom_id = int(self.domain(m_lbl.group(1)).domain_id)
+            except Exception:
+                dom_id = 0
+        # Only rewrite when the domain has no explicit 'name' attribute
+        has_name_attr = False
+        try:
+            for a in self.domain(dom_id).attributes:
+                if getattr(a, "name", None) == "name":
+                    has_name_attr = True
+                    break
+        except Exception:
+            has_name_attr = False
+        if has_name_attr:
+            return query
+        dense_id = int(self.resolve_dense_id(dom_id, key))
+        return query[: m.start()] + f"WHERE {var}.id = {dense_id}" + query[m.end() :]
+
+    def imp_cypher(
+        self,
+        query: str,
+        params: Optional[Dict[str, object]] = None,
+        param_types: Optional[Dict[str, object]] = None,
+        catalog: Union[str, dict, None] = None,
+        enable_optimizations: bool = True,
+        scratch_bytes: int = 4 * 1024 * 1024,
+    ) -> Dict[str, object]:
+        """Compile and execute an openCypher query via the native C++ ImpScmCompiler FFI path."""
+        self._check_open()
+        prog = self.compile_cypher(
+            query,
+            catalog=catalog,
+            param_types=param_types,
+            enable_optimizations=enable_optimizations,
+        )
+        return prog.execute(self, params=params, scratch_bytes=scratch_bytes)
+
     def cypher(
         self,
         query: str,
         params: dict | None = None,
         catalog: Union[str, dict] | None = None,
-    ) -> Union[List[int], int]:
-        """Execute a declarative openCypher query directly against the snapshot off-heap."""
+        param_types: Optional[Dict[str, object]] = None,
+    ) -> Union[List[int], int, Dict[str, object]]:
+        """Execute a declarative openCypher query directly against the snapshot via C++ FFI."""
         self._check_open()
-        from .cypher import CypherQuery
-
-        effective_catalog = catalog if catalog is not None else self._catalog
-        c_query = CypherQuery(query, catalog=effective_catalog)
-        return c_query.execute(self, params=params)
+        rewritten = self._rewrite_key_lookup_where(query)
+        outputs = self.imp_cypher(
+            rewritten,
+            params=params,
+            param_types=param_types,
+            catalog=catalog,
+        )
+        if len(outputs) == 1:
+            return next(iter(outputs.values()))
+        return outputs
 
     def compile_cypher(
         self,
         query: str,
         catalog: Union[str, dict] | None = None,
-    ) -> "Traversal":
-        """Compile a declarative openCypher query into a reusable Traversal / VM executable."""
+        param_types: Optional[Dict[str, object]] = None,
+        enable_optimizations: bool = True,
+    ) -> "CompiledProgram":
+        """Compile a declarative openCypher query into a reusable native ImpulseVM v0.11 CompiledProgram."""
         self._check_open()
-        from .cypher import CypherQuery
-
-        effective_catalog = catalog if catalog is not None else self._catalog
-        c_query = CypherQuery(query, catalog=effective_catalog)
-        return c_query.build_traversal(self)
+        merged_cat = self._merge_cypher_catalog(catalog)
+        return compile_cypher(
+            query,
+            snapshot=self,
+            param_types=param_types,
+            enable_optimizations=enable_optimizations,
+            catalog=merged_cat,
+        )
 
     def _relation_shape(self, relation_index: int, transpose: bool = False) -> tuple[int, int]:
         rel = self.get_relation(relation_index)
@@ -1368,6 +1448,14 @@ class CompiledProgram:
         self.output_schema: List[dict] = list(compiled_dict["output_schema"])
         self.impscm_source: Optional[str] = compiled_dict.get("impscm_source")
 
+    def instruction_count(self) -> int:
+        """Return the number of 64-bit VM instruction words in the compiled .impb container."""
+        import struct
+
+        if len(self.impb_bytes) >= 16:
+            return int(struct.unpack_from("<I", self.impb_bytes, 8)[0])
+        return 0
+
     def execute(
         self,
         snapshot: Optional["Snapshot"] = None,
@@ -1595,6 +1683,8 @@ def compile_cypher(
     snapshot: Optional["Snapshot"] = None,
     param_types: Optional[Dict[str, object]] = None,
     enable_optimizations: bool = True,
+    catalog: Optional[Dict[str, int]] = None,
+    default_start_domain: str = "",
 ) -> CompiledProgram:
     """Compile an openCypher query (with DECIMAL64 literals, CAST, and typed $params) to ImpulseVM v0.11."""
     from . import _impulse_native
@@ -1602,7 +1692,12 @@ def compile_cypher(
     native_snap = getattr(snapshot, "_native", snapshot) if snapshot is not None else None
     return CompiledProgram(
         _impulse_native.compile_cypher(
-            cypher, native_snap, param_types or {}, enable_optimizations
+            cypher,
+            native_snap,
+            param_types or {},
+            enable_optimizations,
+            catalog or {},
+            default_start_domain,
         )
     )
 

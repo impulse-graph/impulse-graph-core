@@ -97,6 +97,7 @@ set(IMPULSE_CORE_SOURCES
     src/vm/vm_validator.cpp
     src/vm/vm_memory_planner.cpp
     src/vm/vm_dispatch.cpp
+    src/vm/vm_multilane_batch.cpp
     src/vm/vm_simd_hwy.cpp
 )
 
@@ -277,6 +278,11 @@ if(IMPULSE_BUILD_TESTS)
                          --ocaml-bin $<TARGET_FILE:vm_fixture_batch_runner>
                          --java-cmd "$<TARGET_FILE:vm_fixture_batch_runner> --scalar-simd")
     endif()
+
+    add_executable(test_multilane_batch tests/test_multilane_batch.cpp)
+    target_link_libraries(test_multilane_batch PRIVATE impulse_graph_static)
+    target_include_directories(test_multilane_batch PRIVATE src)
+    add_test(NAME test_multilane_batch COMMAND test_multilane_batch)
 
     add_executable(bench_vm_e2e tests/bench_vm_e2e.cpp)
     target_link_libraries(bench_vm_e2e PRIVATE impulse_graph_static)
