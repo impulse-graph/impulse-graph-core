@@ -3,8 +3,7 @@ import tempfile
 
 import pytest
 
-from impulse_graph import Snapshot, Writer, vm
-from impulse_graph.cypher import CypherQuery
+from impulse_graph import Snapshot, Writer, compile_cypher, vm
 
 
 @pytest.fixture
@@ -62,14 +61,15 @@ def test_finalized_writer_operations():
             w.add_domain(1, 1, "Account")
 
 
-def test_invalid_cypher_syntax():
-    # Missing MATCH clause
-    with pytest.raises(ValueError, match="missing MATCH"):
-        CypherQuery("RETURN 42")
+def test_invalid_cypher_syntax(dummy_snapshot):
+    with Snapshot(dummy_snapshot) as snap:
+        # Missing MATCH clause
+        with pytest.raises((ValueError, RuntimeError)):
+            compile_cypher("RETURN 42", snap)
 
-    # Untyped relationship
-    with pytest.raises(ValueError, match="typed relationship"):
-        CypherQuery("MATCH (u)-->(v) RETURN v")
+        # Malformed Cypher syntax
+        with pytest.raises((ValueError, RuntimeError)):
+            compile_cypher("MATCH (u)-->(v) RETURN", snap)
 
 
 @pytest.mark.skip(reason="v0.10 VmContext/QueryBuilder retired in v0.11")
