@@ -643,7 +643,7 @@ struct VmRelView {
     const uint8_t*  coo_tgt_raw     = nullptr;
     const uint8_t*  coo_edge_id_raw = nullptr;
     uint32_t        csc_row_off_len = 0;
-    uint32_t        coo_edge_count  = 0;
+    uint64_t        coo_edge_count  = 0;
     uint8_t         node_id_width   = 4;
     uint8_t         edge_idx_width  = 4;
     uint8_t         src_node_width  = 0;
@@ -655,7 +655,7 @@ struct VmRelView {
     const uint32_t* row_offsets = nullptr;
     uint32_t   row_off_len  = 0;
     const uint64_t* col_targets = nullptr;
-    uint32_t   col_tgt_len  = 0;
+    uint64_t   col_tgt_len  = 0;
     const uint64_t* coo_srcs    = nullptr;
     const uint64_t* coo_tgts    = nullptr;
     const uint64_t* coo_edge_ids = nullptr;
@@ -674,11 +674,16 @@ struct VmRelView {
     }
 
     struct EdgeRange {
-        uint32_t begin = 0;
-        uint32_t end   = 0;
-        inline uint32_t count() const noexcept { return (end >= begin) ? (end - begin) : 0u; }
-        inline bool empty() const noexcept { return end <= begin; }
+        uint64_t begin = 0;
+        uint64_t end   = 0;
+        bool     valid = true;
+        inline uint64_t count() const noexcept { return (valid && end >= begin) ? (end - begin) : 0ULL; }
+        inline bool empty() const noexcept { return !valid || end <= begin; }
     };
+
+    inline bool valid_edge_slice(uint64_t e0, uint64_t e1) const noexcept {
+        return e0 <= e1 && e1 <= col_tgt_len;
+    }
 
     inline uint64_t csr_row_off64(uint32_t u) const noexcept {
         if (csr_row_off_raw) {
@@ -708,44 +713,34 @@ struct VmRelView {
     inline EdgeRange csr_range(uint64_t u) const noexcept {
         if ((!csr_row_off_raw && !row_offsets) || row_off_len == 0u ||
             u >= static_cast<uint64_t>(row_off_len - 1u)) {
-            return EdgeRange{0u, 0u};
+            return EdgeRange{0ULL, 0ULL, true};
         }
         const uint32_t u32 = static_cast<uint32_t>(u);
         const uint64_t lo = csr_row_off64(u32);
         const uint64_t hi = csr_row_off64(u32 + 1u);
-        return (hi >= lo && hi <= static_cast<uint64_t>(col_tgt_len))
-            ? EdgeRange{static_cast<uint32_t>(lo), static_cast<uint32_t>(hi)}
-            : EdgeRange{0u, 0u};
+        return valid_edge_slice(lo, hi)
+            ? EdgeRange{lo, hi, true}
+            : EdgeRange{0ULL, 0ULL, false};
     }
 
     inline EdgeRange csc_range(uint64_t v) const noexcept {
         if (!csc_row_off_raw || csc_row_off_len == 0u ||
             v >= static_cast<uint64_t>(csc_row_off_len - 1u)) {
-            return EdgeRange{0u, 0u};
+            return EdgeRange{0ULL, 0ULL, true};
         }
         const uint32_t v32 = static_cast<uint32_t>(v);
         const uint64_t lo = csc_row_off64(v32);
         const uint64_t hi = csc_row_off64(v32 + 1u);
-        return (hi >= lo && hi <= static_cast<uint64_t>(col_tgt_len))
-            ? EdgeRange{static_cast<uint32_t>(lo), static_cast<uint32_t>(hi)}
-            : EdgeRange{0u, 0u};
+        return valid_edge_slice(lo, hi)
+            ? EdgeRange{lo, hi, true}
+            : EdgeRange{0ULL, 0ULL, false};
     }
 
-    inline uint32_t csr_row_off(uint32_t u) const noexcept {
-        if (csr_row_off_raw) {
-            if (edge_idx_width == 8u) {
-                uint64_t v = 0;
-                std::memcpy(&v, csr_row_off_raw + static_cast<size_t>(u) * 8u, 8u);
-                return static_cast<uint32_t>(v);
-            }
-            uint32_t v = 0;
-            std::memcpy(&v, csr_row_off_raw + static_cast<size_t>(u) * 4u, 4u);
-            return v;
-        }
-        return row_offsets[u];
+    inline uint64_t csr_row_off(uint32_t u) const noexcept {
+        return csr_row_off64(u);
     }
 
-    inline uint64_t csr_col_tgt(uint32_t e) const noexcept {
+    inline uint64_t csr_col_tgt(uint64_t e) const noexcept {
         if (csr_col_idx_raw) {
             const uint8_t w = (tgt_node_width != 0u) ? tgt_node_width : node_id_width;
             if (w == 4u) {
@@ -765,7 +760,7 @@ struct VmRelView {
         return col_targets[e];
     }
 
-    inline uint64_t coo_src(uint32_t i) const noexcept {
+    inline uint64_t coo_src(uint64_t i) const noexcept {
         if (coo_src_raw) {
             if (coo_src_width == 4u) {
                 uint32_t v = 0; std::memcpy(&v, coo_src_raw + static_cast<size_t>(i) * 4u, 4u); return v;
@@ -778,7 +773,7 @@ struct VmRelView {
         return coo_srcs[i];
     }
 
-    inline uint64_t coo_tgt(uint32_t i) const noexcept {
+    inline uint64_t coo_tgt(uint64_t i) const noexcept {
         if (coo_tgt_raw) {
             if (coo_tgt_width == 4u) {
                 uint32_t v = 0; std::memcpy(&v, coo_tgt_raw + static_cast<size_t>(i) * 4u, 4u); return v;
@@ -791,28 +786,21 @@ struct VmRelView {
         return coo_tgts[i];
     }
 
-    inline uint64_t coo_edge_id(uint32_t i) const noexcept {
+    inline uint64_t coo_edge_id(uint64_t i) const noexcept {
         if (coo_edge_id_raw) {
             if (edge_idx_width == 8u) {
                 uint64_t v = 0; std::memcpy(&v, coo_edge_id_raw + static_cast<size_t>(i) * 8u, 8u); return v;
             }
             uint32_t v = 0; std::memcpy(&v, coo_edge_id_raw + static_cast<size_t>(i) * 4u, 4u); return v;
         }
-        return coo_edge_ids ? coo_edge_ids[i] : static_cast<uint64_t>(i);
+        return coo_edge_ids ? coo_edge_ids[i] : i;
     }
 
-    inline uint32_t csc_row_off(uint32_t v) const noexcept {
-        if (edge_idx_width == 8u) {
-            uint64_t x = 0;
-            std::memcpy(&x, csc_row_off_raw + static_cast<size_t>(v) * 8u, 8u);
-            return static_cast<uint32_t>(x);
-        }
-        uint32_t x = 0;
-        std::memcpy(&x, csc_row_off_raw + static_cast<size_t>(v) * 4u, 4u);
-        return x;
+    inline uint64_t csc_row_off(uint32_t v) const noexcept {
+        return csc_row_off64(v);
     }
 
-    inline uint64_t csc_col_src(uint32_t e) const noexcept {
+    inline uint64_t csc_col_src(uint64_t e) const noexcept {
         const uint8_t w = (src_node_width != 0u) ? src_node_width : node_id_width;
         if (w == 4u) {
             uint32_t x = 0;
@@ -829,16 +817,16 @@ struct VmRelView {
         return x;
     }
 
-    inline uint32_t csc_edge_id(uint32_t p) const noexcept {
+    inline uint64_t csc_edge_id(uint64_t p) const noexcept {
         if (csc_edge_id_raw) {
             if (edge_idx_width == 8u) {
                 uint64_t x = 0;
                 std::memcpy(&x, csc_edge_id_raw + static_cast<size_t>(p) * 8u, 8u);
-                return static_cast<uint32_t>(x);
+                return x;
             }
             uint32_t x = 0;
             std::memcpy(&x, csc_edge_id_raw + static_cast<size_t>(p) * 4u, 4u);
-            return x;
+            return static_cast<uint64_t>(x);
         }
         return p;
     }

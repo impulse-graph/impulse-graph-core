@@ -175,7 +175,7 @@ VM_OP_CASE(WALK) {
                 }
             }
             const uint32_t row_off_len = rel->row_off_len;
-            const uint32_t col_len = rel->col_tgt_len;
+            const uint64_t col_len = rel->col_tgt_len;
             const uint8_t tgt_w = (rel->tgt_node_width != 0u) ? rel->tgt_node_width : rel->node_id_width;
             const bool has_ro32 = (rel->csr_row_off_raw != nullptr && rel->edge_idx_width == 4u);
             const bool fast32_mmap = (has_ro32 && tgt_w == 4u);
@@ -212,13 +212,13 @@ VM_OP_CASE(WALK) {
                                 unvis &= (unvis - 1ULL);
                                 uint32_t v = base + b;
                                 if (csc_rows == 0u || v >= csc_rows - 1u) continue;
-                                uint32_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
+                                uint64_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
                                 if (p0 > p1 || p1 > col_len) {
                                     if (par_oob) par_oob->store(true, std::memory_order_relaxed);
                                     else oob_err = true;
                                     return;
                                 }
-                                for (uint32_t p = p0; p < p1; ++p) {
+                                for (uint64_t p = p0; p < p1; ++p) {
                                     uint64_t u64 = rel->csc_col_src(p);
                                     if (u64 < static_cast<uint64_t>(n_out)) {
                                         uint32_t u = static_cast<uint32_t>(u64);
@@ -255,7 +255,7 @@ VM_OP_CASE(WALK) {
                             if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                             uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
                             if (e0 > e1 || e1 > col_len) { oob_err = true; return; }
-                            for (uint32_t e = e0; e < e1; ++e) {
+                            for (uint64_t e = e0; e < e1; ++e) {
                                 uint32_t v = ct32[e];
                                 if (v < n_out) next_bits[v >> 6] |= (1ULL << (v & 63u));
                             }
@@ -272,7 +272,7 @@ VM_OP_CASE(WALK) {
                             if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                             uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
                             if (e0 > e1 || e1 > col_len) { oob_err = true; return; }
-                            for (uint32_t e = e0; e < e1; ++e) {
+                            for (uint64_t e = e0; e < e1; ++e) {
                                 uint32_t v = static_cast<uint32_t>(ct16[e]);
                                 if (v < n_out) next_bits[v >> 6] |= (1ULL << (v & 63u));
                             }
@@ -289,7 +289,7 @@ VM_OP_CASE(WALK) {
                             if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                             uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
                             if (e0 > e1 || e1 > col_len) { oob_err = true; return; }
-                            for (uint32_t e = e0; e < e1; ++e) {
+                            for (uint64_t e = e0; e < e1; ++e) {
                                 uint64_t v64 = ct64[e];
                                 if (v64 < static_cast<uint64_t>(n_out)) {
                                     uint32_t v = static_cast<uint32_t>(v64);
@@ -307,9 +307,9 @@ VM_OP_CASE(WALK) {
                             uint32_t u = base + static_cast<uint32_t>(std::countr_zero(word));
                             word &= (word - 1ULL);
                             if (row_off_len == 0u || u >= row_off_len - 1u) continue;
-                            uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                            uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                             if (e0 > e1 || e1 > col_len) { oob_err = true; return; }
-                            for (uint32_t e = e0; e < e1; ++e) {
+                            for (uint64_t e = e0; e < e1; ++e) {
                                 uint64_t v64 = rel->csr_col_tgt(e);
                                 if (v64 < static_cast<uint64_t>(n_out)) {
                                     uint32_t v = static_cast<uint32_t>(v64);
@@ -365,7 +365,7 @@ VM_OP_CASE(WALK) {
                         if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                         uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint32_t v = ct32[e];
                             if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
                         }
@@ -379,7 +379,7 @@ VM_OP_CASE(WALK) {
                         if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                         uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint32_t v = static_cast<uint32_t>(ct16[e]);
                             if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
                         }
@@ -393,7 +393,7 @@ VM_OP_CASE(WALK) {
                         if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                         uint32_t e0 = ro32[u], e1 = ro32[u + 1u];
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint64_t v64 = ct64[e];
                             if (v64 < static_cast<uint64_t>(n_out)) {
                                 uint32_t v = static_cast<uint32_t>(v64);
@@ -408,9 +408,9 @@ VM_OP_CASE(WALK) {
                     for (uint32_t i = 0; i < s_src_len; ++i) {
                         uint32_t u = s_src[i];
                         if (row_off_len == 0u || u >= row_off_len - 1u) continue;
-                        uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                        uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint64_t v64 = rel->csr_col_tgt(e);
                             if (v64 < static_cast<uint64_t>(n_out)) {
                                 uint32_t v = static_cast<uint32_t>(v64);
@@ -434,10 +434,10 @@ VM_OP_CASE(WALK) {
                 for (uint32_t i = 0; i < s_src_len; ++i) {
                     uint32_t u = s_src[i];
                     if (row_off_len == 0u || u >= row_off_len - 1u) continue;
-                    uint32_t e0 = fast32_mmap ? ro32[u] : rel->csr_row_off(u);
-                    uint32_t e1 = fast32_mmap ? ro32[u + 1u] : rel->csr_row_off(u + 1u);
+                    uint64_t e0 = fast32_mmap ? static_cast<uint64_t>(ro32[u]) : rel->csr_row_off(u);
+                    uint64_t e1 = fast32_mmap ? static_cast<uint64_t>(ro32[u + 1u]) : rel->csr_row_off(u + 1u);
                     if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                    for (uint32_t e = e0; e < e1; ++e) {
+                    for (uint64_t e = e0; e < e1; ++e) {
                         uint64_t v64 = fast32_mmap ? static_cast<uint64_t>(ct32[e]) : rel->csr_col_tgt(e);
                         if (v64 < static_cast<uint64_t>(n_out)) {
                             uint32_t v = static_cast<uint32_t>(v64);
@@ -486,10 +486,10 @@ VM_OP_CASE(WALK) {
                 for (uint32_t i = 0; i < s_src_len; ++i) {
                     uint32_t u = s_src[i];
                     if (row_off_len == 0u || u >= row_off_len - 1u) continue;
-                    uint32_t e0 = fast32_mmap ? ro32[u] : rel->csr_row_off(u);
-                    uint32_t e1 = fast32_mmap ? ro32[u + 1u] : rel->csr_row_off(u + 1u);
+                    uint64_t e0 = fast32_mmap ? static_cast<uint64_t>(ro32[u]) : rel->csr_row_off(u);
+                    uint64_t e1 = fast32_mmap ? static_cast<uint64_t>(ro32[u + 1u]) : rel->csr_row_off(u + 1u);
                     if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                    for (uint32_t e = e0; e < e1; ++e) {
+                    for (uint64_t e = e0; e < e1; ++e) {
                         uint64_t v64 = fast32_mmap ? static_cast<uint64_t>(ct32[e]) : rel->csr_col_tgt(e);
                         if (v64 < static_cast<uint64_t>(n_out)) {
                             uint32_t v = static_cast<uint32_t>(v64);
@@ -608,7 +608,7 @@ VM_OP_CASE(WALK) {
                 }
             }
             const uint32_t csc_rows = rel->csc_row_off_len;
-            const uint32_t col_len = rel->col_tgt_len;
+            const uint64_t col_len = rel->col_tgt_len;
             const uint8_t src_w = (rel->src_node_width != 0u) ? rel->src_node_width : rel->node_id_width;
             const bool csc_ro32 = (rel->edge_idx_width == 4u);
             const uint32_t* __restrict cro32 = csc_ro32 ? reinterpret_cast<const uint32_t*>(rel->csc_row_off_raw) : nullptr;
@@ -623,7 +623,7 @@ VM_OP_CASE(WALK) {
                         if (csc_rows == 0u || u >= csc_rows - 1u) continue;
                         uint32_t e0 = cro32[u], e1 = cro32[u + 1u];
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint32_t v = cs32[e];
                             if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
                         }
@@ -636,7 +636,7 @@ VM_OP_CASE(WALK) {
                         if (csc_rows == 0u || u >= csc_rows - 1u) continue;
                         uint32_t e0 = cro32[u], e1 = cro32[u + 1u];
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint32_t v = static_cast<uint32_t>(cs16[e]);
                             if (v < n_out) vis_bits[v >> 6] |= (1ULL << (v & 63u));
                         }
@@ -649,7 +649,7 @@ VM_OP_CASE(WALK) {
                         if (csc_rows == 0u || u >= csc_rows - 1u) continue;
                         uint32_t e0 = cro32[u], e1 = cro32[u + 1u];
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint64_t v64 = cs64[e];
                             if (v64 < static_cast<uint64_t>(n_out)) {
                                 uint32_t v = static_cast<uint32_t>(v64);
@@ -662,9 +662,9 @@ VM_OP_CASE(WALK) {
                     for (uint32_t i = 0; i < s_src_len; ++i) {
                         uint32_t u = s_src[i];
                         if (csc_rows == 0u || u >= csc_rows - 1u) continue;
-                        uint32_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);
+                        uint64_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint64_t v64 = rel->csc_col_src(e);
                             if (v64 >= static_cast<uint64_t>(n_out)) continue;
                             uint32_t v = static_cast<uint32_t>(v64);
@@ -680,9 +680,9 @@ VM_OP_CASE(WALK) {
                 for (uint32_t i = 0; i < s_src_len; ++i) {
                     uint32_t u = s_src[i];
                     if (row_off_len > 0u && u < row_off_len - 1u) {
-                        uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                        uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint64_t v64 = rel->csr_col_tgt(e);
                             if (v64 < static_cast<uint64_t>(n_out)) {
                                 uint32_t v = static_cast<uint32_t>(v64);
@@ -691,9 +691,9 @@ VM_OP_CASE(WALK) {
                         }
                     }
                     if (csc_rows > 0u && u < csc_rows - 1u) {
-                        uint32_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);
+                        uint64_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint64_t v64 = rel->csc_col_src(e);
                             if (v64 < static_cast<uint64_t>(n_out)) {
                                 uint32_t v = static_cast<uint32_t>(v64);
@@ -734,9 +734,9 @@ VM_OP_CASE(WALK) {
                     for (uint32_t i = 0; i < s_src_len; ++i) {
                         uint32_t u = s_src[i];
                         if (csc_rows == 0u || u >= csc_rows - 1u) continue;
-                        uint32_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);
+                        uint64_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);
                         if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             uint64_t v64 = rel->csc_col_src(e);
                             if (v64 < static_cast<uint64_t>(n_out)) {
                                 uint32_t v = static_cast<uint32_t>(v64);
@@ -770,9 +770,9 @@ VM_OP_CASE(WALK) {
                             uint32_t u = base + static_cast<uint32_t>(std::countr_zero(word));
                             word &= (word - 1ULL);
                             if (csc_rows == 0u || u >= csc_rows - 1u) continue;
-                            uint32_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);
+                            uint64_t e0 = rel->csc_row_off(u), e1 = rel->csc_row_off(u + 1u);
                             if (e0 > e1 || e1 > col_len) { ws.arena.pos = saved_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                            for (uint32_t e = e0; e < e1; ++e) {
+                            for (uint64_t e = e0; e < e1; ++e) {
                                 uint64_t v64 = rel->csc_col_src(e);
                                 if (v64 < static_cast<uint64_t>(n_out)) {
                                     uint32_t v = static_cast<uint32_t>(v64);
@@ -852,30 +852,33 @@ VM_OP_CASE(WALK) {
     uint32_t* out_s = nullptr;
     uint32_t out_len = 0u;
     bool st_flag = ws.flag_st();
+    impulse_vm_status_t step_err = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
 
     if (subop == 0u) {
-        if (!p3_fwd_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &out_s, &out_len)) {
-            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
+        if (!p3_fwd_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &out_s, &out_len, &step_err)) {
+            ws.status = step_err; VM_DISPATCH();
         }
     } else if (subop == 1u) {
-        if (!p3_rev_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &out_s, &out_len)) {
-            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
+        if (!p3_rev_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &out_s, &out_len, &step_err)) {
+            ws.status = step_err; VM_DISPATCH();
         }
     } else if (subop == 2u) {
         uint32_t* f_p = nullptr; uint32_t f_n = 0u;
         uint32_t* r_p = nullptr; uint32_t r_n = 0u;
-        if (!p3_fwd_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &f_p, &f_n) ||
-            !p3_rev_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &r_p, &r_n) ||
-            !p3_union_sorted(ws.arena, f_p, f_n, r_p, r_n, &out_s, &out_len)) {
+        if (!p3_fwd_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &f_p, &f_n, &step_err) ||
+            !p3_rev_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &r_p, &r_n, &step_err)) {
+            ws.status = step_err; VM_DISPATCH();
+        }
+        if (!p3_union_sorted(ws.arena, f_p, f_n, r_p, r_n, &out_s, &out_len)) {
             ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
         }
     } else if (subop == 3u || subop == 5u) { // fixpoint_plus
         uint32_t* visited = nullptr; uint32_t vis_len = 0u;
         uint32_t* frontier = nullptr; uint32_t fr_len = 0u;
         bool ok = (subop == 3u)
-            ? p3_fwd_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &frontier, &fr_len)
-            : p3_rev_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &frontier, &fr_len);
-        if (!ok) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+            ? p3_fwd_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &frontier, &fr_len, &step_err)
+            : p3_rev_step(ws.arena, *rel, s_src, s_src_len, s_excl, s_excl_len, nullptr, 0u, &frontier, &fr_len, &step_err);
+        if (!ok) { ws.status = step_err; VM_DISPATCH(); }
         while (fr_len > 0u) {
             uint32_t* nv = nullptr; uint32_t nvl = 0u;
             if (!p3_union_sorted(ws.arena, visited, vis_len, frontier, fr_len, &nv, &nvl)) {
@@ -884,9 +887,9 @@ VM_OP_CASE(WALK) {
             visited = nv; vis_len = nvl;
             uint32_t* nf = nullptr; uint32_t nfl = 0u;
             ok = (subop == 3u)
-                ? p3_fwd_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl)
-                : p3_rev_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl);
-            if (!ok) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+                ? p3_fwd_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl, &step_err)
+                : p3_rev_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl, &step_err);
+            if (!ok) { ws.status = step_err; VM_DISPATCH(); }
             frontier = nf; fr_len = nfl;
         }
         out_s = visited; out_len = vis_len; st_flag = true;
@@ -901,9 +904,9 @@ VM_OP_CASE(WALK) {
         while (fr_len > 0u) {
             uint32_t* nf = nullptr; uint32_t nfl = 0u;
             bool ok = (subop == 4u)
-                ? p3_fwd_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl)
-                : p3_rev_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl);
-            if (!ok) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
+                ? p3_fwd_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl, &step_err)
+                : p3_rev_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl, &step_err);
+            if (!ok) { ws.status = step_err; VM_DISPATCH(); }
             if (nfl > 0u) {
                 uint32_t* nv = nullptr; uint32_t nvl = 0u;
                 if (!p3_union_sorted(ws.arena, visited, vis_len, nf, nfl, &nv, &nvl)) {
@@ -920,8 +923,8 @@ VM_OP_CASE(WALK) {
         bool converged = false;
         for (uint16_t hop = 0u; hop < imm_hi && !converged; ++hop) {
             uint32_t* nf = nullptr; uint32_t nfl = 0u;
-            if (!p3_fwd_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl)) {
-                ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH();
+            if (!p3_fwd_step(ws.arena, *rel, frontier, fr_len, s_excl, s_excl_len, visited, vis_len, &nf, &nfl, &step_err)) {
+                ws.status = step_err; VM_DISPATCH();
             }
             if (nfl == 0u) {
                 converged = true;

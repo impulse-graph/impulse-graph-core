@@ -283,6 +283,11 @@ if(IMPULSE_BUILD_TESTS)
 
     add_executable(bench_storage_coverage tests/bench_storage_coverage.cpp)
     target_link_libraries(bench_storage_coverage PRIVATE impulse_graph_static)
+
+    add_executable(test_vm_64bit_edges tests/test_vm_64bit_edges.cpp)
+    target_link_libraries(test_vm_64bit_edges PRIVATE impulse_graph_static)
+    target_include_directories(test_vm_64bit_edges PRIVATE src/vm)
+    add_test(NAME test_vm_64bit_edges COMMAND test_vm_64bit_edges)
 endif()
 
 # --- Fuzz Targets (libFuzzer / standalone mutation driver) ---------------

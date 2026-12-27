@@ -25,8 +25,10 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
         }
         size_t cap = 0u;
         for (uint32_t i = 0; i < src_len; ++i) {
-            uint32_t deg = rel->csr_range(src_ids[i]).count();
-            cap += (deg <= k) ? deg : k;
+            auto r = rel->csr_range(src_ids[i]);
+            if (!r.valid) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
+            uint64_t deg = r.count();
+            cap += static_cast<size_t>((deg <= k) ? deg : k);
         }
         uint32_t* out_buf = (cap > 0u) ? ws.arena.alloc_array<uint32_t>(cap, 8) : nullptr;
         if (cap > 0u && !out_buf) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; VM_DISPATCH(); }
@@ -43,10 +45,11 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
         for (uint32_t i = 0; i < src_len; ++i) {
             uint32_t u = src_ids[i];
             auto r = rel->csr_range(u);
+            if (!r.valid) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
             if (r.empty()) continue;
-            uint32_t lo = r.begin, hi = r.end, deg = r.count();
+            uint64_t lo = r.begin, hi = r.end, deg = r.count();
             if (deg <= k) {
-                for (uint32_t e = lo; e < hi; ++e) out_buf[cnt++] = static_cast<uint32_t>(rel->csr_col_tgt(e));
+                for (uint64_t e = lo; e < hi; ++e) out_buf[cnt++] = static_cast<uint32_t>(rel->csr_col_tgt(e));
             } else {
                 if (!ht_val) {
                     ht_val = ws.arena.alloc_array<uint32_t>(ht_cap, 8);
@@ -58,22 +61,22 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
                     std::memset(ht_epoch, 0, ht_cap * sizeof(uint32_t));
                     cur_epoch = 1u;
                 }
-                for (uint32_t t = deg - k; t < deg; ++t) {
-                    uint64_t r = p3_splitmix_sample(seed, static_cast<uint64_t>(u), static_cast<uint64_t>(t));
-                    uint32_t p = static_cast<uint32_t>(r % (static_cast<uint64_t>(t) + 1ULL));
+                for (uint64_t t = deg - k; t < deg; ++t) {
+                    uint64_t rv = p3_splitmix_sample(seed, static_cast<uint64_t>(u), t);
+                    uint64_t p = rv % (t + 1ULL);
                     // Probe hash table for p
                     size_t slot = (static_cast<size_t>(p) * 2654435761u) & ht_mask;
                     bool found = false;
                     while (ht_epoch[slot] == cur_epoch) {
-                        if (ht_val[slot] == p) { found = true; break; }
+                        if (ht_val[slot] == static_cast<uint32_t>(p)) { found = true; break; }
                         slot = (slot + 1u) & ht_mask;
                     }
-                    uint32_t pick = found ? t : p;
+                    uint64_t pick = found ? t : p;
                     // Insert pick
                     size_t islot = (static_cast<size_t>(pick) * 2654435761u) & ht_mask;
-                    while (ht_epoch[islot] == cur_epoch && ht_val[islot] != pick) islot = (islot + 1u) & ht_mask;
+                    while (ht_epoch[islot] == cur_epoch && ht_val[islot] != static_cast<uint32_t>(pick)) islot = (islot + 1u) & ht_mask;
                     ht_epoch[islot] = cur_epoch;
-                    ht_val[islot] = pick;
+                    ht_val[islot] = static_cast<uint32_t>(pick);
                     out_buf[cnt++] = static_cast<uint32_t>(rel->csr_col_tgt(lo + pick));
                 }
             }
@@ -115,11 +118,12 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
             uint64_t u64 = static_cast<uint64_t>(u_s);
             if (u_s < 0 || u64 >= dcard) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
             auto r = rel->csr_range(u64);
-            uint32_t lo = r.begin, deg = r.count();
-            if (deg > 0u) {
+            if (!r.valid) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
+            uint64_t lo = r.begin, deg = r.count();
+            if (deg > 0ULL) {
                 for (uint32_t j = 0; j < k; ++j) {
-                    uint64_t r = p3_splitmix_sample(seed, u64, static_cast<uint64_t>(j));
-                    uint32_t idx = static_cast<uint32_t>(r % static_cast<uint64_t>(deg));
+                    uint64_t rv = p3_splitmix_sample(seed, u64, static_cast<uint64_t>(j));
+                    uint64_t idx = rv % deg;
                     uint32_t pos = i * k + j;
                     out[pos] = static_cast<int64_t>(rel->csr_col_tgt(lo + idx));
                     vbits[pos >> 6] |= (1ULL << (pos & 63u));
@@ -157,16 +161,17 @@ VM_OP_CASE(SAMPLE_NEIGHBORS) {
             uint64_t u64 = static_cast<uint64_t>(u_s);
             if (u_s < 0 || u64 >= dcard) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
             auto r = rel->csr_range(u64);
-            uint32_t lo = r.begin, deg = r.count();
-            if (deg == 0u) {
+            if (!r.valid) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
+            uint64_t lo = r.begin, deg = r.count();
+            if (deg == 0ULL) {
                 if (stay) {
                     out[i] = u_s;
                     vbits[i >> 6] |= (1ULL << (i & 63u));
                     any_valid = true;
                 }
             } else {
-                uint64_t r = p3_splitmix_sample(seed, u64, static_cast<uint64_t>(i));
-                uint32_t idx = static_cast<uint32_t>(r % static_cast<uint64_t>(deg));
+                uint64_t rv = p3_splitmix_sample(seed, u64, static_cast<uint64_t>(i));
+                uint64_t idx = rv % deg;
                 out[i] = static_cast<int64_t>(rel->csr_col_tgt(lo + idx));
                 vbits[i >> 6] |= (1ULL << (i & 63u));
                 any_valid = true;

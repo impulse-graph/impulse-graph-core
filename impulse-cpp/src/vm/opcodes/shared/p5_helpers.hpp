@@ -171,7 +171,7 @@ IMPULSE_VM_NOINLINE inline bool p5_lane_walk_step_once(
         for (uint32_t i = 0; i < cur.len; ++i) {
             uint64_t mask = cur.masks[i];
             auto er = rel.csr_range(cur.nodes[i]);
-            for (uint32_t e = er.begin; e < er.end; ++e) {
+            for (uint64_t e = er.begin; e < er.end; ++e) {
                 uint64_t v = rel.csr_col_tgt(e);
                 uint64_t ev = !edge_mask ? ~0ULL
                     : ((e < edge_mask->length && edge_mask->is_valid_at(e)) ? static_cast<uint64_t>(edge_mask->read_i64_at(e)) : 0ULL);
@@ -184,9 +184,9 @@ IMPULSE_VM_NOINLINE inline bool p5_lane_walk_step_once(
         for (uint32_t i = 0; i < cur.len; ++i) {
             uint64_t mask = cur.masks[i];
             auto er = rel.csc_range(cur.nodes[i]);
-            for (uint32_t p = er.begin; p < er.end; ++p) {
+            for (uint64_t p = er.begin; p < er.end; ++p) {
                 uint64_t u = rel.csc_col_src(p);
-                uint32_t e = rel.csc_edge_id(p);
+                uint64_t e = rel.csc_edge_id(p);
                 uint64_t ev = !edge_mask ? ~0ULL
                     : ((e < edge_mask->length && edge_mask->is_valid_at(e)) ? static_cast<uint64_t>(edge_mask->read_i64_at(e)) : 0ULL);
                 uint64_t pass = mask & ev & ~excl.get(u);
