@@ -122,6 +122,7 @@ public sealed record RelationInfo(
 public sealed class Snapshot : IDisposable
 {
     private nint _handle;
+    private SnapshotSafeHandle? _safeHandle;
     private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
 
     public nint Handle => Volatile.Read(ref _handle);
@@ -755,13 +756,15 @@ public sealed class Snapshot : IDisposable
     {
         ArgumentNullException.ThrowIfNull(filePath);
 
-        _handle = NativeMethods.impulse_snapshot_open(filePath, out var status);
-        if (_handle == nint.Zero || status != ImpulseStatus.Ok)
+        var rawHandle = NativeMethods.impulse_snapshot_open(filePath, out var status);
+        if (rawHandle == nint.Zero || status != ImpulseStatus.Ok)
         {
             var errPtr = NativeMethods.impulse_get_last_error();
             var err = errPtr != nint.Zero ? Marshal.PtrToStringUTF8(errPtr) : status.ToString();
             throw new InvalidOperationException($"Failed to open binary snapshot '{filePath}': {err}");
         }
+        _safeHandle = new SnapshotSafeHandle(rawHandle);
+        _handle = rawHandle;
     }
 
     public ImpulseRelationEntry GetRelationEntry(ushort relationIndex)
@@ -1170,6 +1173,82 @@ public sealed class Snapshot : IDisposable
 
     public Vm.GraphKernels Kernels() => new Vm.GraphKernels(this);
 
+    public unsafe byte[] CompileImpK(string script, int optLevel = 1) =>
+        CompileDsl(script, optLevel, NativeMethods.impulse_compile_impk, "impulse_compile_impk");
+
+    public unsafe byte[] CompileImpScm(string script, int optLevel = 1) =>
+        CompileDsl(script, optLevel, NativeMethods.impulse_compile_impscm, "impulse_compile_impscm");
+
+    public unsafe byte[] CompileImpLog(string script, int optLevel = 1) =>
+        CompileDsl(script, optLevel, NativeMethods.impulse_compile_implog, "impulse_compile_implog");
+
+    private unsafe delegate int DslCompileFn(
+        string src,
+        nint snapshot,
+        int optLevel,
+        out byte* outImpb,
+        out nuint outLen,
+        byte* errBuf,
+        nuint errCap
+    );
+
+    private unsafe byte[] CompileDsl(string script, int optLevel, DslCompileFn fn, string fnName)
+    {
+        ArgumentNullException.ThrowIfNull(script);
+        _rwLock.EnterReadLock();
+        try
+        {
+            var h = EnsureOpen();
+            byte* errBuf = stackalloc byte[512];
+            int rc = fn(script, h, optLevel, out byte* outPtr, out nuint outLen, errBuf, 512);
+            if (rc != 0 || outPtr == null)
+            {
+                string msg = Marshal.PtrToStringUTF8((nint)errBuf) ?? $"{fnName} failed: rc={rc}";
+                throw new InvalidOperationException(msg);
+            }
+            try
+            {
+                var bytes = new byte[(int)outLen];
+                new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(bytes);
+                return bytes;
+            }
+            finally
+            {
+                NativeMethods.impulse_vm_free_bytes(outPtr);
+            }
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+            GC.KeepAlive(this);
+        }
+    }
+
+    public Vm.VmWorkspace ExecuteImpb(byte[] impb, ulong scratchBytes = 4UL * 1024UL * 1024UL)
+    {
+        ArgumentNullException.ThrowIfNull(impb);
+        var ws = new Vm.VmWorkspace(scratchBytes);
+        try
+        {
+            uint st = ws.Execute(impb, this);
+            if (st != 0)
+            {
+                ws.Dispose();
+                throw new InvalidOperationException($"impulse_vm_execute failed: status={st}");
+            }
+            return ws;
+        }
+        catch
+        {
+            ws.Dispose();
+            throw;
+        }
+    }
+
+    public Vm.VmWorkspace ImpK(string script) => ExecuteImpb(CompileImpK(script));
+    public Vm.VmWorkspace ImpLog(string script) => ExecuteImpb(CompileImpLog(script));
+    public Vm.VmWorkspace ImpScm(string script) => ExecuteImpb(CompileImpScm(script));
+
     public void Dispose()
     {
         Dispose(disposing: true);
@@ -1183,11 +1262,8 @@ public sealed class Snapshot : IDisposable
             _rwLock.EnterWriteLock();
             try
             {
-                var handle = Interlocked.Exchange(ref _handle, nint.Zero);
-                if (handle != nint.Zero)
-                {
-                    NativeMethods.impulse_snapshot_close(handle);
-                }
+                Interlocked.Exchange(ref _handle, nint.Zero);
+                Interlocked.Exchange(ref _safeHandle, null)?.Dispose();
             }
             finally
             {
@@ -1196,11 +1272,8 @@ public sealed class Snapshot : IDisposable
         }
         else
         {
-            var handle = Interlocked.Exchange(ref _handle, nint.Zero);
-            if (handle != nint.Zero)
-            {
-                NativeMethods.impulse_snapshot_close(handle);
-            }
+            Interlocked.Exchange(ref _handle, nint.Zero);
+            Interlocked.Exchange(ref _safeHandle, null)?.Dispose();
         }
     }
 }

@@ -121,6 +121,20 @@ func (w *Writer) AddRelation(
 	return nil
 }
 
+// SetRelationName assigns a UTF-8 relation name in the Section 2 Shared String Table.
+func (w *Writer) SetRelationName(relationIndex uint16, name string) error {
+	if w.ptr == nil {
+		return ErrInvalidArgument
+	}
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	status := C.impulse_writer_set_relation_name(w.ptr, C.uint16_t(relationIndex), cName)
+	if status != C.IMPULSE_OK {
+		return Status(status)
+	}
+	return nil
+}
+
 // AddAttribute adds node/edge attribute vector data payload to a target relation entry.
 func (w *Writer) AddAttribute(
 	relationIndex uint16,
