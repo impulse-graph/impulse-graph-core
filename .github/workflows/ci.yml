@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       cpp: ${{ steps.filter.outputs.cpp }}
+      nanoimps: ${{ steps.filter.outputs.nanoimps }}
       rust: ${{ steps.filter.outputs.rust }}
       cli: ${{ steps.filter.outputs.cli }}
       ffi: ${{ steps.filter.outputs.ffi }}
@@ -30,9 +31,14 @@ jobs:
           filters: |
             cpp:
               - 'impulse-cpp/**'
+              - 'nanoimps/**'
               - 'spec/**'
               - '.github/workflows/**'
               - 'CMakeLists.txt'
+            nanoimps:
+              - 'nanoimps/**'
+              - 'spec/**'
+              - '.github/workflows/**'
             rust:
               - 'impulse-rust/**'
               - 'impulse-cpp/**'
@@ -322,9 +328,48 @@ jobs:
           path: fuzz-artifacts/
           if-no-files-found: ignore
 
+  test-nanoimps:
+    name: Test nanoimps C99 (${{ matrix.os }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.nanoimps == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Build, Test & Install nanoimps (mmap mode)
+        run: |
+          cmake -S nanoimps -B build-nanoimps -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=stage-nanoimps
+          cmake --build build-nanoimps --config Release
+          ctest --test-dir build-nanoimps --output-on-failure -C Release
+          cmake --install build-nanoimps --config Release
+
+      - name: Build & Test nanoimps (NANOIMPS_NO_MMAP buffer-only mode)
+        run: |
+          cmake -S nanoimps -B build-nanoimps-nommap -DCMAKE_BUILD_TYPE=Release -DNANOIMPS_NO_MMAP=ON -DNANOIMPS_INSTALL=OFF
+          cmake --build build-nanoimps-nommap --config Release
+          ctest --test-dir build-nanoimps-nommap --output-on-failure -C Release
+
+      - name: Run nanoimps ASan/UBSan & Single-Header Smoke Test (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S nanoimps -B build-nanoimps-asan -DCMAKE_BUILD_TYPE=Debug -DNANOIMPS_SANITIZE=ON -DNANOIMPS_INSTALL=OFF
+          cmake --build build-nanoimps-asan
+          ctest --test-dir build-nanoimps-asan --output-on-failure
+          python3 nanoimps/tools/amalgamate.py -o build-nanoimps/nanoimps_single.h
+          cc -std=c99 -O2 -Wall -Wextra -Wpedantic -DNANOIMPS_IMPLEMENTATION -x c - -Ibuild-nanoimps -o build-nanoimps/single_smoke <<'EOF'
+          #include "nanoimps_single.h"
+          int main(void) { return nanoimps_version_string()[0] == '0' ? 0 : 1; }
+          EOF
+          ./build-nanoimps/single_smoke
+
   ci-gate:
     name: CI Gate / All Checks Passed
-    needs: [detect-changes, dependency-review, build-cpp-kernel, sanitizers, fuzz-smoke, test-rust-engine, test-cli-tooling, test-ffi-bindings]
+    needs: [detect-changes, dependency-review, build-cpp-kernel, test-nanoimps, sanitizers, fuzz-smoke, test-rust-engine, test-cli-tooling, test-ffi-bindings]
     if: always()
     runs-on: ubuntu-latest
     steps:

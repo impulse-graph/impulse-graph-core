@@ -910,6 +910,103 @@ static void test_mmap_file_open_roundtrip(void) {
 }
 #endif
 
+static void test_v012_api_version_flags_virtual_and_attr_helpers(void) {
+    /* 1. Version macros and runtime string */
+    EXPECT_STR_EQ(nanoimps_version_string(), NANOIMPS_VERSION_STRING);
+    EXPECT_EQ_U64(NANOIMPS_VERSION_MAJOR, 0U);
+    EXPECT_EQ_U64(NANOIMPS_VERSION_MINOR, 12U);
+    EXPECT_EQ_U64(NANOIMPS_VERSION_PATCH, 0U);
+
+    /* 2. Attr inline helpers on rich v0.11 snapshot */
+    buf_t b = build_rich_v11_snapshot(NULL, NULL);
+    nanoimps_snapshot_t* snap = NULL;
+    nanoimps_error_t err;
+    EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_VERIFY_DATA, &snap, &err), NANOIMPS_OK);
+
+    /* nanoimps_attr_str_at / bytes_at (64-bit offsets) */
+    const nanoimps_attr_view_t* handle = nanoimps_find_domain_attr(snap, 0, "handle");
+    const char* sptr = NULL;
+    uint64_t slen = 0ULL;
+    EXPECT_TRUE(nanoimps_attr_str_at(handle, 0, &sptr, &slen));
+    EXPECT_EQ_U64(slen, 3U);
+    EXPECT_TRUE(memcmp(sptr, "ada", 3U) == 0);
+    EXPECT_TRUE(nanoimps_attr_str_at(handle, 1, &sptr, &slen));
+    EXPECT_EQ_U64(slen, 0U);
+    EXPECT_TRUE(nanoimps_attr_str_at(handle, 2, &sptr, &slen));
+    EXPECT_EQ_U64(slen, 5U);
+    EXPECT_TRUE(memcmp(sptr, "linus", 5U) == 0);
+    EXPECT_TRUE(!nanoimps_attr_str_at(handle, 3, &sptr, &slen));
+
+    /* nanoimps_attr_bool_at (BOOL_BITPACK 0x0A = 0b1010 -> false, true, false, true) */
+    const nanoimps_attr_view_t* active = nanoimps_find_domain_attr(snap, 1, "active");
+    bool bval = false;
+    EXPECT_TRUE(nanoimps_attr_bool_at(active, 0, &bval) && !bval);
+    EXPECT_TRUE(nanoimps_attr_bool_at(active, 1, &bval) && bval);
+    EXPECT_TRUE(nanoimps_attr_bool_at(active, 2, &bval) && !bval);
+    EXPECT_TRUE(nanoimps_attr_bool_at(active, 3, &bval) && bval);
+    EXPECT_TRUE(!nanoimps_attr_bool_at(active, 4, &bval));
+
+    /* Non-virtual relation returns NOT_FOUND for virtual_children */
+    const uint16_t* kids = NULL;
+    uint16_t kcnt = 0U;
+    EXPECT_EQ_U64(nanoimps_relation_virtual_children(snap, 0, &kids, &kcnt), NANOIMPS_ERR_NOT_FOUND);
+    EXPECT_TRUE(!nanoimps_relation_is_simple_undirected(nanoimps_relation(snap, 0)));
+
+    nanoimps_close(snap);
+
+    /* 3. SIMPLE_UNDIRECTED feature flag bitmask */
+    const size_t rel0_pos = 4480U;
+    uint64_t feats = 0ULL;
+    memcpy(&feats, b.data + rel0_pos + 0x20, 8U);
+    feats |= NANOIMPS_REL_FEAT_SIMPLE_UNDIRECTED;
+    put_u64_le(b.data + rel0_pos + 0x20, feats);
+
+    snap = NULL;
+    EXPECT_EQ_U64(nanoimps_open_buffer(b.data, b.size, NANOIMPS_OPEN_DEFAULT, &snap, &err), NANOIMPS_OK);
+    EXPECT_TRUE(nanoimps_relation_is_simple_undirected(nanoimps_relation(snap, 0)));
+    nanoimps_close(snap);
+    free(b.data);
+
+    /* 4. Valid virtual relation children accessor (rel 0 = physical empty, rel 1 = virtual -> {0}) */
+    buf_t vb;
+    memset(&vb, 0, sizeof(vb));
+    buf_append_zeros(&vb, 4096U);
+    const char vpool[] = "\0P0\0V1\0";
+    uint32_t vpool_len = (uint32_t)(sizeof(vpool) - 1U);
+    uint8_t u32_tmp[4];
+    put_u32_le(u32_tmp, vpool_len);
+    buf_append(&vb, u32_tmp, 4U);
+    buf_append(&vb, vpool, vpool_len);
+    buf_align(&vb, 128U);
+
+    size_t pr0 = vb.size;
+    buf_append_zeros(&vb, 192U);
+    size_t vr1 = vb.size;
+    buf_append_zeros(&vb, 192U);
+    buf_align(&vb, 128U);
+    write_v11_header(vb.data, NANOIMPS_MIN_SPEC_VERSION, 0U, 2U, 0U, 0ULL);
+
+    uint8_t* p = vb.data + pr0;
+    put_u16_le(p + 0x00, 0U);
+    put_u32_le(p + 0x0C, 1U); /* "P0" */
+    p[0x06] = NANOIMPS_ENC_RAW_UINT32;
+
+    p = vb.data + vr1;
+    put_u16_le(p + 0x00, 1U);
+    put_u32_le(p + 0x0C, 4U); /* "V1" */
+    put_u64_le(p + 0x20, NANOIMPS_REL_FEAT_VIRTUAL);
+    put_u16_le(p + 0x6A, 1U);
+    put_u16_le(p + 0x6C, 0U);
+
+    snap = NULL;
+    EXPECT_EQ_U64(nanoimps_open_buffer(vb.data, vb.size, NANOIMPS_OPEN_DEFAULT, &snap, &err), NANOIMPS_OK);
+    EXPECT_EQ_U64(nanoimps_relation_virtual_children(snap, 1, &kids, &kcnt), NANOIMPS_OK);
+    EXPECT_EQ_U64(kcnt, 1U);
+    EXPECT_EQ_U64(kids[0], 0U);
+    nanoimps_close(snap);
+    free(vb.data);
+}
+
 int main(void) {
     RUN_TEST(test_rich_v11_roundtrip);
     RUN_TEST(test_default_open_skips_edge_scan_vs_verify_data);
@@ -918,6 +1015,7 @@ int main(void) {
     RUN_TEST(test_virtual_relation_cycle_rejection);
     RUN_TEST(test_p1_regressions);
     RUN_TEST(test_csc_edge_ids_and_coo_explicit_eids_hardening);
+    RUN_TEST(test_v012_api_version_flags_virtual_and_attr_helpers);
 #ifndef NANOIMPS_NO_MMAP
     RUN_TEST(test_mmap_file_open_roundtrip);
 #endif

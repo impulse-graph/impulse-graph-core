@@ -294,6 +294,17 @@ if(IMPULSE_BUILD_TESTS)
     target_link_libraries(test_vm_64bit_edges PRIVATE impulse_graph_static)
     target_include_directories(test_vm_64bit_edges PRIVATE src/vm)
     add_test(NAME test_vm_64bit_edges COMMAND test_vm_64bit_edges)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../nanoimps/nanoimps.c")
+        add_executable(test_nanoimps_e2e_compliance
+            tests/test_nanoimps_e2e_compliance.cpp
+            ../nanoimps/nanoimps.c
+        )
+        set_source_files_properties(../nanoimps/nanoimps.c PROPERTIES LANGUAGE C)
+        target_link_libraries(test_nanoimps_e2e_compliance PRIVATE impulse_graph_static)
+        target_include_directories(test_nanoimps_e2e_compliance PRIVATE ../nanoimps)
+        add_test(NAME test_nanoimps_e2e_compliance COMMAND test_nanoimps_e2e_compliance)
+    endif()
 endif()
 
 # --- Fuzz Targets (libFuzzer / standalone mutation driver) ---------------

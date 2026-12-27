@@ -24,6 +24,13 @@
 extern "C" {
 #endif
 
+/* --- Library Version ----------------------------------------------------- */
+
+#define NANOIMPS_VERSION_MAJOR          0U
+#define NANOIMPS_VERSION_MINOR          12U
+#define NANOIMPS_VERSION_PATCH          0U
+#define NANOIMPS_VERSION_STRING         "0.12.0"
+
 /* --- Format Constants (Spec v0.11.0+) ------------------------------------ */
 
 #define NANOIMPS_MAGIC                  0x494D5053U /* 'I' 'M' 'P' 'S' (LE) */
@@ -48,6 +55,13 @@ extern "C" {
 #define NANOIMPS_REL_FEAT_HAS_COO              0x0000000000000100ULL
 #define NANOIMPS_REL_FEAT_COO_EXPLICIT_EIDS    0x0000000000000200ULL
 #define NANOIMPS_REL_FEAT_CSC_EDGE_IDS         0x0000000000000400ULL
+#define NANOIMPS_REL_FEAT_CSR_SORTED           0x0000000000000800ULL
+#define NANOIMPS_REL_FEAT_NO_SELF_LOOPS        0x0000000000001000ULL
+#define NANOIMPS_REL_FEAT_SYMMETRIC            0x0000000000002000ULL
+#define NANOIMPS_REL_FEAT_SIMPLE_UNDIRECTED \
+    (NANOIMPS_REL_FEAT_CSR_SORTED | \
+     NANOIMPS_REL_FEAT_NO_SELF_LOOPS | \
+     NANOIMPS_REL_FEAT_SYMMETRIC)
 
 /* Open Option Flags */
 #define NANOIMPS_OPEN_DEFAULT           0x00000000U /* O(metadata) open; zero payload touches */
@@ -316,6 +330,11 @@ nanoimps_status_t nanoimps_open_buffer(
 void nanoimps_close(nanoimps_snapshot_t* snap);
 
 /**
+ * @brief Return the compile-time library version string (e.g. "0.12.0").
+ */
+const char* nanoimps_version_string(void);
+
+/**
  * @brief Return a static human-readable name for a nanoimps_status_t code.
  */
 const char* nanoimps_status_string(nanoimps_status_t status);
@@ -391,6 +410,18 @@ nanoimps_status_t nanoimps_relation_coo(
     const nanoimps_snapshot_t* snap,
     uint16_t                   relation_id,
     nanoimps_coo_view_t*       out_view
+);
+
+/**
+ * @brief Retrieve child relation IDs of a virtual relation.
+ *
+ * Returns NANOIMPS_ERR_NOT_FOUND if relation_id is out of bounds or not virtual.
+ */
+nanoimps_status_t nanoimps_relation_virtual_children(
+    const nanoimps_snapshot_t* snap,
+    uint16_t                   relation_id,
+    const uint16_t**           out_children,
+    uint16_t*                  out_count
 );
 
 /* --- Attribute API (Node Domain & Edge Relation) ------------------------- */
@@ -512,6 +543,87 @@ static inline bool nanoimps_attr_is_valid(const nanoimps_attr_view_t* attr, uint
     }
     const uint8_t* bm = (const uint8_t*)attr->validity_bitmap;
     return ((bm[row >> 3] >> (row & 7U)) & 1U) != 0U;
+}
+
+static inline bool nanoimps_relation_is_simple_undirected(const nanoimps_relation_t* rel) {
+    return rel != NULL && rel->has_csr &&
+           ((rel->section_features & NANOIMPS_REL_FEAT_SIMPLE_UNDIRECTED) ==
+            NANOIMPS_REL_FEAT_SIMPLE_UNDIRECTED);
+}
+
+static inline bool nanoimps_attr_bool_at(
+    const nanoimps_attr_view_t* attr,
+    uint64_t                    row,
+    bool*                       out_val
+) {
+    if (!attr || !out_val || attr->type_code != NANOIMPS_ATTR_BOOL_BITPACK ||
+        attr->dimension != 1U || row >= attr->count || !attr->data) {
+        return false;
+    }
+    const uint8_t* bm = (const uint8_t*)attr->data;
+    *out_val = ((bm[row >> 3] >> (row & 7U)) & 1U) != 0U;
+    return true;
+}
+
+static inline bool nanoimps_attr_bytes_at(
+    const nanoimps_attr_view_t* attr,
+    uint64_t                    row,
+    const void**                out_ptr,
+    uint64_t*                   out_len
+) {
+    if (!attr || !out_ptr || !out_len || row >= attr->count ||
+        (attr->type_code != NANOIMPS_ATTR_STRING && attr->type_code != NANOIMPS_ATTR_BYTES)) {
+        return false;
+    }
+    if (attr->offsets != NULL) {
+        const uint8_t* off_base = (const uint8_t*)attr->offsets;
+        uint64_t start = 0ULL;
+        uint64_t end = 0ULL;
+        if (attr->offsets_64bit) {
+            if ((row + 2ULL) * 8ULL > attr->offsets_bytes) {
+                return false;
+            }
+            start = nanoimps_load_u64_le(off_base + row * 8ULL);
+            end   = nanoimps_load_u64_le(off_base + (row + 1ULL) * 8ULL);
+        } else {
+            if ((row + 2ULL) * 4ULL > attr->offsets_bytes) {
+                return false;
+            }
+            start = (uint64_t)nanoimps_load_u32_le(off_base + row * 4ULL);
+            end   = (uint64_t)nanoimps_load_u32_le(off_base + (row + 1ULL) * 4ULL);
+        }
+        if (end < start || end > attr->data_bytes) {
+            return false;
+        }
+        *out_len = end - start;
+        *out_ptr = (attr->data != NULL) ? (const void*)((const uint8_t*)attr->data + start) : NULL;
+        return true;
+    }
+    if (attr->dimension > 0U && attr->data != NULL) {
+        uint64_t dim = (uint64_t)attr->dimension;
+        uint64_t start = row * dim;
+        if (start + dim > attr->data_bytes) {
+            return false;
+        }
+        *out_ptr = (const void*)((const uint8_t*)attr->data + start);
+        *out_len = dim;
+        return true;
+    }
+    return false;
+}
+
+static inline bool nanoimps_attr_str_at(
+    const nanoimps_attr_view_t* attr,
+    uint64_t                    row,
+    const char**                out_ptr,
+    uint64_t*                   out_len
+) {
+    const void* raw_ptr = NULL;
+    if (!out_ptr || !nanoimps_attr_bytes_at(attr, row, &raw_ptr, out_len)) {
+        return false;
+    }
+    *out_ptr = (const char*)raw_ptr;
+    return true;
 }
 
 #ifdef __cplusplus
