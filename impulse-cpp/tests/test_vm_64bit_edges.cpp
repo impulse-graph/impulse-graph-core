@@ -94,10 +94,11 @@ static void test_vm_64bit_edge_offset_oob_guards_across_opcodes() {
     snap.relation_count = 1u;
     snap.relations = &rel;
 
-    std::vector<uint8_t> arena_buf(256u * 1024u, 0u);
+    std::vector<uint8_t> arena_buf(256u * 1024u + 128u, 0u);
+    uint8_t* aligned_arena = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(arena_buf.data()) + 127u) & ~uintptr_t(127u));
     auto run_expect_oob = [&](const std::vector<uint64_t>& prog, const char* label) {
         impulse_vm_workspace_t* ws = nullptr;
-        CHECK(impulse_workspace_init(arena_buf.data(), arena_buf.size(), &ws) == IMPULSE_VM_OK);
+        CHECK(impulse_workspace_init(aligned_arena, 256u * 1024u, &ws) == IMPULSE_VM_OK);
         impulse_vm_status_t rc = execute_words_internal(prog.data(), prog.size(), &snap, *ws, 10000ULL);
         if (rc != IMPULSE_VM_ERR_OUT_OF_BOUNDS) {
             std::fprintf(stderr, "%s: expected OUT_OF_BOUNDS(2), got %u (pc=%u)\n",
@@ -217,9 +218,10 @@ static void test_vm_64bit_edge_idx_width_valid_walk_and_weighted_spmv() {
         pack_word(Opcode::OP_SET_CARDINALITY, 0u, 0u, 2u, 2u, 0u, 0u, 0u, 0u),
         pack_word(Opcode::OP_HALT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
     };
-    std::vector<uint8_t> arena_buf(256u * 1024u, 0u);
+    std::vector<uint8_t> arena_buf(256u * 1024u + 128u, 0u);
+    uint8_t* aligned_arena = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(arena_buf.data()) + 127u) & ~uintptr_t(127u));
     impulse_vm_workspace_t* ws = nullptr;
-    CHECK(impulse_workspace_init(arena_buf.data(), arena_buf.size(), &ws) == IMPULSE_VM_OK);
+    CHECK(impulse_workspace_init(aligned_arena, 256u * 1024u, &ws) == IMPULSE_VM_OK);
     CHECK(execute_words_internal(prog.data(), prog.size(), &snap, *ws, 10000ULL) == IMPULSE_VM_OK);
     CHECK(ws->read_r_raw(2u) == 1ULL);
 
@@ -235,7 +237,7 @@ static void test_vm_64bit_edge_idx_width_valid_walk_and_weighted_spmv() {
         pack_word(Opcode::OP_SPMV, 3u, 0u, 2u, 1u, 1u, 0u, 0u, 0u),           // V2 = rev min-plus from 2: V2[1] = 6.0 + 3.5 = 9.5
         pack_word(Opcode::OP_HALT, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
     };
-    CHECK(impulse_workspace_init(arena_buf.data(), arena_buf.size(), &ws) == IMPULSE_VM_OK);
+    CHECK(impulse_workspace_init(aligned_arena, 256u * 1024u, &ws) == IMPULSE_VM_OK);
     CHECK(execute_words_internal(spmv_prog.data(), spmv_prog.size(), &snap, *ws, 10000ULL) == IMPULSE_VM_OK);
     CHECK(ws->v_regs[1] && ws->v_regs[1]->length == 3u);
     CHECK(std::fabs(ws->v_regs[1]->f64_data[1] - 2.5) < 1e-12);
