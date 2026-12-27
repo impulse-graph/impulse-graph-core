@@ -1943,7 +1943,9 @@ PYBIND11_MODULE(_impulse_native, m) {
         const std::string& cypher,
         const PyImpulseSnapshot* snapshot,
         const py::dict& param_types,
-        bool enable_optimizations
+        bool enable_optimizations,
+        const py::dict& catalog,
+        const std::string& default_start_domain
     ) -> py::dict {
         auto to_upper_ascii = [](std::string s) {
             std::transform(s.begin(), s.end(), s.begin(),
@@ -2006,14 +2008,32 @@ PYBIND11_MODULE(_impulse_native, m) {
             }
             pmap[key] = std::move(spec);
         }
-        std::string impscm_src = impulse::compiler::CypherCompiler::lower_to_impscm(cypher, pmap);
+        std::unordered_map<std::string, uint16_t> rel_cat;
+        for (auto item : catalog) {
+            std::string k = py::str(item.first);
+            int rid = item.second.cast<int>();
+            if (rid >= 0 && rid <= 0xFFFF) {
+                rel_cat[k] = static_cast<uint16_t>(rid);
+            }
+        }
         const impulse_snapshot_t* s_ptr = snapshot ? snapshot->raw_handle() : nullptr;
+        std::string eff_start_dom = default_start_domain;
+        if (eff_start_dom.empty() && s_ptr != nullptr && impulse_snapshot_domain_count(s_ptr) > 0) {
+            impulse_domain_catalog_entry_t entry{};
+            const char* dname = nullptr;
+            if (impulse_snapshot_get_domain_entry(s_ptr, 0, &entry, &dname) == IMPULSE_OK && dname && dname[0] != '\0') {
+                eff_start_dom = dname;
+            }
+        }
+        std::string impscm_src = impulse::compiler::CypherCompiler::lower_to_impscm(
+            cypher, pmap, eff_start_dom, rel_cat);
         auto res = impulse::compiler::ImpScmCompiler::compile(impscm_src, s_ptr, enable_optimizations);
         py::dict out = pack_compile_result(res);
         out["impscm_source"] = impscm_src;
         return out;
     }, py::arg("cypher"), py::arg("snapshot") = nullptr, py::arg("param_types") = py::dict(),
-       py::arg("enable_optimizations") = true,
+       py::arg("enable_optimizations") = true, py::arg("catalog") = py::dict(),
+       py::arg("default_start_domain") = std::string(),
        "Lower openCypher (with DECIMAL64 literals, CAST, and typed $params) to ImpScheme v0.11 and compile to .impb");
 
     m.def("compile_multilane", [](

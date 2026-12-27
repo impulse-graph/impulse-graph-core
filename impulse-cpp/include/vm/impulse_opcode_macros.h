@@ -137,7 +137,8 @@ static inline bool vm_u64_mul_overflow(uint64_t a, uint64_t b, uint64_t* out) no
     X(0x55, MAP_KEYS_TO_DENSE) \
     X(0x56, MAP_DENSE_TO_KEYS) \
     X(0x57, COLLECT)           \
-    X(0x58, VEC_DECIMAL_ALU)
+    X(0x58, VEC_DECIMAL_ALU)   \
+    X(0x59, VEC_LUT2D)
 
 #define VM_IMPLEMENTED_PILLAR5_OPS(X) \
     X(0x60, LANE_INIT_SEEDS)    \

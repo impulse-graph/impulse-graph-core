@@ -785,6 +785,19 @@
                 }
             }
         }
+        if (name.size() >= 2 && name[0] == '#') {
+            bool all_digits = true;
+            for (size_t k = 1; k < name.size(); ++k) {
+                if (name[k] < '0' || name[k] > '9') { all_digits = false; break; }
+            }
+            if (all_digits) {
+                size_t idx = std::stoul(name.substr(1));
+                if (idx < snap->relations.size()) {
+                    const auto& r = snap->relations[idx];
+                    return {r.relation_id, idx, r.src_domain_id, r.tgt_domain_id, name};
+                }
+            }
+        }
         throw std::runtime_error("UNKNOWN_SCHEMA_ENTITY: unknown relation '" + name + "'");
     }
 
