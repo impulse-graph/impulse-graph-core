@@ -187,10 +187,17 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Build C++20 Static Kernel (for CGO & N-API)
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build C++20 Static & Shared Kernels (for CGO, N-API, and .NET P/Invoke)
         run: |
           cmake -B impulse-cpp/build -S impulse-cpp -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DIMPULSE_BUILD_TESTS=OFF -DIMPULSE_BUILD_EXAMPLES=OFF
           cmake --build impulse-cpp/build --target impulse_graph_static hwy -j"$(nproc)"
+          cmake -B impulse-cpp/build-shared -S impulse-cpp -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DIMPULSE_BUILD_TESTS=OFF -DIMPULSE_BUILD_EXAMPLES=OFF
+          cmake --build impulse-cpp/build-shared --target impulse_graph -j"$(nproc)"
 
       - name: Test Python Bindings & Package Validation
         run: |
@@ -203,10 +210,22 @@ jobs:
             pytest
           fi
 
-      - name: Test Go Bindings
+      - name: Test Go Bindings (vet, race, examples)
         run: |
           if [ -d impulse-go ]; then
-            cd impulse-go && go test ./...
+            cd impulse-go
+            go vet ./...
+            go test -race -v ./...
+            go build ./examples/...
+          fi
+
+      - name: Test .NET / C# Bindings & NuGet Pack
+        run: |
+          if [ -f impulse-dotnet/ImpulseGraph.csproj ]; then
+            LIB_DIR="$(pwd)/impulse-cpp/build-shared"
+            LD_LIBRARY_PATH="${LIB_DIR}:${LD_LIBRARY_PATH:-}" \
+              dotnet test impulse-dotnet/tests/ImpulseGraph.Tests.csproj -c Release --verbosity normal
+            dotnet pack impulse-dotnet/ImpulseGraph.csproj -c Release -o impulse-dotnet/nupkg
           fi
 
       - name: Test Node Bindings
