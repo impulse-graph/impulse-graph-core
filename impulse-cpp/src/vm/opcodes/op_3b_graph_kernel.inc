@@ -31,6 +31,16 @@ VM_OP_CASE(GRAPH_KERNEL) {
     };
     const bool has_valid_csc = (rel->has_csc && rel->csc_row_off_raw != nullptr &&
                                 static_cast<uint64_t>(rel->csc_row_off_len) >= n64 + 1ULL);
+    for (uint32_t u = 0u; u < n; ++u) {
+        if ((rel->has_csr || rel->row_offsets != nullptr) && !rel->csr_range(u).valid) {
+            ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+            VM_DISPATCH();
+        }
+        if (has_valid_csc && !rel->csc_range(u).valid) {
+            ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+            VM_DISPATCH();
+        }
+    }
     const size_t full_mark = ws.arena.pos;
 
     // -------------------------------------------------------------------------
@@ -168,8 +178,8 @@ VM_OP_CASE(GRAPH_KERNEL) {
                     if (!node_in(u)) continue;
                     if (skip_modal && vm_atomic_load_u32(&parent[u]) == modal_root) continue;
                     auto er = rel->csr_range(u);
-                    const uint32_t e_start = (kNeighborRounds < er.count()) ? (er.begin + kNeighborRounds) : er.end;
-                    for (uint32_t e = e_start; e < er.end; ++e) {
+                    const uint64_t e_start = (kNeighborRounds < er.count()) ? (er.begin + kNeighborRounds) : er.end;
+                    for (uint64_t e = e_start; e < er.end; ++e) {
                         const uint64_t v64 = rel->csr_col_tgt(e);
                         if (v64 < n) {
                             const uint32_t v = static_cast<uint32_t>(v64);
@@ -184,8 +194,8 @@ VM_OP_CASE(GRAPH_KERNEL) {
                 if (!node_in(u)) continue;
                 if (skip_modal && parent[u] == modal_root) continue;
                 auto er = rel->csr_range(u);
-                const uint32_t e_start = (kNeighborRounds < er.count()) ? (er.begin + kNeighborRounds) : er.end;
-                for (uint32_t e = e_start; e < er.end; ++e) {
+                const uint64_t e_start = (kNeighborRounds < er.count()) ? (er.begin + kNeighborRounds) : er.end;
+                for (uint64_t e = e_start; e < er.end; ++e) {
                     const uint64_t v64 = rel->csr_col_tgt(e);
                     if (v64 < n) {
                         const uint32_t v = static_cast<uint32_t>(v64);

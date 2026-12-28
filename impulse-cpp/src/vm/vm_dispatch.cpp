@@ -261,6 +261,7 @@ static impulse_vm_status_t run_words_unlocked(
     #include "opcodes/op_56_map_dense_to_keys.inc"
     #include "opcodes/op_57_collect.inc"
     #include "opcodes/op_58_vec_decimal_alu.inc"
+    #include "opcodes/op_59_vec_lut2d.inc"
 
     // --- Pillar 5: Multi-Lane, Vector ANN/Rerank/Pool & MITra LANE_STATE (0x60..0x6F) ---
     #include "opcodes/op_60_lane_init_seeds.inc"
@@ -298,8 +299,13 @@ static impulse_vm_status_t run_words_unlocked(
 bool vm_exec_morsel_p4_op(
     impulse_vm_workspace_t& ws,
     const VmSnapshotView* snap,
-    uint64_t w
+    uint64_t w,
+    const uint64_t* words,
+    size_t word_count
 ) noexcept {
+    (void)snap;
+    (void)words;
+    (void)word_count;
     const uint8_t _dop = IMP_OPCODE(w);
 #define VM_OP_CASE(NAME) case static_cast<uint8_t>(Opcode::OP_##NAME):
 #define VM_DISPATCH() return true
@@ -320,6 +326,7 @@ bool vm_exec_morsel_p4_op(
         #include "opcodes/op_4f_coalesce.inc"
         #include "opcodes/op_51_vec_point.inc"
         #include "opcodes/op_58_vec_decimal_alu.inc"
+        #include "opcodes/op_59_vec_lut2d.inc"
         #include "opcodes/op_6a_vector_rerank.inc"
         default:
             ws.status = IMPULSE_VM_ERR_INVALID_OPCODE;
@@ -696,9 +703,13 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
             rels[r].coo_order = rd.coo_order;
             rels[r].section_features = rd.section_features;
 
-            if (rd.node_count >= UINT32_MAX || rd.edge_count > UINT32_MAX) {
+            if (rd.node_count >= UINT32_MAX) {
                 return false;
             }
+            if (rels[r].edge_idx_width == 4u && rd.edge_count > UINT32_MAX) {
+                return false;
+            }
+            const uint64_t n_edges = rd.edge_count;
             auto orel_it = snapshot->overlay_relations.find(static_cast<uint16_t>(r));
             if (orel_it != snapshot->overlay_relations.end()) {
                 const auto& ext = orel_it->second;
@@ -706,7 +717,7 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
                 rels[r].csr_row_off_raw = ext.csr_off;
                 rels[r].csr_col_idx_raw = (ext.edge_count > 0u) ? ext.csr_col : nullptr;
                 rels[r].row_off_len = static_cast<uint32_t>(ext.node_count) + 1u;
-                rels[r].col_tgt_len = static_cast<uint32_t>(ext.edge_count);
+                rels[r].col_tgt_len = ext.edge_count;
                 rels[r].node_id_width = ext.node_id_width;
                 rels[r].src_node_width = ext.node_id_width;
                 rels[r].tgt_node_width = ext.node_id_width;
@@ -723,9 +734,11 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
             } else {
             if (rels[r].has_csr) {
                 const uint32_t n_rows = static_cast<uint32_t>(rd.node_count) + 1u;
-                const uint32_t n_edges = static_cast<uint32_t>(rd.edge_count);
-                const size_t need_ro = static_cast<size_t>(n_rows) * rels[r].edge_idx_width;
-                const size_t need_ct = static_cast<size_t>(n_edges) * tgt_w;
+                const uint64_t need_ro = static_cast<uint64_t>(n_rows) * rels[r].edge_idx_width;
+                if (n_edges > (fsz / tgt_w)) {
+                    return false;
+                }
+                const uint64_t need_ct = n_edges * tgt_w;
                 if (rd.csr_row_off_offset > fsz || rd.csr_row_off_bytes > fsz - rd.csr_row_off_offset ||
                     rd.csr_row_off_bytes < need_ro ||
                     rd.csr_col_idx_offset > fsz || rd.csr_col_idx_bytes > fsz - rd.csr_col_idx_offset ||
@@ -739,8 +752,10 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
             }
             if (rels[r].has_csc) {
                 const uint32_t csc_rows = static_cast<uint32_t>(rd.csc_row_off_bytes / rels[r].edge_idx_width);
-                const uint32_t n_edges = static_cast<uint32_t>(rd.edge_count);
-                const size_t need_ct = static_cast<size_t>(n_edges) * src_w;
+                if (n_edges > (fsz / src_w)) {
+                    return false;
+                }
+                const uint64_t need_ct = n_edges * src_w;
                 if (rd.csc_row_off_offset > fsz || rd.csc_row_off_bytes > fsz - rd.csc_row_off_offset ||
                     rd.csc_col_idx_offset > fsz || rd.csc_col_idx_bytes > fsz - rd.csc_col_idx_offset ||
                     rd.csc_col_idx_bytes < need_ct) {
@@ -752,7 +767,10 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
                 if (rels[r].col_tgt_len == 0u) rels[r].col_tgt_len = n_edges;
                 if (((rd.section_features & IMPULSE_SECTION_FEAT_CSC_EDGE_IDS) != 0ULL || rd.csc_edge_id_offset > 0u) &&
                     n_edges > 0u) {
-                    const size_t need_eid = static_cast<size_t>(n_edges) * rels[r].edge_idx_width;
+                    if (n_edges > (fsz / rels[r].edge_idx_width)) {
+                        return false;
+                    }
+                    const uint64_t need_eid = n_edges * rels[r].edge_idx_width;
                     if (rd.csc_edge_id_offset == 0u || rd.csc_edge_id_offset > fsz || need_eid > fsz - rd.csc_edge_id_offset) {
                         return false;
                     }
@@ -760,15 +778,20 @@ bool build_snapshot_view_from_imps(const impulse_snapshot_t* snapshot,
                 }
             }
             if (rels[r].has_coo) {
-                const uint32_t n_edges = static_cast<uint32_t>(rd.edge_count);
-                const size_t need_src = static_cast<size_t>(n_edges) * src_w;
-                const size_t need_tgt = static_cast<size_t>(n_edges) * tgt_w;
+                if (n_edges > (fsz / src_w) || n_edges > (fsz / tgt_w)) {
+                    return false;
+                }
+                const uint64_t need_src = n_edges * src_w;
+                const uint64_t need_tgt = n_edges * tgt_w;
                 if (rd.coo_src_offset > fsz || rd.coo_src_bytes > fsz - rd.coo_src_offset || rd.coo_src_bytes < need_src ||
                     rd.coo_tgt_offset > fsz || rd.coo_tgt_bytes > fsz - rd.coo_tgt_offset || rd.coo_tgt_bytes < need_tgt) {
                     return false;
                 }
                 if (rd.coo_edge_id_offset > 0u || rd.coo_edge_id_bytes > 0u) {
-                    const size_t need_eid = static_cast<size_t>(n_edges) * rels[r].edge_idx_width;
+                    if (n_edges > (fsz / rels[r].edge_idx_width)) {
+                        return false;
+                    }
+                    const uint64_t need_eid = n_edges * rels[r].edge_idx_width;
                     if (rd.coo_edge_id_offset > fsz || rd.coo_edge_id_bytes > fsz - rd.coo_edge_id_offset ||
                         rd.coo_edge_id_bytes < need_eid) {
                         return false;

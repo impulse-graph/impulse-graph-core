@@ -5,8 +5,21 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageId>ImpulseGraph</PackageId>
-    <Version>0.11.0</Version>
+    <Version>0.12.0</Version>
     <Authors>Impulse Graph Team</Authors>
     <Description>Impulse Graph Engine .NET C# &amp; F# Zero-Copy C-ABI Binary Snapshot Binding</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://www.impulsegraph.org</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/impulse-graph/impulse-graph-core</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>graph;analytics;zero-copy;mmap;csr;datalog;graphblas;impulse</PackageTags>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**;examples/**" />
+    <None Remove="tests/**;examples/**" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>

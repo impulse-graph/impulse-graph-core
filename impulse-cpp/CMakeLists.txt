@@ -97,6 +97,7 @@ set(IMPULSE_CORE_SOURCES
     src/vm/vm_validator.cpp
     src/vm/vm_memory_planner.cpp
     src/vm/vm_dispatch.cpp
+    src/vm/vm_multilane_batch.cpp
     src/vm/vm_simd_hwy.cpp
 )
 
@@ -278,11 +279,32 @@ if(IMPULSE_BUILD_TESTS)
                          --java-cmd "$<TARGET_FILE:vm_fixture_batch_runner> --scalar-simd")
     endif()
 
+    add_executable(test_multilane_batch tests/test_multilane_batch.cpp)
+    target_link_libraries(test_multilane_batch PRIVATE impulse_graph_static)
+    target_include_directories(test_multilane_batch PRIVATE src)
+    add_test(NAME test_multilane_batch COMMAND test_multilane_batch)
+
     add_executable(bench_vm_e2e tests/bench_vm_e2e.cpp)
     target_link_libraries(bench_vm_e2e PRIVATE impulse_graph_static)
 
     add_executable(bench_storage_coverage tests/bench_storage_coverage.cpp)
     target_link_libraries(bench_storage_coverage PRIVATE impulse_graph_static)
+
+    add_executable(test_vm_64bit_edges tests/test_vm_64bit_edges.cpp)
+    target_link_libraries(test_vm_64bit_edges PRIVATE impulse_graph_static)
+    target_include_directories(test_vm_64bit_edges PRIVATE src/vm)
+    add_test(NAME test_vm_64bit_edges COMMAND test_vm_64bit_edges)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../nanoimps/nanoimps.c")
+        add_executable(test_nanoimps_e2e_compliance
+            tests/test_nanoimps_e2e_compliance.cpp
+            ../nanoimps/nanoimps.c
+        )
+        set_source_files_properties(../nanoimps/nanoimps.c PROPERTIES LANGUAGE C)
+        target_link_libraries(test_nanoimps_e2e_compliance PRIVATE impulse_graph_static)
+        target_include_directories(test_nanoimps_e2e_compliance PRIVATE ../nanoimps)
+        add_test(NAME test_nanoimps_e2e_compliance COMMAND test_nanoimps_e2e_compliance)
+    endif()
 endif()
 
 # --- Fuzz Targets (libFuzzer / standalone mutation driver) ---------------

@@ -92,18 +92,27 @@ inline bool p3_fwd_step(VmArena& arena,
                         const uint32_t* src, uint32_t src_len,
                         const uint32_t* excl1, uint32_t excl1_len,
                         const uint32_t* excl2, uint32_t excl2_len,
-                        uint32_t** out_ptr, uint32_t* out_len) noexcept {
+                        uint32_t** out_ptr, uint32_t* out_len,
+                        impulse_vm_status_t* err_out = nullptr) noexcept {
     size_t cap = 0u;
     for (uint32_t i = 0; i < src_len; ++i) {
-        cap += rel.csr_range(src[i]).count();
+        auto er = rel.csr_range(src[i]);
+        if (!er.valid) {
+            if (err_out) *err_out = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+            return false;
+        }
+        cap += static_cast<size_t>(er.count());
     }
     if (cap == 0u) { *out_ptr = nullptr; *out_len = 0u; return true; }
     uint32_t* buf = arena.alloc_array<uint32_t>(cap, 8);
-    if (!buf) return false;
+    if (!buf) {
+        if (err_out) *err_out = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+        return false;
+    }
     uint32_t cnt = 0u;
     for (uint32_t i = 0; i < src_len; ++i) {
         auto er = rel.csr_range(src[i]);
-        for (uint32_t e = er.begin; e < er.end; ++e) {
+        for (uint64_t e = er.begin; e < er.end; ++e) {
             uint32_t v = static_cast<uint32_t>(rel.csr_col_tgt(e));
             if (!p3_sorted_contains(excl1, excl1_len, v) && !p3_sorted_contains(excl2, excl2_len, v)) {
                 buf[cnt++] = v;
@@ -120,18 +129,27 @@ inline bool p3_rev_step(VmArena& arena,
                         const uint32_t* tgt, uint32_t tgt_len,
                         const uint32_t* excl1, uint32_t excl1_len,
                         const uint32_t* excl2, uint32_t excl2_len,
-                        uint32_t** out_ptr, uint32_t* out_len) noexcept {
+                        uint32_t** out_ptr, uint32_t* out_len,
+                        impulse_vm_status_t* err_out = nullptr) noexcept {
     size_t cap = 0u;
     for (uint32_t i = 0; i < tgt_len; ++i) {
-        cap += rel.csc_range(tgt[i]).count();
+        auto er = rel.csc_range(tgt[i]);
+        if (!er.valid) {
+            if (err_out) *err_out = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+            return false;
+        }
+        cap += static_cast<size_t>(er.count());
     }
     if (cap == 0u) { *out_ptr = nullptr; *out_len = 0u; return true; }
     uint32_t* buf = arena.alloc_array<uint32_t>(cap, 8);
-    if (!buf) return false;
+    if (!buf) {
+        if (err_out) *err_out = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
+        return false;
+    }
     uint32_t cnt = 0u;
     for (uint32_t i = 0; i < tgt_len; ++i) {
         auto er = rel.csc_range(tgt[i]);
-        for (uint32_t p = er.begin; p < er.end; ++p) {
+        for (uint64_t p = er.begin; p < er.end; ++p) {
             uint32_t u = static_cast<uint32_t>(rel.csc_col_src(p));
             if (!p3_sorted_contains(excl1, excl1_len, u) && !p3_sorted_contains(excl2, excl2_len, u)) {
                 buf[cnt++] = u;
@@ -592,11 +610,11 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
 
     uint32_t cursor = 0u;
     uint32_t csr_src_idx = 0u;
-    uint32_t csr_edge_idx = 0u;
-    uint32_t csr_edge_end = 0u;
+    uint64_t csr_edge_idx = 0ULL;
+    uint64_t csr_edge_end = 0ULL;
     uint32_t csr_cur_u = 0u;
     uint64_t csr_cur_lm = 1ULL;
-    uint32_t coo_idx = 0u;
+    uint64_t coo_idx = 0ULL;
 
     while (ws.status == IMPULSE_VM_OK) {
         uint32_t len = 0u;
@@ -619,9 +637,13 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                                 continue;
                             }
                             auto er = rel.csr_range(u64);
+                            if (!er.valid) {
+                                ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                                goto stream_chunk_ready;
+                            }
                             if (er.empty()) {
-                                csr_edge_idx = 0u;
-                                csr_edge_end = 0u;
+                                csr_edge_idx = 0ULL;
+                                csr_edge_end = 0ULL;
                                 continue;
                             }
                             csr_cur_u = static_cast<uint32_t>(u64);
@@ -631,6 +653,10 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                             csr_cur_u = walk_stream->src_ids[csr_src_idx++];
                             csr_cur_lm = 1ULL;
                             auto er = rel.csr_range(csr_cur_u);
+                            if (!er.valid) {
+                                ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                                goto stream_chunk_ready;
+                            }
                             csr_edge_idx = er.begin;
                             csr_edge_end = er.end;
                         }
@@ -639,7 +665,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         if (!ensure_morsel_bufs(m_max)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
                     }
                     while (csr_edge_idx < csr_edge_end && len < m_max) {
-                        uint32_t e = csr_edge_idx++;
+                        uint64_t e = csr_edge_idx++;
                         uint32_t v = static_cast<uint32_t>(rel.csr_col_tgt(e));
                         if (s_excl_len == 0u || !p3_sorted_contains(s_excl, s_excl_len, v)) {
                             m0[len] = static_cast<int64_t>(csr_cur_u);
@@ -660,14 +686,18 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                             uint64_t u64 = walk_stream->ml_nodes[csr_src_idx];
                             ++csr_src_idx;
                             if (csr_cur_lm == 0ULL) {
-                                csr_edge_idx = 0u;
-                                csr_edge_end = 0u;
+                                csr_edge_idx = 0ULL;
+                                csr_edge_end = 0ULL;
                                 continue;
                             }
                             auto er = rel.csc_range(u64);
+                            if (!er.valid) {
+                                ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                                goto stream_chunk_ready;
+                            }
                             if (er.empty()) {
-                                csr_edge_idx = 0u;
-                                csr_edge_end = 0u;
+                                csr_edge_idx = 0ULL;
+                                csr_edge_end = 0ULL;
                                 continue;
                             }
                             csr_cur_u = static_cast<uint32_t>(u64);
@@ -677,6 +707,10 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                             csr_cur_u = walk_stream->src_ids[csr_src_idx++];
                             csr_cur_lm = 1ULL;
                             auto er = rel.csc_range(csr_cur_u);
+                            if (!er.valid) {
+                                ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                                goto stream_chunk_ready;
+                            }
                             csr_edge_idx = er.begin;
                             csr_edge_end = er.end;
                         }
@@ -685,7 +719,7 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                         if (!ensure_morsel_bufs(m_max)) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
                     }
                     while (csr_edge_idx < csr_edge_end && len < m_max) {
-                        uint32_t p = csr_edge_idx++;
+                        uint64_t p = csr_edge_idx++;
                         uint32_t u = static_cast<uint32_t>(rel.csc_col_src(p));
                         if (s_excl_len == 0u || !p3_sorted_contains(s_excl, s_excl_len, u)) {
                             m0[len] = static_cast<int64_t>(u);
@@ -698,11 +732,11 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 }
             } else {
                 const bool coo_rev = (walk_stream->mode == VmMorselWalkMode::kCooRev);
-                const uint32_t m = rel.coo_edge_count;
+                const uint64_t m = rel.coo_edge_count;
                 const uint64_t* src_lanes = walk_stream->coo_src_lanes;
                 const uint32_t n_in = walk_stream->coo_n_in;
                 while (coo_idx < m && len < m_max) {
-                    const uint32_t i = coo_idx++;
+                    const uint64_t i = coo_idx++;
                     const uint64_t u = rel.coo_src(i);
                     const uint64_t v = rel.coo_tgt(i);
                     const uint64_t key = coo_rev ? v : u;
@@ -1535,8 +1569,9 @@ IMPULSE_VM_NOINLINE inline void p3_run_morsel_block(
                 case Opcode::OP_VEC_BLEND:
                 case Opcode::OP_VEC_POINT:
                 case Opcode::OP_VEC_DECIMAL_ALU:
+                case Opcode::OP_VEC_LUT2D:
                 case Opcode::OP_VECTOR_RERANK:
-                    vm_exec_morsel_p4_op(ws, &view, bw);
+                    vm_exec_morsel_p4_op(ws, &view, bw, program, word_count);
                     break;
                 default:
                     ws.status = IMPULSE_VM_ERR_INVALID_OPCODE;

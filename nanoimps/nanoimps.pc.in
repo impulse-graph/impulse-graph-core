@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: nanoimps
+Description: Standalone zero-dependency ISO C99 reader for Impulse Binary Snapshot (.imps) v0.11+ files
+Version: @PROJECT_VERSION@
+URL: https://www.impulsegraph.org
+Libs: -L${libdir} -lnanoimps
+Cflags: -I${includedir}

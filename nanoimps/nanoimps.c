@@ -1956,6 +1956,10 @@ void nanoimps_close(nanoimps_snapshot_t* snap) {
     free(snap);
 }
 
+const char* nanoimps_version_string(void) {
+    return NANOIMPS_VERSION_STRING;
+}
+
 const char* nanoimps_status_string(nanoimps_status_t status) {
     switch (status) {
         case NANOIMPS_OK:                              return "NANOIMPS_OK";
@@ -2136,6 +2140,23 @@ nanoimps_status_t nanoimps_relation_coo(
         return NANOIMPS_ERR_NOT_FOUND;
     }
     *out_view = snap->relations[relation_id].coo;
+    return NANOIMPS_OK;
+}
+
+nanoimps_status_t nanoimps_relation_virtual_children(
+    const nanoimps_snapshot_t* snap,
+    uint16_t                   relation_id,
+    const uint16_t**           out_children,
+    uint16_t*                  out_count
+) {
+    if (!snap || !out_children || !out_count) {
+        return NANOIMPS_ERR_INVALID_ARGUMENT;
+    }
+    if (relation_id >= snap->relation_count || !snap->relations[relation_id].info.is_virtual) {
+        return NANOIMPS_ERR_NOT_FOUND;
+    }
+    *out_children = snap->relations[relation_id].virtual_children;
+    *out_count    = snap->relations[relation_id].virtual_child_count;
     return NANOIMPS_OK;
 }
 

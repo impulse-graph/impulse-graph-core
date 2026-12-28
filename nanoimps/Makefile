@@ -2,7 +2,7 @@ CC      ?= cc
 CFLAGS  ?= -std=c99 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion
 SANFLAGS = -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g
 
-.PHONY: all test test-asan clean
+.PHONY: all test test-asan single-header clean
 
 all: libnanoimps.a dump_matrix
 
@@ -25,5 +25,8 @@ test-asan: tests/test_nanoimps.c nanoimps.c nanoimps.h
 	$(CC) $(CFLAGS) $(SANFLAGS) -I. tests/test_nanoimps.c nanoimps.c -o test_nanoimps_asan
 	./test_nanoimps_asan
 
+single-header: nanoimps.h nanoimps.c tools/amalgamate.py
+	python3 tools/amalgamate.py -o nanoimps_single.h
+
 clean:
-	rm -rf nanoimps.o libnanoimps.a dump_matrix test_nanoimps test_nanoimps_asan *.dSYM
+	rm -rf nanoimps.o libnanoimps.a dump_matrix test_nanoimps test_nanoimps_asan nanoimps_single.h *.dSYM

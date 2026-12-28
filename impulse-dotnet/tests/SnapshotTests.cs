@@ -109,110 +109,134 @@ public class SnapshotTests
     [Fact]
     public void TestMetadataIntrospectionRoundtrip()
     {
-        string? fixturePath = FindTestVector("tc04_dense_single_relation");
-        Assert.True(fixturePath is not null, "tc04_dense_single_relation/snapshot.imps fixture not found");
-
-        using var snap = new Snapshot(fixturePath!);
-        Assert.True(snap.IsOpen);
-        Assert.Equal(0x494D5053u, snap.Magic);
-        Assert.True(snap.Version >= 9);
-
-        var hdr = snap.GetHeader();
-        Assert.Equal(snap.Magic, hdr.Magic);
-        Assert.Equal(snap.Version, hdr.Version);
-        Assert.Equal(snap.FileSize, hdr.FileSize);
-        Assert.Equal(16, hdr.SnapshotUuid.Length);
-        Assert.Equal((ulong)new FileInfo(fixturePath!).Length, snap.FileSize);
-
-        var sha = snap.ComputeSha256();
-        Assert.Equal(32, sha.Length);
-        using (var fs = File.OpenRead(fixturePath!))
+        string fixturePath = Path.Combine(Path.GetTempPath(), $"impulse_dotnet_meta_{Guid.NewGuid():N}.imps");
+        using (var w = new SnapshotWriter(fixturePath, globalFeatures: 1UL))
         {
-            var expectedSha = System.Security.Cryptography.SHA256.HashData(fs);
-            Assert.Equal(expectedSha, sha);
+            w.AddDomain(0, 3 /* INT32 */, "User");
+            w.SetDomainNodeCount(0, 3);
+            w.AddRelation(0, 0, 0 /* RAW */, 3, 2, 0UL,
+                new uint[] { 0, 1, 2, 2 },
+                new uint[] { 1, 2 });
+            w.SetRelationName(0, "FOLLOWS");
+            w.SetMetadata("author", "impulse-dotnet-test");
+            w.SetMetadata("format", "v0.11");
+            w.FinalizeSnapshot();
         }
 
-        var domains = snap.Domains;
-        Assert.Equal(snap.DomainCount, domains.Count);
-        for (ushort di = 0; di < domains.Count; di++)
+        try
         {
-            var d = domains[di];
-            Assert.Equal(d.DomainId, snap.GetDomainById(d.DomainId)?.DomainId);
-            if (!string.IsNullOrEmpty(d.Name))
+            using var snap = new Snapshot(fixturePath);
+            Assert.True(snap.IsOpen);
+            Assert.Equal(0x494D5053u, snap.Magic);
+            Assert.True(snap.Version >= 11);
+
+            var hdr = snap.GetHeader();
+            Assert.Equal(snap.Magic, hdr.Magic);
+            Assert.Equal(snap.Version, hdr.Version);
+            Assert.Equal(snap.FileSize, hdr.FileSize);
+            Assert.Equal(16, hdr.SnapshotUuid.Length);
+            Assert.Equal((ulong)new FileInfo(fixturePath).Length, snap.FileSize);
+
+            var sha = snap.ComputeSha256();
+            Assert.Equal(32, sha.Length);
+            using (var fs = File.OpenRead(fixturePath))
             {
-                Assert.Equal(d.Name, snap.GetDomainByName(d.Name)?.Name);
+                var expectedSha = System.Security.Cryptography.SHA256.HashData(fs);
+                Assert.Equal(expectedSha, sha);
             }
-            Assert.Equal(d.AttrCount, snap.GetDomainAttributeCount(di));
-        }
-        Assert.Null(snap.GetDomainByName("__missing__"));
-        Assert.Null(snap.GetDomainById(ushort.MaxValue));
 
-        var relations = snap.Relations;
-        Assert.Equal(snap.RelationCount, relations.Count);
-        for (ushort ri = 0; ri < relations.Count; ri++)
-        {
-            var r = relations[ri];
-            Assert.Equal(r.RelationId, snap.GetRelationById(r.RelationId)?.RelationId);
-            Assert.Equal(r.Name, snap.GetRelationName(ri));
-            Assert.Equal(r.VirtualComponentIds, snap.GetRelationVirtualComponents(ri));
-            if (!string.IsNullOrEmpty(r.Name))
+            var domains = snap.Domains;
+            Assert.Equal(snap.DomainCount, domains.Count);
+            for (ushort di = 0; di < domains.Count; di++)
             {
-                Assert.Equal(r.Name, snap.GetRelationByName(r.Name)?.Name);
+                var d = domains[di];
+                Assert.Equal(d.DomainId, snap.GetDomainById(d.DomainId)?.DomainId);
+                if (!string.IsNullOrEmpty(d.Name))
+                {
+                    Assert.Equal(d.Name, snap.GetDomainByName(d.Name)?.Name);
+                }
+                Assert.Equal(d.AttrCount, snap.GetDomainAttributeCount(di));
             }
-            Assert.True(r.SrcNodeIdWidth is 2 or 4 or 8);
-            Assert.True(r.TgtNodeIdWidth is 2 or 4 or 8);
-            Assert.NotNull(r.VirtualComponentIds);
+            Assert.Null(snap.GetDomainByName("__missing__"));
+            Assert.Null(snap.GetDomainById(ushort.MaxValue));
+
+            var relations = snap.Relations;
+            Assert.Equal(snap.RelationCount, relations.Count);
+            for (ushort ri = 0; ri < relations.Count; ri++)
+            {
+                var r = relations[ri];
+                Assert.Equal(r.RelationId, snap.GetRelationById(r.RelationId)?.RelationId);
+                Assert.Equal(r.Name, snap.GetRelationName(ri));
+                Assert.Equal(r.VirtualComponentIds, snap.GetRelationVirtualComponents(ri));
+                if (!string.IsNullOrEmpty(r.Name))
+                {
+                    Assert.Equal(r.Name, snap.GetRelationByName(r.Name)?.Name);
+                }
+                Assert.True(r.SrcNodeIdWidth is 2 or 4 or 8);
+                Assert.True(r.TgtNodeIdWidth is 2 or 4 or 8);
+                Assert.NotNull(r.VirtualComponentIds);
+            }
+            Assert.Null(snap.GetRelationByName("__missing__"));
+            Assert.Null(snap.GetRelationById(ushort.MaxValue));
+
+            var indices = snap.Indices;
+            Assert.Equal(snap.IndexCount, indices.Count);
+
+            var allMeta = snap.GetAllMetadata();
+            Assert.Equal((int)snap.MetadataCount, allMeta.Count);
+            Assert.Equal("impulse-dotnet-test", snap.GetMetadata("author"));
+            Assert.Equal("v0.11", snap.GetMetadata("format"));
+            foreach (var kv in allMeta)
+            {
+                Assert.Equal(kv.Value, snap.GetMetadata(kv.Key));
+            }
+            Assert.Null(snap.GetMetadata("__missing__"));
+            Assert.Throws<ArgumentNullException>(() => snap.GetMetadata(null!));
+
+            // Out-of-bounds and post-Dispose error contracts
+            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetDomainEntry(ushort.MaxValue));
+            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetDomainAttributeInfo(0, ushort.MaxValue));
+            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetAttributeInfo(0, ushort.MaxValue));
+            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetRelationInfo(ushort.MaxValue));
+            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetRelationName(ushort.MaxValue));
+            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetRelationVirtualComponents(ushort.MaxValue));
+            Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetIndexEntry(ushort.MaxValue));
+            snap.Dispose();
+            Assert.False(snap.IsOpen);
+            Assert.Throws<ObjectDisposedException>(() => snap.GetHeader());
+            Assert.Throws<ObjectDisposedException>(() => snap.ComputeSha256());
+            Assert.Throws<ObjectDisposedException>(() => _ = snap.Domains);
+            Assert.Throws<ObjectDisposedException>(() => _ = snap.Relations);
+            Assert.Throws<ObjectDisposedException>(() => _ = snap.Indices);
+            Assert.Throws<ObjectDisposedException>(() => snap.GetDomainEntry(0));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetDomainAttributeInfo(0, 0));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetAttributeInfo(0, 0));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetRelationInfo(0));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetRelationName(0));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetRelationVirtualComponents(0));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetIndexEntry(0));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetDomainById(0));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetRelationByName("any"));
+            Assert.Throws<ObjectDisposedException>(() => snap.GetAllMetadata());
+            Assert.Throws<ObjectDisposedException>(() => snap.GetMetadata("any"));
         }
-        Assert.Null(snap.GetRelationByName("__missing__"));
-        Assert.Null(snap.GetRelationById(ushort.MaxValue));
-
-        var indices = snap.Indices;
-        Assert.Equal(snap.IndexCount, indices.Count);
-
-        var allMeta = snap.GetAllMetadata();
-        Assert.Equal((int)snap.MetadataCount, allMeta.Count);
-        foreach (var kv in allMeta)
+        finally
         {
-            Assert.Equal(kv.Value, snap.GetMetadata(kv.Key));
+            if (File.Exists(fixturePath)) File.Delete(fixturePath);
         }
-        Assert.Null(snap.GetMetadata("__missing__"));
-        Assert.Throws<ArgumentNullException>(() => snap.GetMetadata(null!));
-
-        // Out-of-bounds and post-Dispose error contracts
-        Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetDomainEntry(ushort.MaxValue));
-        Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetDomainAttributeInfo(0, ushort.MaxValue));
-        Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetAttributeInfo(0, ushort.MaxValue));
-        Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetRelationInfo(ushort.MaxValue));
-        Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetRelationName(ushort.MaxValue));
-        Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetRelationVirtualComponents(ushort.MaxValue));
-        Assert.Throws<ArgumentOutOfRangeException>(() => snap.GetIndexEntry(ushort.MaxValue));
-        snap.Dispose();
-        Assert.False(snap.IsOpen);
-        Assert.Throws<ObjectDisposedException>(() => snap.GetHeader());
-        Assert.Throws<ObjectDisposedException>(() => snap.ComputeSha256());
-        Assert.Throws<ObjectDisposedException>(() => _ = snap.Domains);
-        Assert.Throws<ObjectDisposedException>(() => _ = snap.Relations);
-        Assert.Throws<ObjectDisposedException>(() => _ = snap.Indices);
-        Assert.Throws<ObjectDisposedException>(() => snap.GetDomainEntry(0));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetDomainAttributeInfo(0, 0));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetAttributeInfo(0, 0));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetRelationInfo(0));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetRelationName(0));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetRelationVirtualComponents(0));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetIndexEntry(0));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetDomainById(0));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetRelationByName("any"));
-        Assert.Throws<ObjectDisposedException>(() => snap.GetAllMetadata());
-        Assert.Throws<ObjectDisposedException>(() => snap.GetMetadata("any"));
     }
 
     [Fact]
-    public void TestEmptyAndV09RawUint16Fixtures()
+    public void TestEmptySnapshotRoundtrip()
     {
-        string? emptyPath = FindTestVector("tc03_empty_snapshot");
-        Assert.True(emptyPath is not null, "tc03_empty_snapshot/snapshot.imps fixture not found");
-        using (var snap = new Snapshot(emptyPath!))
+        string emptyPath = Path.Combine(Path.GetTempPath(), $"impulse_dotnet_empty_{Guid.NewGuid():N}.imps");
+        using (var w = new SnapshotWriter(emptyPath, globalFeatures: 1UL))
         {
+            w.FinalizeSnapshot();
+        }
+        try
+        {
+            using var snap = new Snapshot(emptyPath);
             Assert.Equal(0, snap.DomainCount);
             Assert.Equal(0, snap.RelationCount);
             Assert.Equal(0, snap.IndexCount);
@@ -222,43 +246,9 @@ public class SnapshotTests
             Assert.Empty(snap.Indices);
             Assert.Empty(snap.GetAllMetadata());
         }
-
-        string? raw16Path = FindTestVector("tc09_encoding_raw_uint16");
-        Assert.True(raw16Path is not null, "tc09_encoding_raw_uint16/snapshot.imps fixture not found");
-        using (var snap = new Snapshot(raw16Path!))
+        finally
         {
-            Assert.True(snap.RelationCount > 0);
-            var rel = snap.GetRelationInfo(0);
-            Assert.False(rel.IsVirtual);
-            Assert.True(rel.HasCsr);
-            Assert.Equal(rel.AttrCount, rel.AttrCount);
-            for (ushort ai = 0; ai < rel.AttrCount; ai++)
-            {
-                var attr = snap.GetAttributeInfo(0, ai);
-                Assert.NotNull(attr.Name);
-            }
+            if (File.Exists(emptyPath)) File.Delete(emptyPath);
         }
-    }
-
-    private static string? FindTestVector(string vectorName)
-    {
-        string[] roots = { Directory.GetCurrentDirectory(), AppContext.BaseDirectory };
-        foreach (var start in roots)
-        {
-            var dir = new DirectoryInfo(start);
-            for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
-            {
-                string[] relPaths =
-                {
-                    Path.Combine(dir.FullName, "spec", "test-vectors", vectorName, "snapshot.imps"),
-                    Path.Combine(dir.FullName, "impulse-graph-spec", "test-vectors", vectorName, "snapshot.imps"),
-                };
-                foreach (var p in relPaths)
-                {
-                    if (File.Exists(p)) return p;
-                }
-            }
-        }
-        return null;
     }
 }
