@@ -236,6 +236,97 @@ internal static unsafe partial class NativeMethods
         nuint errCap
     );
 
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int impulse_compile_impscm(
+        string impscmSrc,
+        nint snapshot,
+        int optLevel,
+        out byte* outImpb,
+        out nuint outLen,
+        byte* errBuf,
+        nuint errCap
+    );
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int impulse_compile_implog(
+        string implogSrc,
+        nint snapshot,
+        int optLevel,
+        out byte* outImpb,
+        out nuint outLen,
+        byte* errBuf,
+        nuint errCap
+    );
+
     [LibraryImport(LibName)]
     public static partial void impulse_vm_free_bytes(byte* ptr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial nint impulse_writer_create(
+        string outputPath,
+        ulong globalFeatures
+    );
+
+    [LibraryImport(LibName)]
+    public static partial void impulse_writer_destroy(nint writer);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ImpulseStatus impulse_writer_add_domain(
+        nint writer,
+        ushort domainId,
+        byte keyType,
+        string name
+    );
+
+    [LibraryImport(LibName)]
+    public static partial ImpulseStatus impulse_writer_set_domain_node_count(
+        nint writer,
+        ushort domainIndex,
+        ulong nodeCount
+    );
+
+    [LibraryImport(LibName)]
+    public static partial ImpulseStatus impulse_writer_add_relation(
+        nint writer,
+        ushort srcDomainId,
+        ushort tgtDomainId,
+        byte encodingId,
+        ulong nodeCount,
+        ulong edgeCount,
+        ulong sectionFeatures,
+        void* rowOffsetsData,
+        ulong rowOffsetsBytes,
+        void* colIndicesData,
+        ulong colIndicesBytes
+    );
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ImpulseStatus impulse_writer_set_relation_name(
+        nint writer,
+        ushort relationIndex,
+        string name
+    );
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ImpulseStatus impulse_writer_set_metadata(
+        nint writer,
+        string key,
+        string value
+    );
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ImpulseStatus impulse_writer_add_domain_attribute(
+        nint writer,
+        ushort domainIndex,
+        string name,
+        byte typeCode,
+        uint dimension,
+        void* data,
+        ulong dataBytes,
+        void* offsets,
+        ulong offsetsBytes
+    );
+
+    [LibraryImport(LibName)]
+    public static partial ImpulseStatus impulse_writer_finalize(nint writer);
 }

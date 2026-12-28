@@ -39,6 +39,15 @@ static impulse_vm_status_t exec_with_seeds(
     size_t out_bytes = 0;
     return impulse_vm_execute(impb, impb_len, snap, &params, ws, NULL, 0, &out_bytes);
 }
+
+static int read_scalar_u64_noalloc(impulse_vm_workspace_t* ws, uint32_t slot, uint64_t* out_val) {
+    impulse_vm_output_view_t view;
+    if (impulse_vm_get_output(ws, slot, &view) == 0 || view.length == 0 || view.i64_data == NULL) {
+        return 0;
+    }
+    *out_val = (uint64_t)(*view.i64_data);
+    return 1;
+}
 */
 import "C"
 
@@ -127,9 +136,10 @@ func PlanMemory(impb []byte, snapshot *Snapshot, maxDop uint16) (MemoryPlan, err
 
 // VmWorkspace owns a 128-byte-aligned scratch arena initialized with impulse_workspace_init.
 type VmWorkspace struct {
-	rawBuf unsafe.Pointer
-	ws     *C.impulse_vm_workspace_t
-	cap    C.size_t
+	rawBuf   unsafe.Pointer
+	ws       *C.impulse_vm_workspace_t
+	cap      C.size_t
+	scalarMu C.uint64_t
 }
 
 // NewVmWorkspace allocates and placement-initializes a reusable v0.11 workspace.
@@ -223,19 +233,15 @@ func (w *VmWorkspace) OutputU64Slice(slot uint32) ([]uint64, error) {
 	return out, nil
 }
 
-// OutputScalarU64 reads the first u64/i64 scalar from an OP_COLLECT.scalar output slot.
+// OutputScalarU64 reads the first u64/i64 scalar from an OP_COLLECT.scalar output slot with zero heap allocations.
 func (w *VmWorkspace) OutputScalarU64(slot uint32) (uint64, bool) {
 	if w.ws == nil {
 		return 0, false
 	}
-	var view C.impulse_vm_output_view_t
-	if C.impulse_vm_get_output(w.ws, C.uint32_t(slot), &view) == 0 || view.length == 0 || view.i64_data == nil {
-		runtime.KeepAlive(w)
-		return 0, false
-	}
-	v := uint64(*view.i64_data)
+	ok := C.read_scalar_u64_noalloc(w.ws, C.uint32_t(slot), &w.scalarMu) != 0
+	v := uint64(w.scalarMu)
 	runtime.KeepAlive(w)
-	return v, true
+	return v, ok
 }
 
 // OutputDecimal64Slice decodes a terminal OP_COLLECT DECIMAL64 output slot into []NullableDecimal64,
