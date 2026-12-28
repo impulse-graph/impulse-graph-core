@@ -36,10 +36,10 @@ VM_OP_CASE(VEC_STR_PRED) {
         for (uint32_t i = 0; i < n; ++i) {
             if (!p4_lane_active(mask, i) || !va->is_valid_at(i)) continue;
             if (scalar_rhs ? !s_valid : !vb->is_valid_at(i)) continue;
-            int64_t want = scalar_rhs ? s_len : vb->i64_data[i];
+            int64_t want = scalar_rhs ? s_len : vb->read_i64_at(i);
             uint64_t bit = 1ULL << (i & 63u);
             out_valid[i >> 6] |= bit;
-            if (static_cast<int64_t>(va->str_data[i].len) == want) out_data[i >> 6] |= bit;
+            if (static_cast<int64_t>(va->read_str_at(i).len) == want) out_data[i >> 6] |= bit;
         }
         new (ov) VmVector();
         ov->elem_tag = kVecTagBool3vl; ov->length = n; ov->valid_bits = out_valid; ov->bool_data_bits = out_data;
@@ -67,14 +67,14 @@ VM_OP_CASE(VEC_STR_PRED) {
 
     for (uint32_t i = 0; i < n; ++i) {
         if (!p4_lane_active(mask, i) || !va->is_valid_at(i)) continue;
-        VmStrSlice a = va->str_data[i];
+        VmStrSlice a = va->read_str_at(i);
         VmStrSlice b{};
         if (scalar_rhs) {
             if (!s_str.valid) continue;
             b = s_str;
         } else {
             if (!vb->is_valid_at(i)) continue;
-            b = vb->str_data[i];
+            b = vb->read_str_at(i);
         }
         bool ok = false;
         switch (subop) {

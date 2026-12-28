@@ -121,6 +121,41 @@ func (w *Writer) AddRelation(
 	return nil
 }
 
+// SetRelationName assigns a UTF-8 relation name in the Section 2 Shared String Table.
+func (w *Writer) SetRelationName(relationIndex uint16, name string) error {
+	if w.ptr == nil {
+		return ErrInvalidArgument
+	}
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	status := C.impulse_writer_set_relation_name(w.ptr, C.uint16_t(relationIndex), cName)
+	if status != C.IMPULSE_OK {
+		return Status(status)
+	}
+	return nil
+}
+
+// AddDomainAttributeInt32 registers a non-nullable INT32 node attribute on a domain.
+func (w *Writer) AddDomainAttributeInt32(domainIndex uint16, name string, values []int32) error {
+	if w.ptr == nil {
+		return ErrInvalidArgument
+	}
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	var ptr unsafe.Pointer
+	if len(values) > 0 {
+		ptr = unsafe.Pointer(&values[0])
+	}
+	status := C.impulse_writer_add_domain_attribute(
+		w.ptr, C.uint16_t(domainIndex), cName, 0x03, 1,
+		ptr, C.uint64_t(len(values)*4), nil, 0,
+	)
+	if status != C.IMPULSE_OK {
+		return Status(status)
+	}
+	return nil
+}
+
 // AddAttribute adds node/edge attribute vector data payload to a target relation entry.
 func (w *Writer) AddAttribute(
 	relationIndex uint16,

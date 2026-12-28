@@ -335,6 +335,9 @@ pub struct impulse_vm_output_view_t {
     pub bool_data_bits: *const u64,
 }
 
+pub const IMPULSE_VM_PARAM_SCALAR_I64: u32 = 1;
+pub const IMPULSE_VM_PARAM_SCALAR_U64: u32 = 2;
+pub const IMPULSE_VM_PARAM_SCALAR_F64: u32 = 3;
 pub const IMPULSE_VM_PARAM_FRONTIER_IDS: u32 = 6;
 pub const IMPULSE_VM_PARAM_VEC_I64: u32 = 7;
 pub const IMPULSE_VM_PARAM_VEC_U64: u32 = 8;

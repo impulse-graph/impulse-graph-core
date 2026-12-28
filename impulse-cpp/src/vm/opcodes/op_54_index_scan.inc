@@ -71,7 +71,7 @@ VM_OP_CASE(INDEX_SCAN) {
                             while (l < r) {
                                 uint32_t mid = l + ((r - l) >> 1);
                                 uint32_t u = read_perm_u(mid);
-                                if (u < n && col->is_valid_at(u) && col->i64_data[u] < key) l = mid + 1u;
+                                if (u < n && col->is_valid_at(u) && col->read_i64_at(u) < key) l = mid + 1u;
                                 else r = mid;
                             }
                             return l;
@@ -81,7 +81,7 @@ VM_OP_CASE(INDEX_SCAN) {
                             while (l < r) {
                                 uint32_t mid = l + ((r - l) >> 1);
                                 uint32_t u = read_perm_u(mid);
-                                if (u < n && col->is_valid_at(u) && col->i64_data[u] <= key) l = mid + 1u;
+                                if (u < n && col->is_valid_at(u) && col->read_i64_at(u) <= key) l = mid + 1u;
                                 else r = mid;
                             }
                             return l;
@@ -242,7 +242,7 @@ VM_OP_CASE(INDEX_SCAN) {
                         uint32_t end = static_cast<uint32_t>(std::min<uint64_t>(start_l + page_size, n));
                         for (uint32_t u = start; u < end; ++u) {
                             if (!col->is_valid_at(u)) continue;
-                            int64_t x = col->i64_data[u];
+                            int64_t x = col->read_i64_at(u);
                             bool keep = false;
                             switch (subop) {
                                 case 0: keep = (x == lo); break;
@@ -273,7 +273,7 @@ VM_OP_CASE(INDEX_SCAN) {
         bool keep = false;
         switch (col->elem_tag) {
             case kVecTagI64: {
-                int64_t x = col->i64_data[u];
+                int64_t x = col->read_i64_at(u);
                 int64_t lo = static_cast<int64_t>(lo_bits);
                 int64_t hi = static_cast<int64_t>(hi_bits);
                 switch (subop) {
@@ -289,7 +289,7 @@ VM_OP_CASE(INDEX_SCAN) {
                 break;
             }
             case kVecTagU64: {
-                uint64_t x = static_cast<uint64_t>(col->i64_data[u]);
+                uint64_t x = static_cast<uint64_t>(col->read_i64_at(u));
                 switch (subop) {
                     case 0: keep = (x == lo_bits); break;
                     case 1: keep = hi_valid && x >= lo_bits && x <= hi_bits; break;
@@ -319,7 +319,7 @@ VM_OP_CASE(INDEX_SCAN) {
                 break;
             }
             case kVecTagStr: {
-                VmStrSlice x = col->str_data[u];
+                VmStrSlice x = col->read_str_at(u);
                 if (lo_str.valid) {
                     switch (subop) {
                         case 0: keep = p4_str_eq(x, lo_str); break;

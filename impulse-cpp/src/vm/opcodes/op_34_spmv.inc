@@ -103,7 +103,7 @@ VM_OP_CASE(SPMV) {
                 if ((n_out & 63u) != 0u) out_valid[vwords - 1u] = (1ULL << (n_out & 63u)) - 1ULL;
             }
         } else if (n_out > 0u) {
-            if (rv->elem_tag == kVecTagF64 && rv->f64_data != nullptr) {
+            if (rv->elem_tag == kVecTagF64 && rv->f64_data != nullptr && rv->valid_ro_bytes == nullptr) {
                 std::memcpy(out, rv->f64_data, static_cast<size_t>(n_out) * sizeof(double));
                 if (rv->valid_bits == nullptr) {
                     for (size_t wi = 0; wi < vwords; ++wi) out_valid[wi] = ~0ULL;
@@ -168,10 +168,10 @@ VM_OP_CASE(SPMV) {
             in_next[u >> 6] &= ~(1ULL << (u & 63u));
         }
 
-        const bool f64_weights = (!weight_col || (weight_col->elem_tag == kVecTagF64 && weight_col->f64_data != nullptr));
+        const bool f64_weights = (!weight_col || (weight_col->elem_tag == kVecTagF64 && weight_col->f64_data != nullptr && !weight_col->f64_nan_as_null && weight_col->valid_ro_bytes == nullptr));
         const bool f32_nonnull_weights = (weight_col && weight_col->elem_tag == kVecTagF64 &&
                                           weight_col->f32_ro_data != nullptr && !weight_col->f32_nan_as_null &&
-                                          !weight_col->valid_bits);
+                                          !weight_col->valid_bits && weight_col->valid_ro_bytes == nullptr);
         const bool fast_weights = f64_weights || f32_nonnull_weights;
         const double* __restrict w_data = (weight_col && f64_weights) ? weight_col->f64_data : nullptr;
         const float* __restrict w_f32 = f32_nonnull_weights ? weight_col->f32_ro_data : nullptr;
@@ -180,7 +180,7 @@ VM_OP_CASE(SPMV) {
         const uint32_t w_len = weight_col ? weight_col->length : 0u;
         const uint32_t row_off_len = rel->row_off_len;
         const uint32_t csc_rows = rel->csc_row_off_len;
-        const uint32_t col_len = rel->col_tgt_len;
+        const uint64_t col_len = rel->col_tgt_len;
         const uint8_t tgt_w = (rel->tgt_node_width != 0u) ? rel->tgt_node_width : rel->node_id_width;
         const uint8_t src_w = (rel->src_node_width != 0u) ? rel->src_node_width : rel->node_id_width;
         const uint8_t eidx_w = rel->edge_idx_width;
@@ -251,16 +251,16 @@ VM_OP_CASE(SPMV) {
                 if (is_min) {
                     for (uint32_t i = 0; i < f_cur_len; ++i) {
                         const uint32_t u = f_cur[i];
-                        if (u + 1u >= row_off_len) continue;
+                        if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                         const double du = out[u];
                         const uint64_t e0_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u]) : csr_ro64[u];
                         const uint64_t e1_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u + 1u]) : csr_ro64[u + 1u];
                         if (e0_64 > e1_64 || e1_64 > static_cast<uint64_t>(col_len)) {
                             ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                         }
-                        const uint32_t e0 = static_cast<uint32_t>(e0_64);
-                        const uint32_t e1 = static_cast<uint32_t>(e1_64);
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        const uint64_t e0 = e0_64;
+                        const uint64_t e1 = e1_64;
+                        for (uint64_t e = e0; e < e1; ++e) {
                             const uint32_t v = csr_ct32[e];
                             if (v >= n_out) continue;
                             if (has_w_fast && e >= w_len) continue;
@@ -271,16 +271,16 @@ VM_OP_CASE(SPMV) {
                 } else {
                     for (uint32_t i = 0; i < f_cur_len; ++i) {
                         const uint32_t u = f_cur[i];
-                        if (u + 1u >= row_off_len) continue;
+                        if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                         const double du = out[u];
                         const uint64_t e0_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u]) : csr_ro64[u];
                         const uint64_t e1_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u + 1u]) : csr_ro64[u + 1u];
                         if (e0_64 > e1_64 || e1_64 > static_cast<uint64_t>(col_len)) {
                             ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                         }
-                        const uint32_t e0 = static_cast<uint32_t>(e0_64);
-                        const uint32_t e1 = static_cast<uint32_t>(e1_64);
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        const uint64_t e0 = e0_64;
+                        const uint64_t e1 = e1_64;
+                        for (uint64_t e = e0; e < e1; ++e) {
                             const uint32_t v = csr_ct32[e];
                             if (v >= n_out) continue;
                             if (has_w_fast && e >= w_len) continue;
@@ -293,16 +293,16 @@ VM_OP_CASE(SPMV) {
                 if (is_min) {
                     for (uint32_t i = 0; i < f_cur_len; ++i) {
                         const uint32_t v = f_cur[i];
-                        if (v + 1u >= csc_rows) continue;
+                        if (csc_rows == 0u || v >= csc_rows - 1u) continue;
                         const double dv_val = out[v];
                         const uint64_t p0_64 = csc_ro32 ? static_cast<uint64_t>(csc_ro32[v]) : csc_ro64[v];
                         const uint64_t p1_64 = csc_ro32 ? static_cast<uint64_t>(csc_ro32[v + 1u]) : csc_ro64[v + 1u];
                         if (p0_64 > p1_64 || p1_64 > static_cast<uint64_t>(col_len)) {
                             ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                         }
-                        const uint32_t p0 = static_cast<uint32_t>(p0_64);
-                        const uint32_t p1 = static_cast<uint32_t>(p1_64);
-                        for (uint32_t p = p0; p < p1; ++p) {
+                        const uint64_t p0 = p0_64;
+                        const uint64_t p1 = p1_64;
+                        for (uint64_t p = p0; p < p1; ++p) {
                             const uint32_t u = csc_cs32[p];
                             if (u >= n_out) continue;
                             double ew = 1.0;
@@ -317,16 +317,16 @@ VM_OP_CASE(SPMV) {
                 } else {
                     for (uint32_t i = 0; i < f_cur_len; ++i) {
                         const uint32_t v = f_cur[i];
-                        if (v + 1u >= csc_rows) continue;
+                        if (csc_rows == 0u || v >= csc_rows - 1u) continue;
                         const double dv_val = out[v];
                         const uint64_t p0_64 = csc_ro32 ? static_cast<uint64_t>(csc_ro32[v]) : csc_ro64[v];
                         const uint64_t p1_64 = csc_ro32 ? static_cast<uint64_t>(csc_ro32[v + 1u]) : csc_ro64[v + 1u];
                         if (p0_64 > p1_64 || p1_64 > static_cast<uint64_t>(col_len)) {
                             ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                         }
-                        const uint32_t p0 = static_cast<uint32_t>(p0_64);
-                        const uint32_t p1 = static_cast<uint32_t>(p1_64);
-                        for (uint32_t p = p0; p < p1; ++p) {
+                        const uint64_t p0 = p0_64;
+                        const uint64_t p1 = p1_64;
+                        for (uint64_t p = p0; p < p1; ++p) {
                             const uint32_t u = csc_cs32[p];
                             if (u >= n_out) continue;
                             double ew = 1.0;
@@ -342,15 +342,17 @@ VM_OP_CASE(SPMV) {
             } else if (!is_rev) {
                 for (uint32_t i = 0; i < f_cur_len; ++i) {
                     const uint32_t u = f_cur[i];
-                    if (u + 1u >= row_off_len) continue;
+                    if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                     const double du = out[u];
-                    const uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                    const uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                     if (e0 > e1 || e1 > col_len) {
                         ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                     }
-                    for (uint32_t e = e0; e < e1; ++e) {
-                        const uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                        if (v >= n_out || (tgt_mask && !tgt_mask->contains_1bit(v))) continue;
+                    for (uint64_t e = e0; e < e1; ++e) {
+                        const uint64_t v64 = rel->csr_col_tgt(e);
+                        if (v64 >= static_cast<uint64_t>(n_out)) continue;
+                        const uint32_t v = static_cast<uint32_t>(v64);
+                        if (tgt_mask && !tgt_mask->contains_1bit(v)) continue;
                         if (weight_col && (e >= weight_col->length || !weight_col->is_valid_at(e))) continue;
                         const double ew = weight_col ? p2_read_numeric_as_f64(*weight_col, e) : 1.0;
                         if (is_min) relax_min(v, du + ew, f_next_len);
@@ -362,14 +364,16 @@ VM_OP_CASE(SPMV) {
                     const uint32_t v = f_cur[i];
                     if (csc_rows == 0u || v >= csc_rows - 1u) continue;
                     const double dv_val = out[v];
-                    const uint32_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
+                    const uint64_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
                     if (p0 > p1 || p1 > col_len) {
                         ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                     }
-                    for (uint32_t p = p0; p < p1; ++p) {
-                        const uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
-                        if (u >= n_out || (tgt_mask && !tgt_mask->contains_1bit(u))) continue;
-                        const uint32_t e = rel->csc_edge_id(p);
+                    for (uint64_t p = p0; p < p1; ++p) {
+                        const uint64_t u64 = rel->csc_col_src(p);
+                        if (u64 >= static_cast<uint64_t>(n_out)) continue;
+                        const uint32_t u = static_cast<uint32_t>(u64);
+                        if (tgt_mask && !tgt_mask->contains_1bit(u)) continue;
+                        const uint64_t e = rel->csc_edge_id(p);
                         if (weight_col && (e >= weight_col->length || !weight_col->is_valid_at(e))) continue;
                         const double ew = weight_col ? p2_read_numeric_as_f64(*weight_col, e) : 1.0;
                         if (is_min) relax_min(u, dv_val + ew, f_next_len);
@@ -434,7 +438,7 @@ VM_OP_CASE(SPMV) {
                 if ((n_out & 63u) != 0u) out_valid[vwords - 1u] = (1ULL << (n_out & 63u)) - 1ULL;
             }
         } else if (n_out > 0u) {
-            if (rv->elem_tag == kVecTagF64 && rv->f64_data != nullptr) {
+            if (rv->elem_tag == kVecTagF64 && rv->f64_data != nullptr && rv->valid_ro_bytes == nullptr) {
                 std::memcpy(out, rv->f64_data, static_cast<size_t>(n_out) * sizeof(double));
                 if (rv->valid_bits == nullptr) {
                     for (size_t wi = 0; wi < vwords; ++wi) out_valid[wi] = ~0ULL;
@@ -487,10 +491,10 @@ VM_OP_CASE(SPMV) {
             }
         }
 
-        const bool f64_weights = (!weight_col || (weight_col->elem_tag == kVecTagF64 && weight_col->f64_data != nullptr));
+        const bool f64_weights = (!weight_col || (weight_col->elem_tag == kVecTagF64 && weight_col->f64_data != nullptr && !weight_col->f64_nan_as_null && weight_col->valid_ro_bytes == nullptr));
         const bool f32_nonnull_weights = (weight_col && weight_col->elem_tag == kVecTagF64 &&
                                           weight_col->f32_ro_data != nullptr && !weight_col->f32_nan_as_null &&
-                                          !weight_col->valid_bits);
+                                          !weight_col->valid_bits && weight_col->valid_ro_bytes == nullptr);
         const bool fast_weights = f64_weights || f32_nonnull_weights;
         const double* __restrict w_data = (weight_col && f64_weights) ? weight_col->f64_data : nullptr;
         const float* __restrict w_f32 = f32_nonnull_weights ? weight_col->f32_ro_data : nullptr;
@@ -498,7 +502,7 @@ VM_OP_CASE(SPMV) {
         const uint64_t* __restrict w_vbits = (weight_col && f64_weights) ? weight_col->valid_bits : nullptr;
         const uint32_t w_len = weight_col ? weight_col->length : 0u;
         const uint32_t row_off_len = rel->row_off_len;
-        const uint32_t col_len = rel->col_tgt_len;
+        const uint64_t col_len = rel->col_tgt_len;
         const uint8_t tgt_w = (rel->tgt_node_width != 0u) ? rel->tgt_node_width : rel->node_id_width;
         const uint8_t eidx_w = rel->edge_idx_width;
 
@@ -515,19 +519,19 @@ VM_OP_CASE(SPMV) {
             if (csr_fast_u32) {
                 if (is_min) {
                     for (uint32_t u = 0; u < n_out; ++u) {
-                        if (u + 1u >= row_off_len) continue;
+                        if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                         const uint64_t e0_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u]) : csr_ro64[u];
                         const uint64_t e1_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u + 1u]) : csr_ro64[u + 1u];
                         if (e0_64 > e1_64 || e1_64 > static_cast<uint64_t>(col_len)) {
                             ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                         }
-                        const uint32_t e0 = static_cast<uint32_t>(e0_64);
-                        const uint32_t e1 = static_cast<uint32_t>(e1_64);
+                        const uint64_t e0 = e0_64;
+                        const uint64_t e1 = e1_64;
                         const size_t ui = u >> 6;
                         const uint64_t ubit = 1ULL << (u & 63u);
                         const bool u_active = (((active[ui] & out_valid[ui]) & ubit) != 0ULL) && !std::isnan(out[u]);
                         if (!u_active) {
-                            for (uint32_t e = e0; e < e1; ++e) {
+                            for (uint64_t e = e0; e < e1; ++e) {
                                 if (csr_ct32[e] <= u) {
                                     ws.arena.pos = tmp_arena_mark;
                                     ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
@@ -537,7 +541,7 @@ VM_OP_CASE(SPMV) {
                             continue;
                         }
                         const double du = out[u];
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             const uint32_t v = csr_ct32[e];
                             if (v <= u) {
                                 ws.arena.pos = tmp_arena_mark;
@@ -562,19 +566,19 @@ VM_OP_CASE(SPMV) {
                     }
                 } else {
                     for (uint32_t u = 0; u < n_out; ++u) {
-                        if (u + 1u >= row_off_len) continue;
+                        if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                         const uint64_t e0_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u]) : csr_ro64[u];
                         const uint64_t e1_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u + 1u]) : csr_ro64[u + 1u];
                         if (e0_64 > e1_64 || e1_64 > static_cast<uint64_t>(col_len)) {
                             ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                         }
-                        const uint32_t e0 = static_cast<uint32_t>(e0_64);
-                        const uint32_t e1 = static_cast<uint32_t>(e1_64);
+                        const uint64_t e0 = e0_64;
+                        const uint64_t e1 = e1_64;
                         const size_t ui = u >> 6;
                         const uint64_t ubit = 1ULL << (u & 63u);
                         const bool u_active = (((active[ui] & out_valid[ui]) & ubit) != 0ULL) && !std::isnan(out[u]);
                         if (!u_active) {
-                            for (uint32_t e = e0; e < e1; ++e) {
+                            for (uint64_t e = e0; e < e1; ++e) {
                                 if (csr_ct32[e] <= u) {
                                     ws.arena.pos = tmp_arena_mark;
                                     ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
@@ -584,7 +588,7 @@ VM_OP_CASE(SPMV) {
                             continue;
                         }
                         const double du = out[u];
-                        for (uint32_t e = e0; e < e1; ++e) {
+                        for (uint64_t e = e0; e < e1; ++e) {
                             const uint32_t v = csr_ct32[e];
                             if (v <= u) {
                                 ws.arena.pos = tmp_arena_mark;
@@ -610,8 +614,8 @@ VM_OP_CASE(SPMV) {
                 }
             } else {
                 for (uint32_t u = 0; u < n_out; ++u) {
-                    if (u + 1u >= row_off_len) continue;
-                    const uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                    if (row_off_len == 0u || u >= row_off_len - 1u) continue;
+                    const uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                     if (e0 > e1 || e1 > col_len) {
                         ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                     }
@@ -619,8 +623,8 @@ VM_OP_CASE(SPMV) {
                     const uint64_t ubit = 1ULL << (u & 63u);
                     const bool u_active = (((active[ui] & out_valid[ui]) & ubit) != 0ULL) && !std::isnan(out[u]);
                     if (!u_active) {
-                        for (uint32_t e = e0; e < e1; ++e) {
-                            if (static_cast<uint32_t>(rel->csr_col_tgt(e)) <= u) {
+                        for (uint64_t e = e0; e < e1; ++e) {
+                            if (rel->csr_col_tgt(e) <= static_cast<uint64_t>(u)) {
                                 ws.arena.pos = tmp_arena_mark;
                                 ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
                                 VM_DISPATCH();
@@ -629,14 +633,16 @@ VM_OP_CASE(SPMV) {
                         continue;
                     }
                     const double du = out[u];
-                    for (uint32_t e = e0; e < e1; ++e) {
-                        const uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                        if (v <= u) {
+                    for (uint64_t e = e0; e < e1; ++e) {
+                        const uint64_t v64 = rel->csr_col_tgt(e);
+                        if (v64 <= static_cast<uint64_t>(u)) {
                             ws.arena.pos = tmp_arena_mark;
                             ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
                             VM_DISPATCH();
                         }
-                        if (v >= n_out || (tgt_mask && !tgt_mask->contains_1bit(v))) continue;
+                        if (v64 >= static_cast<uint64_t>(n_out)) continue;
+                        const uint32_t v = static_cast<uint32_t>(v64);
+                        if (tgt_mask && !tgt_mask->contains_1bit(v)) continue;
                         if (weight_col && (e >= weight_col->length || !weight_col->is_valid_at(e))) continue;
                         const double ew = weight_col ? p2_read_numeric_as_f64(*weight_col, e) : 1.0;
                         const double cand = du + ew;
@@ -660,17 +666,17 @@ VM_OP_CASE(SPMV) {
             // subop 14: rev_min_plus_dag (CSR pull u = N-1 .. 0)
             if (csr_fast_u32) {
                 for (uint32_t u = n_out; u-- > 0u; ) {
-                    if (u + 1u >= row_off_len) continue;
+                    if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                     const uint64_t e0_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u]) : csr_ro64[u];
                     const uint64_t e1_64 = csr_ro32 ? static_cast<uint64_t>(csr_ro32[u + 1u]) : csr_ro64[u + 1u];
                     if (e0_64 > e1_64 || e1_64 > static_cast<uint64_t>(col_len)) {
                         ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                     }
-                    const uint32_t e0 = static_cast<uint32_t>(e0_64);
-                    const uint32_t e1 = static_cast<uint32_t>(e1_64);
+                    const uint64_t e0 = e0_64;
+                    const uint64_t e1 = e1_64;
                     bool has_best = false;
                     double best_u = 0.0;
-                    for (uint32_t e = e0; e < e1; ++e) {
+                    for (uint64_t e = e0; e < e1; ++e) {
                         const uint32_t v = csr_ct32[e];
                         if (v <= u) {
                             ws.arena.pos = tmp_arena_mark;
@@ -704,21 +710,22 @@ VM_OP_CASE(SPMV) {
                 }
             } else {
                 for (uint32_t u = n_out; u-- > 0u; ) {
-                    if (u + 1u >= row_off_len) continue;
-                    const uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                    if (row_off_len == 0u || u >= row_off_len - 1u) continue;
+                    const uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                     if (e0 > e1 || e1 > col_len) {
                         ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
                     }
                     bool has_best = false;
                     double best_u = 0.0;
-                    for (uint32_t e = e0; e < e1; ++e) {
-                        const uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                        if (v <= u) {
+                    for (uint64_t e = e0; e < e1; ++e) {
+                        const uint64_t v64 = rel->csr_col_tgt(e);
+                        if (v64 <= static_cast<uint64_t>(u)) {
                             ws.arena.pos = tmp_arena_mark;
                             ws.status = IMPULSE_VM_ERR_INVALID_OPERAND;
                             VM_DISPATCH();
                         }
-                        if (v >= n_out) continue;
+                        if (v64 >= static_cast<uint64_t>(n_out)) continue;
+                        const uint32_t v = static_cast<uint32_t>(v64);
                         const size_t vi = v >> 6;
                         const uint64_t vbit = 1ULL << (v & 63u);
                         if (((active[vi] & out_valid[vi]) & vbit) == 0ULL) continue;
@@ -757,7 +764,7 @@ VM_OP_CASE(SPMV) {
     // Streaming forward SpMV path (!is_rev): avoids materializing an O(E) SpmvEdge array in arena.
     if (!is_rev) {
         const uint32_t row_off_len = rel->row_off_len;
-        const uint32_t col_len = rel->col_tgt_len;
+        const uint64_t col_len = rel->col_tgt_len;
 
         if (subop == 7u) { // .fwd_first_src
             const uint32_t* src_ids = nullptr; uint32_t src_len = 0u;
@@ -770,13 +777,15 @@ VM_OP_CASE(SPMV) {
             uint32_t hits = 0u;
             for (uint32_t i = 0; i < src_len; ++i) {
                 uint32_t u = src_ids[i];
-                if (u + 1u >= row_off_len) continue;
+                if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                 uint64_t u64 = static_cast<uint64_t>(u);
-                uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                 if (e0 > e1 || e1 > col_len) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                for (uint32_t e = e0; e < e1; ++e) {
-                    uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                    if (v >= n_out || (tgt_mask && !tgt_mask->contains_1bit(v))) continue;
+                for (uint64_t e = e0; e < e1; ++e) {
+                    uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 >= static_cast<uint64_t>(n_out)) continue;
+                    uint32_t v = static_cast<uint32_t>(v64);
+                    if (tgt_mask && !tgt_mask->contains_1bit(v)) continue;
                     bool has = ((valid[v >> 6] >> (v & 63u)) & 1ULL) != 0ULL;
                     if (!has) {
                         out[v] = static_cast<int64_t>(u64);
@@ -833,16 +842,18 @@ VM_OP_CASE(SPMV) {
             uint32_t hits = 0u;
             for (uint32_t i = 0; i < src_len; ++i) {
                 uint32_t u = src_ids[i];
-                if (u + 1u >= row_off_len) continue;
+                if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                 bool u_ok = scalar_rhs ? scalar_valid : (u < n_in && (direct_f64_rhs ? rv->is_valid_at(u) : rhs_snap_valid[u] != 0u));
                 if (!u_ok) continue;
                 double du = scalar_rhs ? scalar_val : (direct_f64_rhs ? rv->read_f64_at(u) : rhs_snap[u]);
                 uint64_t u64 = static_cast<uint64_t>(u);
-                uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                 if (e0 > e1 || e1 > col_len) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                for (uint32_t e = e0; e < e1; ++e) {
-                    uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                    if (v >= n_out || (tgt_mask && !tgt_mask->contains_1bit(v))) continue;
+                for (uint64_t e = e0; e < e1; ++e) {
+                    uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 >= static_cast<uint64_t>(n_out)) continue;
+                    uint32_t v = static_cast<uint32_t>(v64);
+                    if (tgt_mask && !tgt_mask->contains_1bit(v)) continue;
                     if (weight_col && (e >= weight_col->length || !weight_col->is_valid_at(e))) continue;
                     double ew = weight_col ? p2_read_numeric_as_f64(*weight_col, e) : 1.0;
                     double c = du + ew;
@@ -905,7 +916,7 @@ VM_OP_CASE(SPMV) {
         std::memset(out_valid, 0, vwords * sizeof(uint64_t));
 
         if (dv != nullptr) {
-            if (dv->f64_data != nullptr) {
+            if (dv->f64_data != nullptr && !dv->f64_nan_as_null && dv->valid_ro_bytes == nullptr) {
                 if (n_out > 0u) std::memcpy(out, dv->f64_data, static_cast<size_t>(n_out) * sizeof(double));
                 if (dv->valid_bits == nullptr) {
                     for (uint32_t i = 0; i < n_out; ++i) out_valid[i >> 6] |= (1ULL << (i & 63u));
@@ -930,7 +941,7 @@ VM_OP_CASE(SPMV) {
         }
 
         uint32_t hits = 0u;
-        const bool f64_w = (!weight_col || (weight_col->elem_tag == kVecTagF64 && weight_col->f64_data != nullptr));
+        const bool f64_w = (!weight_col || (weight_col->elem_tag == kVecTagF64 && weight_col->f64_data != nullptr && !weight_col->f64_nan_as_null && weight_col->valid_ro_bytes == nullptr));
         const uint8_t tgt_w = (rel->tgt_node_width != 0u) ? rel->tgt_node_width : rel->node_id_width;
         const uint8_t eidx_w = rel->edge_idx_width;
         const bool fast_csr_u32 = (!tgt_mask && f64_w && rel->csr_row_off_raw != nullptr &&
@@ -943,16 +954,17 @@ VM_OP_CASE(SPMV) {
             const uint32_t w_len = weight_col ? weight_col->length : 0u;
             for (uint32_t i = 0; i < src_len; ++i) {
                 uint32_t u = src_ids[i];
-                if (u + 1u >= row_off_len) continue;
+                if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                 bool u_ok = scalar_rhs ? scalar_valid : (u < n_in && (direct_f64_rhs ? rv->is_valid_at(u) : rhs_snap_valid[u] != 0u));
                 if (!u_ok) continue;
                 double ru = scalar_rhs ? scalar_val : (direct_f64_rhs ? rv->read_f64_at(u) : rhs_snap[u]);
                 if (std::isnan(ru)) continue;
-                uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                 if (e0 > e1 || e1 > col_len) { ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                for (uint32_t e = e0; e < e1; ++e) {
-                    uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                    if (v >= n_out) continue;
+                for (uint64_t e = e0; e < e1; ++e) {
+                    uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 >= static_cast<uint64_t>(n_out)) continue;
+                    uint32_t v = static_cast<uint32_t>(v64);
                     double ew = 1.0;
                     if (w_data) {
                         if (e >= w_len || (w_vbits && (((w_vbits[e >> 6] >> (e & 63u)) & 1ULL) == 0ULL))) continue;
@@ -978,7 +990,7 @@ VM_OP_CASE(SPMV) {
             const bool is_min = (subop == 2u);
             for (uint32_t i = 0; i < src_len; ++i) {
                 uint32_t u = src_ids[i];
-                if (u + 1u >= row_off_len) continue;
+                if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                 bool u_ok = scalar_rhs ? scalar_valid : (u < n_in && (direct_f64_rhs ? rv->is_valid_at(u) : rhs_snap_valid[u] != 0u));
                 if (!u_ok) continue;
                 double ru = scalar_rhs ? scalar_val : (direct_f64_rhs ? rv->read_f64_at(u) : rhs_snap[u]);
@@ -986,9 +998,9 @@ VM_OP_CASE(SPMV) {
                 uint64_t e0_64 = ro32 ? static_cast<uint64_t>(ro32[u]) : ro64[u];
                 uint64_t e1_64 = ro32 ? static_cast<uint64_t>(ro32[u + 1u]) : ro64[u + 1u];
                 if (e0_64 > e1_64 || e1_64 > static_cast<uint64_t>(col_len)) { ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                uint32_t e0 = static_cast<uint32_t>(e0_64);
-                uint32_t e1 = static_cast<uint32_t>(e1_64);
-                for (uint32_t e = e0; e < e1; ++e) {
+                uint64_t e0 = e0_64;
+                uint64_t e1 = e1_64;
+                for (uint64_t e = e0; e < e1; ++e) {
                     uint32_t v = ct32[e];
                     if (v >= n_out) continue;
                     double ew = 1.0;
@@ -1009,15 +1021,17 @@ VM_OP_CASE(SPMV) {
         } else {
             for (uint32_t i = 0; i < src_len; ++i) {
                 uint32_t u = src_ids[i];
-                if (u + 1u >= row_off_len) continue;
+                if (row_off_len == 0u || u >= row_off_len - 1u) continue;
                 bool u_ok = scalar_rhs ? scalar_valid : (u < n_in && (direct_f64_rhs ? rv->is_valid_at(u) : rhs_snap_valid[u] != 0u));
                 if (!u_ok) continue;
                 double ru = scalar_rhs ? scalar_val : (direct_f64_rhs ? rv->read_f64_at(u) : rhs_snap[u]);
-                uint32_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
+                uint64_t e0 = rel->csr_row_off(u), e1 = rel->csr_row_off(u + 1u);
                 if (e0 > e1 || e1 > col_len) { ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-                for (uint32_t e = e0; e < e1; ++e) {
-                    uint32_t v = static_cast<uint32_t>(rel->csr_col_tgt(e));
-                    if (v >= n_out || (tgt_mask && !tgt_mask->contains_1bit(v))) continue;
+                for (uint64_t e = e0; e < e1; ++e) {
+                    uint64_t v64 = rel->csr_col_tgt(e);
+                    if (v64 >= static_cast<uint64_t>(n_out)) continue;
+                    uint32_t v = static_cast<uint32_t>(v64);
+                    if (tgt_mask && !tgt_mask->contains_1bit(v)) continue;
                     if (weight_col && (e >= weight_col->length || !weight_col->is_valid_at(e))) continue;
                     double ew = weight_col ? p2_read_numeric_as_f64(*weight_col, e) : 1.0;
                     double contrib = ru;
@@ -1108,7 +1122,7 @@ VM_OP_CASE(SPMV) {
     std::memset(out_valid, 0, vwords * sizeof(uint64_t));
 
     if (dv != nullptr) {
-        if (dv->f64_data != nullptr) {
+        if (dv->f64_data != nullptr && !dv->f64_nan_as_null && dv->valid_ro_bytes == nullptr) {
             if (n_out > 0u) std::memcpy(out, dv->f64_data, static_cast<size_t>(n_out) * sizeof(double));
             if (dv->valid_bits == nullptr) {
                 for (uint32_t i = 0; i < n_out; ++i) out_valid[i >> 6] |= (1ULL << (i & 63u));
@@ -1134,8 +1148,8 @@ VM_OP_CASE(SPMV) {
 
     uint32_t hits = 0u;
     const uint32_t csc_rows = rel->csc_row_off_len;
-    const uint32_t col_len = rel->col_tgt_len;
-    const bool f64_w = (!weight_col || (weight_col->elem_tag == kVecTagF64 && weight_col->f64_data != nullptr));
+    const uint64_t col_len = rel->col_tgt_len;
+    const bool f64_w = (!weight_col || (weight_col->elem_tag == kVecTagF64 && weight_col->f64_data != nullptr && !weight_col->f64_nan_as_null && weight_col->valid_ro_bytes == nullptr));
     const uint8_t src_w = (rel->src_node_width != 0u) ? rel->src_node_width : rel->node_id_width;
     const uint8_t eidx_w = rel->edge_idx_width;
     const bool fast_csc_u32 = (subop == 3u && !tgt_mask && f64_w &&
@@ -1162,9 +1176,9 @@ VM_OP_CASE(SPMV) {
             uint64_t p0_64 = cro32 ? static_cast<uint64_t>(cro32[v]) : cro64[v];
             uint64_t p1_64 = cro32 ? static_cast<uint64_t>(cro32[v + 1u]) : cro64[v + 1u];
             if (p0_64 > p1_64 || p1_64 > static_cast<uint64_t>(col_len)) { ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-            uint32_t p0 = static_cast<uint32_t>(p0_64);
-            uint32_t p1 = static_cast<uint32_t>(p1_64);
-            for (uint32_t p = p0; p < p1; ++p) {
+            uint64_t p0 = p0_64;
+            uint64_t p1 = p1_64;
+            for (uint64_t p = p0; p < p1; ++p) {
                 uint32_t u = cs32[p];
                 if (u >= n_out) continue;
                 double ew = 1.0;
@@ -1190,12 +1204,14 @@ VM_OP_CASE(SPMV) {
             bool v_ok = scalar_rhs ? scalar_valid : (v < n_in && (direct_f64_rhs ? rv->is_valid_at(v) : rhs_snap_valid[v] != 0u));
             if (!v_ok) continue;
             double rv_val = scalar_rhs ? scalar_val : (direct_f64_rhs ? rv->read_f64_at(v) : rhs_snap[v]);
-            uint32_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
+            uint64_t p0 = rel->csc_row_off(v), p1 = rel->csc_row_off(v + 1u);
             if (p0 > p1 || p1 > col_len) { ws.arena.pos = tmp_arena_mark; ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
-            for (uint32_t p = p0; p < p1; ++p) {
-                uint32_t u = static_cast<uint32_t>(rel->csc_col_src(p));
-                if (u >= n_out || (tgt_mask && !tgt_mask->contains_1bit(u))) continue;
-                uint32_t e = rel->csc_edge_id(p);
+            for (uint64_t p = p0; p < p1; ++p) {
+                uint64_t u64 = rel->csc_col_src(p);
+                if (u64 >= static_cast<uint64_t>(n_out)) continue;
+                uint32_t u = static_cast<uint32_t>(u64);
+                if (tgt_mask && !tgt_mask->contains_1bit(u)) continue;
+                uint64_t e = rel->csc_edge_id(p);
                 if (weight_col && (e >= weight_col->length || !weight_col->is_valid_at(e))) continue;
                 double ew = weight_col ? p2_read_numeric_as_f64(*weight_col, e) : 1.0;
                 double contrib = (subop == 1u) ? (rv_val * ew) : (rv_val + ew);

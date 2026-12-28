@@ -40,11 +40,11 @@ VM_OP_CASE(VECTOR_RERANK) {
         for (uint32_t i = 0; i < n; ++i) {
             if (mask && !mask->contains_1bit(i)) continue;
             if (!ids->is_valid_at(i)) continue;
-            int64_t u_s = ids->i64_data[i];
+            int64_t u_s = ids->read_i64_at(i);
             if (u_s < 0 || static_cast<uint64_t>(u_s) >= col->length) { ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH(); }
             uint32_t u = static_cast<uint32_t>(u_s);
             if (col->is_valid_at(u)) {
-                double sc = p5_sim_metric(metric, q, q_len, col->emb_rows[u], col->emb_dim);
+                double sc = p5_sim_metric_emb_row(metric, q, q_len, *col, u);
                 if (!std::isnan(sc)) {
                     out[i] = sc;
                     valid[i >> 6] |= (1ULL << (i & 63u));
@@ -78,14 +78,14 @@ VM_OP_CASE(VECTOR_RERANK) {
         for (uint32_t i = 0; i < n; ++i) {
             if (mask && !mask->contains_1bit(i)) continue;
             if (!va->is_valid_at(i) || !vb->is_valid_at(i)) continue;
-            int64_t u_s = va->i64_data[i];
-            int64_t v_s = vb->i64_data[i];
+            int64_t u_s = va->read_i64_at(i);
+            int64_t v_s = vb->read_i64_at(i);
             if (u_s < 0 || v_s < 0 || static_cast<uint64_t>(u_s) >= col->length || static_cast<uint64_t>(v_s) >= col->length) {
                 ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
             }
             uint32_t u = static_cast<uint32_t>(u_s), v = static_cast<uint32_t>(v_s);
             if (col->is_valid_at(u) && col->is_valid_at(v)) {
-                double sc = p5_sim_metric(metric, col->emb_rows[u], col->emb_dim, col->emb_rows[v], col->emb_dim);
+                double sc = p5_sim_metric_emb_pair(metric, *col, u, v);
                 if (!std::isnan(sc)) {
                     out[i] = sc;
                     valid[i >> 6] |= (1ULL << (i & 63u));

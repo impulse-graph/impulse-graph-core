@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             snapshot,
             bytecode,
             input_val,
+            input_f64,
             verify,
             never_corrupt,
             opt_disable_mask,
@@ -29,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &bytecode,
                 input_val,
                 &commands::run::RunVerifyOptions {
+                    input_f64,
                     verify,
                     never_corrupt,
                     opt_disable_mask,

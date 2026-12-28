@@ -291,6 +291,21 @@ struct impulse_snapshot {
     mutable std::atomic<void*> vm_cached_view{nullptr};
     mutable void (*vm_cached_view_dtor)(void*) = nullptr;
 
+    size_t find_domain_index(uint16_t dom_id) const noexcept {
+        if (dom_id < domains.size() && domains[dom_id].domain_id == dom_id) {
+            return dom_id;
+        }
+        for (size_t i = 0; i < domains.size(); ++i) {
+            if (domains[i].domain_id == dom_id) return i;
+        }
+        return domains.size();
+    }
+
+    const impulse_domain_catalog_entry_t* find_domain_entry(uint16_t dom_id) const noexcept {
+        size_t idx = find_domain_index(dom_id);
+        return (idx < domains.size()) ? &domains[idx] : nullptr;
+    }
+
     const std::string* find_metadata(std::string_view key) const noexcept {
         auto it = std::lower_bound(
             metadata_entries.begin(),

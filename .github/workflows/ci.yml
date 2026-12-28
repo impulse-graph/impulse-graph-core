@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       cpp: ${{ steps.filter.outputs.cpp }}
+      nanoimps: ${{ steps.filter.outputs.nanoimps }}
       rust: ${{ steps.filter.outputs.rust }}
       cli: ${{ steps.filter.outputs.cli }}
       ffi: ${{ steps.filter.outputs.ffi }}
@@ -30,9 +31,14 @@ jobs:
           filters: |
             cpp:
               - 'impulse-cpp/**'
+              - 'nanoimps/**'
               - 'spec/**'
               - '.github/workflows/**'
               - 'CMakeLists.txt'
+            nanoimps:
+              - 'nanoimps/**'
+              - 'spec/**'
+              - '.github/workflows/**'
             rust:
               - 'impulse-rust/**'
               - 'impulse-cpp/**'
@@ -187,10 +193,17 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Build C++20 Static Kernel (for CGO & N-API)
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build C++20 Static & Shared Kernels (for CGO, N-API, and .NET P/Invoke)
         run: |
           cmake -B impulse-cpp/build -S impulse-cpp -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DIMPULSE_BUILD_TESTS=OFF -DIMPULSE_BUILD_EXAMPLES=OFF
           cmake --build impulse-cpp/build --target impulse_graph_static hwy -j"$(nproc)"
+          cmake -B impulse-cpp/build-shared -S impulse-cpp -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DIMPULSE_BUILD_TESTS=OFF -DIMPULSE_BUILD_EXAMPLES=OFF
+          cmake --build impulse-cpp/build-shared --target impulse_graph -j"$(nproc)"
 
       - name: Test Python Bindings & Package Validation
         run: |
@@ -203,10 +216,22 @@ jobs:
             pytest
           fi
 
-      - name: Test Go Bindings
+      - name: Test Go Bindings (vet, race, examples)
         run: |
           if [ -d impulse-go ]; then
-            cd impulse-go && go test ./...
+            cd impulse-go
+            go vet ./...
+            go test -race -v ./...
+            go build ./examples/...
+          fi
+
+      - name: Test .NET / C# Bindings & NuGet Pack
+        run: |
+          if [ -f impulse-dotnet/ImpulseGraph.csproj ]; then
+            LIB_DIR="$(pwd)/impulse-cpp/build-shared"
+            LD_LIBRARY_PATH="${LIB_DIR}:${LD_LIBRARY_PATH:-}" \
+              dotnet test impulse-dotnet/tests/ImpulseGraph.Tests.csproj -c Release --verbosity normal
+            dotnet pack impulse-dotnet/ImpulseGraph.csproj -c Release -o impulse-dotnet/nupkg
           fi
 
       - name: Test Node Bindings
@@ -322,9 +347,48 @@ jobs:
           path: fuzz-artifacts/
           if-no-files-found: ignore
 
+  test-nanoimps:
+    name: Test nanoimps C99 (${{ matrix.os }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.nanoimps == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Build, Test & Install nanoimps (mmap mode)
+        run: |
+          cmake -S nanoimps -B build-nanoimps -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=stage-nanoimps
+          cmake --build build-nanoimps --config Release
+          ctest --test-dir build-nanoimps --output-on-failure -C Release
+          cmake --install build-nanoimps --config Release
+
+      - name: Build & Test nanoimps (NANOIMPS_NO_MMAP buffer-only mode)
+        run: |
+          cmake -S nanoimps -B build-nanoimps-nommap -DCMAKE_BUILD_TYPE=Release -DNANOIMPS_NO_MMAP=ON -DNANOIMPS_INSTALL=OFF
+          cmake --build build-nanoimps-nommap --config Release
+          ctest --test-dir build-nanoimps-nommap --output-on-failure -C Release
+
+      - name: Run nanoimps ASan/UBSan & Single-Header Smoke Test (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S nanoimps -B build-nanoimps-asan -DCMAKE_BUILD_TYPE=Debug -DNANOIMPS_SANITIZE=ON -DNANOIMPS_INSTALL=OFF
+          cmake --build build-nanoimps-asan
+          ctest --test-dir build-nanoimps-asan --output-on-failure
+          python3 nanoimps/tools/amalgamate.py -o build-nanoimps/nanoimps_single.h
+          cc -std=c99 -O2 -Wall -Wextra -Wpedantic -DNANOIMPS_IMPLEMENTATION -x c - -Ibuild-nanoimps -o build-nanoimps/single_smoke <<'EOF'
+          #include "nanoimps_single.h"
+          int main(void) { return nanoimps_version_string()[0] == '0' ? 0 : 1; }
+          EOF
+          ./build-nanoimps/single_smoke
+
   ci-gate:
     name: CI Gate / All Checks Passed
-    needs: [detect-changes, dependency-review, build-cpp-kernel, sanitizers, fuzz-smoke, test-rust-engine, test-cli-tooling, test-ffi-bindings]
+    needs: [detect-changes, dependency-review, build-cpp-kernel, test-nanoimps, sanitizers, fuzz-smoke, test-rust-engine, test-cli-tooling, test-ffi-bindings]
     if: always()
     runs-on: ubuntu-latest
     steps:

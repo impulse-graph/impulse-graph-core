@@ -53,7 +53,7 @@ VM_OP_CASE(SET_CONVERT) {
             bool oob = false;
             for (uint32_t i = 0; i < vec->length; ++i) {
                 if (!vec->is_valid_at(i)) continue;
-                uint64_t u = static_cast<uint64_t>(vec->i64_data[i]);
+                uint64_t u = static_cast<uint64_t>(vec->read_i64_at(i));
                 if (u >= dom_card || u > UINT32_MAX) { oob = true; break; }
                 buf[cnt++] = static_cast<uint32_t>(u);
             }

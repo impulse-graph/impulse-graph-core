@@ -108,8 +108,8 @@ inline bool p2_is_numeric_vec(const VmVector* v) noexcept {
 
 inline double p2_read_numeric_as_f64(const VmVector& v, uint32_t idx) noexcept {
     if (v.elem_tag == kVecTagF64) return v.read_f64_at(idx);
-    if (v.elem_tag == kVecTagU64) return static_cast<double>(static_cast<uint64_t>(v.i64_data[idx]));
-    return static_cast<double>(v.i64_data[idx]);
+    if (v.elem_tag == kVecTagU64) return static_cast<double>(static_cast<uint64_t>(v.read_i64_at(idx)));
+    return static_cast<double>(v.read_i64_at(idx));
 }
 
 } // namespace impulse::vm

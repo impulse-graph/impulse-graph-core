@@ -35,7 +35,7 @@ VM_OP_CASE(VECTOR_ANN_SEARCH) {
     for (uint32_t u = 0; u < n; ++u) {
         if (mask && !mask->contains_1bit(u)) continue;
         if (!col->is_valid_at(u)) continue;
-        double sc = p5_sim_metric(1u, q, q_len, col->emb_rows[u], col->emb_dim);
+        double sc = p5_sim_metric_emb_row(1u, q, q_len, *col, u);
         if (!std::isnan(sc)) scored[m++] = {sc, u};
     }
     std::sort(scored, scored + m, [](const ScoredId& a, const ScoredId& b) {

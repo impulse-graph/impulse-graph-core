@@ -36,6 +36,10 @@ pub enum Commands {
         #[arg(short, long, default_value_t = 0)]
         input_val: u64,
 
+        /// Optional floating-point input parameter for f64 scalar param 0 (e.g. PageRank damping)
+        #[arg(long)]
+        input_f64: Option<f64>,
+
         /// Run static bytecode verifier (impulse_vm_validate) before execution
         #[arg(long)]
         verify: bool,

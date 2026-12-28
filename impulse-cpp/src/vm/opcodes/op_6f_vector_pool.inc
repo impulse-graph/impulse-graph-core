@@ -68,7 +68,7 @@ VM_OP_CASE(VECTOR_POOL) {
             ws.set_zf(true);
         } else {
             for (uint32_t i = 0; i < dim; ++i) {
-                double val = col->emb_rows[u][i];
+                double val = col->read_emb_elem_f64(u, i);
                 if (std::isnan(val)) {
                     out[i] = 0.0;
                     valid[i >> 6] &= ~(1ULL << (i & 63u));
@@ -103,8 +103,7 @@ VM_OP_CASE(VECTOR_POOL) {
         uint32_t u = ids[k];
         if (u < col->length && col->is_valid_at(u)) {
             cnt++;
-            const double* r = col->emb_rows[u];
-            for (uint32_t i = 0; i < dim; ++i) acc[i] += r[i];
+            for (uint32_t i = 0; i < dim; ++i) acc[i] += col->read_emb_elem_f64(u, i);
         }
     }
     if (cnt > 0u && subop == 1u) {

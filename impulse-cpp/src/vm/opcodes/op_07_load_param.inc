@@ -84,7 +84,15 @@ VM_OP_CASE(LOAD_PARAM) {
                         break;
                     }
                     const uint32_t nw = (e->f_len > 0u) ? static_cast<uint32_t>((static_cast<size_t>(e->f_len) + 63u) >> 6) : 0u;
-                    if ((flags & FLAG_ACCUM) != 0u && ws.is_f_init(dst)) {
+                    if ((flags & FLAG_ACCUM) != 0u) {
+                        if (!ws.is_f_init(dst) || ws.f_regs[dst].multi_lane) {
+                            ws.status = IMPULSE_VM_ERR_TYPE_MISMATCH;
+                            break;
+                        }
+                        if (ws.f_regs[dst].domain_id != hi) {
+                            ws.status = IMPULSE_VM_ERR_DOMAIN_MISMATCH;
+                            break;
+                        }
                         // Accumulate (union) into existing frontier in dst
                         uint64_t* merged = (nw > 0u) ? ws.arena.alloc_array<uint64_t>(nw, 64) : nullptr;
                         if (nw > 0u && !merged) { ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW; break; }
@@ -99,14 +107,14 @@ VM_OP_CASE(LOAD_PARAM) {
                         }
                         if (!ws.f_regs[dst].init_from_dense_bitset(
                                 ws.arena, hi, dom_card, merged, nw, true, ws.geometry)) {
-                            ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                             break;
                         }
                     } else {
                         if (!ws.f_regs[dst].init_from_dense_bitset(
                                 ws.arena, hi, dom_card, e->f_ids, nw,
                                 e->scalar_valid, ws.geometry)) {
-                            ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS;
+                            ws.status = IMPULSE_VM_ERR_BUFFER_OVERFLOW;
                             break;
                         }
                     }

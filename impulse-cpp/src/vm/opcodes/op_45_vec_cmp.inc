@@ -29,7 +29,7 @@ VM_OP_CASE(VEC_CMP) {
         const VmFrontier& fset = ws.f_regs[s2];
         for (uint32_t i = 0; i < n; ++i) {
             if (!p4_lane_active(mask, i) || !va->is_valid_at(i)) continue;
-            int64_t u = va->i64_data[i];
+            int64_t u = va->read_i64_at(i);
             bool mem = (u >= 0 && static_cast<uint64_t>(u) < fset.domain_card && fset.contains_1bit(static_cast<uint32_t>(u)));
             uint64_t bit = 1ULL << (i & 63u);
             out_valid[i >> 6] |= bit;
@@ -69,8 +69,8 @@ VM_OP_CASE(VEC_CMP) {
         bool sc_valid = scalar_rhs && subop == 6u && p4_is_scalar_f64_valid(ws, s3);
         double sc_val = sc_valid ? p4_read_scalar_f64(ws, s3) : std::numeric_limits<double>::quiet_NaN();
 
-        if (!mask && subop <= 5u && n > 0u && va->f64_data != nullptr &&
-            (scalar_rhs || (vb && vb->elem_tag == kVecTagF64 && vb->f64_data != nullptr))) {
+        if (!mask && subop <= 5u && n > 0u && va->f64_data != nullptr && !va->f64_nan_as_null && va->valid_ro_bytes == nullptr &&
+            (scalar_rhs || (vb && vb->elem_tag == kVecTagF64 && vb->f64_data != nullptr && !vb->f64_nan_as_null && vb->valid_ro_bytes == nullptr))) {
             simd::f64_cmp_words(subop, va->f64_data, vb ? vb->f64_data : nullptr,
                                 scalar_rhs, sb_val, sb_valid,
                                 va->valid_bits, vb ? vb->valid_bits : nullptr,
@@ -132,20 +132,21 @@ VM_OP_CASE(VEC_CMP) {
         bool sc_valid = scalar_rhs && subop == 6u && ws.is_r_valid(s3);
         int64_t sc_val = static_cast<int64_t>(ws.read_r_raw(s3));
 
-        if (!mask && subop <= 5u && n > 0u) {
+        if (!mask && subop <= 5u && n > 0u && va->i64_data != nullptr && va->valid_ro_bytes == nullptr &&
+            (scalar_rhs || (vb && vb->i64_data != nullptr && vb->valid_ro_bytes == nullptr))) {
             simd::i64_cmp_words(subop, is_u, va->i64_data, vb ? vb->i64_data : nullptr,
                                 scalar_rhs, sb_val, sb_valid,
                                 va->valid_bits, vb ? vb->valid_bits : nullptr,
                                 out_valid, out_data, n);
         } else for (uint32_t i = 0; i < n; ++i) {
             if (!p4_lane_active(mask, i) || !va->is_valid_at(i)) continue;
-            int64_t x = va->i64_data[i];
+            int64_t x = va->read_i64_at(i);
             if (scalar_rhs ? !sb_valid : !vb->is_valid_at(i)) continue;
-            int64_t y = scalar_rhs ? sb_val : vb->i64_data[i];
+            int64_t y = scalar_rhs ? sb_val : vb->read_i64_at(i);
             bool ok = false;
             if (subop == 6u) {
                 if (scalar_rhs ? !sc_valid : !vc->is_valid_at(i)) continue;
-                int64_t hi = scalar_rhs ? sc_val : vc->i64_data[i];
+                int64_t hi = scalar_rhs ? sc_val : vc->read_i64_at(i);
                 if (is_u) {
                     uint64_t xu = static_cast<uint64_t>(x), yu = static_cast<uint64_t>(y), hiu = static_cast<uint64_t>(hi);
                     ok = (xu >= yu && xu <= hiu);

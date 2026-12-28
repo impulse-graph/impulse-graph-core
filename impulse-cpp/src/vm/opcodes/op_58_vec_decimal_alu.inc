@@ -43,8 +43,8 @@ VM_OP_CASE(VEC_DECIMAL_ALU) {
                 if (!p4_lane_active(mask, i)) continue;
                 if (!va->is_valid_at(i)) continue;
                 if (scalar_rhs ? !r_valid : !vb->is_valid_at(i)) continue;
-                const int64_t a = va->i64_data[i];
-                const int64_t b = scalar_rhs ? r_val : vb->i64_data[i];
+                const int64_t a = va->read_i64_at(i);
+                const int64_t b = scalar_rhs ? r_val : vb->read_i64_at(i);
                 int64_t res = 0LL;
                 bool lane_ok = true;
                 impulse_vm_status_t st = IMPULSE_VM_OK;
@@ -103,9 +103,9 @@ VM_OP_CASE(VEC_DECIMAL_ALU) {
                 if (!va->is_valid_at(i)) continue;
                 if (scalar_rhs ? !r_b_valid : !vb->is_valid_at(i)) continue;
                 if (div_is_vec ? !vd->is_valid_at(i) : !r_d_valid) continue;
-                const int64_t a = va->i64_data[i];
-                const int64_t b = scalar_rhs ? r_b_val : vb->i64_data[i];
-                const int64_t d = div_is_vec ? vd->i64_data[i] : r_d_val;
+                const int64_t a = va->read_i64_at(i);
+                const int64_t b = scalar_rhs ? r_b_val : vb->read_i64_at(i);
+                const int64_t d = div_is_vec ? vd->read_i64_at(i) : r_d_val;
                 int64_t res = 0LL;
                 impulse_vm_status_t st = dec_mul_div_round(a, b, d, &res);
                 if (st == IMPULSE_VM_OK) {
@@ -174,7 +174,7 @@ VM_OP_CASE(VEC_DECIMAL_ALU) {
                 if (!p4_lane_active(mask, i)) continue;
                 if (!va->is_valid_at(i)) continue;
                 double f = 0.0;
-                if (dec_to_f64(va->i64_data[i], lo, &f) == IMPULSE_VM_OK && !std::isnan(f)) {
+                if (dec_to_f64(va->read_i64_at(i), lo, &f) == IMPULSE_VM_OK && !std::isnan(f)) {
                     out[i] = f;
                     out_valid[i >> 6] |= (1ULL << (i & 63u));
                 }
@@ -213,7 +213,7 @@ VM_OP_CASE(VEC_DECIMAL_ALU) {
             for (uint32_t i = 0; i < n; ++i) {
                 if (!p4_lane_active(mask, i)) continue;
                 if (!va->is_valid_at(i)) continue;
-                const int64_t a = va->i64_data[i];
+                const int64_t a = va->read_i64_at(i);
                 int64_t res = 0LL;
                 impulse_vm_status_t st = IMPULSE_VM_OK;
                 if (subop == subop::kVEC_DECIMAL_ALU_RESCALE) st = dec_rescale(a, lo, hi, &res);

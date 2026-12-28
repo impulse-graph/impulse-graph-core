@@ -1,0 +1,7 @@
+//====================================================================
+// Algorithm: Per-Node Triangle Support / Truss Core Metric (ImpK v1)
+// Compiles to OP_GRAPH_KERNEL.triangles_vec (0x3B)
+//====================================================================
+
+support = triangles_vec(EDGE)
+collect support :vec

@@ -34,7 +34,7 @@ VM_OP_CASE(MAP_KEYS_TO_DENSE) {
             uint32_t cnt = 0u;
             for (uint32_t i = 0; i < sv->length; ++i) {
                 if (!sv->is_valid_at(i)) continue;
-                int64_t id = p4_lookup_key(catalog, sv->str_data[i]);
+                int64_t id = p4_lookup_key(catalog, sv->read_str_at(i));
                 if (id >= 0 && static_cast<uint64_t>(id) < dom_card) buf[cnt++] = static_cast<uint32_t>(id);
             }
             uint32_t uniq = (cnt > 0u) ? p2_dedupe_sorted_inplace(buf, cnt) : 0u;
@@ -68,7 +68,7 @@ VM_OP_CASE(MAP_KEYS_TO_DENSE) {
             uint32_t hits = 0u;
             for (uint32_t i = 0; i < n; ++i) {
                 if (!sv->is_valid_at(i)) continue;
-                int64_t id = p4_lookup_key(catalog, sv->str_data[i]);
+                int64_t id = p4_lookup_key(catalog, sv->read_str_at(i));
                 if (id >= 0 && static_cast<uint64_t>(id) < dom_card) {
                     out[i] = id;
                     out_valid[i >> 6] |= (1ULL << (i & 63u));
@@ -120,7 +120,7 @@ VM_OP_CASE(MAP_KEYS_TO_DENSE) {
             for (uint32_t i = 0; i < src_len; ++i) {
                 uint32_t u = src_ids[i];
                 if (u < src_cat->count) {
-                    int64_t tid = p4_lookup_key(catalog, src_cat->keys[u]);
+                    int64_t tid = p4_lookup_key(catalog, src_cat->get_key(u));
                     if (tid >= 0 && static_cast<uint64_t>(tid) < dom_card) buf[cnt++] = static_cast<uint32_t>(tid);
                 }
             }

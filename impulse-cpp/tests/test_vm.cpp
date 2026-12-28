@@ -721,7 +721,7 @@ static void test_full_pillars_zero_malloc_and_tight_arena_oom() {
     CHECK(base_rc == IMPULSE_VM_OK);
     CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0u);
     impulse_vm_ictx_v2_t base_hash = impulse_vm_compute_ictx_v2(ws);
-    size_t peak_arena = ws->arena.pos;
+    size_t peak_arena = ws->arena.peak;
     size_t hdr_aligned = (sizeof(impulse_vm_workspace_t) + 127u) & ~static_cast<size_t>(127u);
 
     // 2. Tight-arena OOM fault-injection sweep: step scratch_bytes by +128B from header+128 up to header+peak+2048

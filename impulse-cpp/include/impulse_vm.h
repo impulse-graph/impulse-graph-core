@@ -286,6 +286,14 @@ IMPULSE_API uint32_t impulse_vm_get_output_count(
     const impulse_vm_workspace_t* ws
 );
 
+/**
+ * 7b2. Return peak scratch bytes consumed from the workspace scratch buffer
+ *      (header + arena high-water mark) during the most recent execution.
+ */
+IMPULSE_API size_t impulse_vm_workspace_peak_bytes(
+    const impulse_vm_workspace_t* ws
+);
+
 IMPULSE_API int impulse_vm_get_output(
     const impulse_vm_workspace_t* ws,
     uint32_t index,
@@ -407,6 +415,22 @@ IMPULSE_API int impulse_compile_impscm_flags(
  */
 IMPULSE_API int impulse_compile_impk(
     const char* impk_src,
+    const impulse_snapshot_t* snapshot,
+    int opt_level,
+    uint8_t** out_impb,
+    size_t* out_len,
+    char* err_buf,
+    size_t err_cap
+);
+
+/**
+ * Compile an ImpLog (.implog) Datalog program directly into validated v0.11 .impb bytecode
+ * (lowers ImpLog -> ImpScheme v0.11 SSA -> .impb bytecode).
+ * Returns 0 on success, non-zero on parse/stratification/validation error (message written to err_buf).
+ * Caller frees *out_impb via impulse_vm_free_bytes().
+ */
+IMPULSE_API int impulse_compile_implog(
+    const char* implog_src,
     const impulse_snapshot_t* snapshot,
     int opt_level,
     uint8_t** out_impb,

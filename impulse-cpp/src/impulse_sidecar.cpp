@@ -1160,7 +1160,7 @@ IMPULSE_API impulse_vm_status_t impulse_vm_export_output_vec(
                 } else if (v->f32_ro_data != nullptr) {
                     buf[k] = v->f32_ro_data[idx];
                 } else {
-                    buf[k] = static_cast<float>(v->f64_data[idx]);
+                    buf[k] = static_cast<float>(v->read_f64_at(idx));
                 }
             }
             if (!write_all(fp, buf, static_cast<size_t>(take) * sizeof(float))) {
@@ -1197,7 +1197,7 @@ IMPULSE_API impulse_vm_status_t impulse_vm_export_output_vec(
             uint32_t take = (n - i < kBatch) ? (n - i) : kBatch;
             for (uint32_t k = 0; k < take; ++k) {
                 uint32_t idx = i + k;
-                buf[k] = v->is_valid_at(idx) ? v->i64_data[idx] : opts.int_null_sentinel;
+                buf[k] = v->is_valid_at(idx) ? v->read_i64_at(idx) : opts.int_null_sentinel;
             }
             if (!write_all(fp, buf, static_cast<size_t>(take) * sizeof(int64_t))) {
                 std::fclose(fp);

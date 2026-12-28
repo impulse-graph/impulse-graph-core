@@ -38,8 +38,8 @@ VM_OP_CASE(LANE_INIT_GROUPS) {
     }
     for (uint32_t i = 0; i < nodes->length; ++i) {
         if (!nodes->is_valid_at(i) || !lanes->is_valid_at(i)) continue;
-        int64_t u_s = nodes->i64_data[i];
-        int64_t l64 = lanes->i64_data[i];
+        int64_t u_s = nodes->read_i64_at(i);
+        int64_t l64 = lanes->read_i64_at(i);
         uint64_t u = static_cast<uint64_t>(u_s);
         if (u_s < 0 || u >= dcard || l64 < 0 || l64 >= 64) {
             ws.status = IMPULSE_VM_ERR_OUT_OF_BOUNDS; VM_DISPATCH();
